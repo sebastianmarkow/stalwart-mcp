@@ -15,13 +15,14 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::error::ToolError;
 use crate::http::ClientName;
+use crate::tools::{self, Ctx};
 
 /// Maximum request body accepted on `/mcp`.
 pub const BODY_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct McpHandler {
-    cfg: Arc<Config>,
+    ctx: Arc<Ctx>,
 }
 
 fn client_name(context: &RequestContext<RoleServer>) -> String {
@@ -52,7 +53,10 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let tools: Vec<Tool> = Vec::new();
+        let tools: Vec<Tool> = tools::specs()
+            .into_iter()
+            .map(|t| Tool::new(t.name, t.description, Arc::new(t.input_schema)))
+            .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -62,11 +66,8 @@ impl ServerHandler for McpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let client = client_name(&context);
-        let _ = &self.cfg;
-        let out: Result<Value, ToolError> = Err(ToolError::InvalidArgument(format!(
-            "unknown tool {:?}",
-            request.name
-        )));
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        let out: Result<Value, ToolError> = tools::call(&self.ctx, &request.name, args).await;
         tracing::info!(client, tool = %request.name, ok = out.is_ok(), "tool call");
         Ok(result(out))
     }
@@ -80,8 +81,9 @@ pub fn service(cfg: Arc<Config>) -> StreamableHttpService<McpHandler, LocalSessi
         .with_allowed_origins(cfg.allowed_origins.clone())
         .enforce_origin_validation()
         .with_max_request_body_bytes(BODY_LIMIT);
+    let ctx = Arc::new(Ctx::new(cfg));
     StreamableHttpService::new(
-        move || Ok(McpHandler { cfg: cfg.clone() }),
+        move || Ok(McpHandler { ctx: ctx.clone() }),
         Arc::new(LocalSessionManager::default()),
         config,
     )

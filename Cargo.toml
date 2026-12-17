@@ -12,6 +12,7 @@ axum = "0.8"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
+quick-xml = "0.42.0"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rmcp = { version = "3.15", features = ["server", "transport-streamable-http-server"] }
