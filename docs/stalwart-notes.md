@@ -1,0 +1,51 @@
+# Stalwart notes
+
+What stalwart-mcp relies on in Stalwart, checked against a running server.
+Version: 1.3.1 (`stalwartlabs/stalwart:v1.3.1`, digest in
+`tests/support/stalwart.rs`).
+
+## A fresh server for tests
+
+`tests/support/stalwart.rs` does this for every test container:
+
+1. `docker create` the image with `STALWART_RECOVERY_ADMIN=admin:<random>` and
+   the loopback port mapping `127.0.0.1::8080`. The entrypoint is wrapped in
+   `timeout 900` so a container left behind by a crashed test process stops by
+   itself; `--rm` deletes it.
+2. Copy a minimal `/etc/stalwart/config.json` into it before starting:
+   `{"@type":"RocksDb","path":"/var/lib/stalwart/"}`. Without this file
+   Stalwart starts in bootstrap mode (setup through the web UI only).
+3. Start it and poll `GET /jmap/session` as `admin` until it answers 200.
+   With a configuration file and `STALWART_RECOVERY_ADMIN` set, the server
+   starts normally (not in recovery mode) and the HTTP listener on 8080 serves
+   JMAP and CalDAV. It logs a warning that the recovery administrator is set.
+4. As `admin`, one JMAP request with `urn:stalwart:jmap`:
+   `x:Domain/set` create `{"name": "example.com"}`, then `x:Account/set` create
+   `{"@type": "User", "name": "alice", "domainId": "#d",
+   "roles": {"@type": "User"},
+   "credentials": {"0": {"@type": "Password", "secret": "<random>"}}}`.
+5. As the account (its password), `x:AppPassword/set` create
+   `{"description": ..., "expiresAt": <RFC 3339>,
+   "permissions": {"@type": "Replace", "permissions": {"<name>": true, ...}}}`.
+   The response holds the generated `secret` (40 characters) once.
+6. Poll `PROPFIND` depth 0 on the calendar home with the app password until 207.
+
+A fresh container answers in about one second. At start Stalwart downloads its
+web UI bundle from GitHub; tests do not depend on it.
+
+## CalDAV
+
+- Discovery: `/.well-known/caldav` → 307. Principal:
+  `/dav/pal/alice%40example.com/`. Calendar home:
+  `/dav/cal/alice%40example.com/`. A new account has one calendar,
+  `/dav/cal/alice%40example.com/default/`.
+- Permission names in JSON are camelCase forms of Stalwart's `Permission`
+  enum (`DavCalGet` → `davCalGet`).
+
+## App password permissions
+
+Read path (iteration 1): `authenticate`, `davCalPropFind`, `davCalGet`,
+`davCalQuery`, `davCalMultiGet`, `davPrincipalList`, `davPrincipalMatch`,
+`davPrincipalSearch`, `davPrincipalSearchPropSet`, `davExpandProperty`,
+`davSyncCollection`. Not granted: `calendarSchedulingSend` and everything
+outside CalDAV calendars.

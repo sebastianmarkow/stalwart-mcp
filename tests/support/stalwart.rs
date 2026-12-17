@@ -1,0 +1,379 @@
+//! A throwaway Stalwart server in Docker for integration tests.
+//!
+//! Each `TestStalwart` is a fresh container of the pinned image (override with
+//! `STALWART_IMAGE`), bootstrapped with one domain, one account and one
+//! calendar-only app password. See `docs/stalwart-notes.md`.
+
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub const DEFAULT_IMAGE: &str = "stalwartlabs/stalwart:v1.3.1@sha256:da0483a0799aee8ceba5233e85c89ca7aff26ad07c4b14aeab4c56a2e37d402a";
+
+/// Longest a test container may live, in case the test process dies without
+/// cleaning up.
+const MAX_LIFETIME_SECS: u32 = 900;
+
+pub const DOMAIN: &str = "example.com";
+pub const USER_NAME: &str = "alice";
+
+/// Permissions of the app password the server uses: read access to calendars
+/// over CalDAV and nothing else.
+pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "davCalPropFind",
+    "davCalGet",
+    "davCalQuery",
+    "davCalMultiGet",
+    "davPrincipalList",
+    "davPrincipalMatch",
+    "davPrincipalSearch",
+    "davPrincipalSearchPropSet",
+    "davExpandProperty",
+    "davSyncCollection",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub enum Creds {
+    Admin,
+    Account,
+    AppPassword,
+}
+
+pub struct TestStalwart {
+    pub http_base: url::Url,
+    pub user: String,
+    pub app_password: String,
+    container: String,
+    admin_password: String,
+    account_password: String,
+    account_id: String,
+}
+
+static CONTAINERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+extern "C" fn remove_containers() {
+    if let Ok(ids) = CONTAINERS.lock() {
+        for id in ids.iter() {
+            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+        }
+    }
+}
+
+fn random_secret() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn docker(args: &[&str]) -> String {
+    let out = Command::new("docker")
+        .args(args)
+        .output()
+        .expect("Docker not reachable: is the docker CLI installed?");
+    assert!(
+        out.status.success(),
+        "docker {} failed: {}",
+        args.first().unwrap_or(&""),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+impl TestStalwart {
+    pub async fn start() -> TestStalwart {
+        let info = Command::new("docker").args(["info"]).output();
+        assert!(
+            matches!(&info, Ok(o) if o.status.success()),
+            "Docker not reachable: start Docker (for example `colima start`) to run integration tests"
+        );
+
+        let image = std::env::var("STALWART_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.to_string());
+        let admin_password = random_secret();
+        let recovery = format!("STALWART_RECOVERY_ADMIN=admin:{admin_password}");
+        let entrypoint_cmd = format!(
+            "exec timeout {MAX_LIFETIME_SECS} /usr/local/bin/stalwart --config /etc/stalwart/config.json"
+        );
+        let container = docker(&[
+            "create",
+            "--rm",
+            "--label",
+            "stalwart-mcp-test=1",
+            "-p",
+            "127.0.0.1::8080",
+            "-e",
+            &recovery,
+            "--entrypoint",
+            "/bin/sh",
+            &image,
+            "-c",
+            &entrypoint_cmd,
+        ]);
+        {
+            let mut ids = CONTAINERS.lock().unwrap();
+            if ids.is_empty() {
+                unsafe {
+                    libc::atexit(remove_containers);
+                }
+            }
+            ids.push(container.clone());
+        }
+
+        let dir = std::env::temp_dir().join(format!("stalwart-mcp-test-{}", random_secret()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(
+            &config,
+            r#"{"@type":"RocksDb","path":"/var/lib/stalwart/"}"#,
+        )
+        .unwrap();
+        docker(&[
+            "cp",
+            config.to_str().unwrap(),
+            &format!("{container}:/etc/stalwart/config.json"),
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+        docker(&["start", &container]);
+
+        let port = docker(&["port", &container, "8080"]);
+        let port = port
+            .lines()
+            .next()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+        let http_base = url::Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+
+        let mut s = TestStalwart {
+            http_base,
+            user: format!("{USER_NAME}@{DOMAIN}"),
+            app_password: String::new(),
+            container,
+            admin_password,
+            account_password: random_secret(),
+            account_id: String::new(),
+        };
+        s.wait_for_admin().await;
+        s.create_account().await;
+        s.account_id = s.session(Creds::Account).await["primaryAccounts"]["urn:stalwart:jmap"]
+            .as_str()
+            .expect("account id in session")
+            .to_string();
+        s.app_password = s.create_app_password(APP_PASSWORD_PERMISSIONS).await;
+        s.wait_for_dav().await;
+        s
+    }
+
+    fn creds(&self, creds: Creds) -> (String, &str) {
+        match creds {
+            Creds::Admin => ("admin".to_string(), &self.admin_password),
+            Creds::Account => (self.user.clone(), &self.account_password),
+            Creds::AppPassword => (self.user.clone(), &self.app_password),
+        }
+    }
+
+    /// The account's CalDAV calendar home, e.g. `/dav/cal/alice%40example.com/`.
+    pub fn calendar_home(&self) -> String {
+        format!("/dav/cal/{USER_NAME}%40{DOMAIN}/")
+    }
+
+    /// JMAP account id of the test account.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// One HTTP request to Stalwart with the given credentials. Returns status,
+    /// body and the ETag header.
+    pub async fn raw(
+        &self,
+        creds: Creds,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, Option<String>) {
+        let (user, password) = self.creds(creds);
+        let url = self.http_base.join(path).unwrap();
+        let mut req = reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
+            .basic_auth(user, Some(password));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(b) = body {
+            req = req.body(b.to_string());
+        }
+        let resp = req.send().await.expect("request to Stalwart");
+        let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, resp.text().await.unwrap_or_default(), etag)
+    }
+
+    /// One JMAP request (`/jmap/`) with the given credentials.
+    pub async fn jmap(&self, creds: Creds, body: Value) -> (u16, Value) {
+        let (status, text, _) = self
+            .raw(
+                creds,
+                "POST",
+                "/jmap/",
+                Some(&body.to_string()),
+                &[("Content-Type", "application/json")],
+            )
+            .await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    pub async fn session(&self, creds: Creds) -> Value {
+        let (status, text, _) = self.raw(creds, "GET", "/jmap/session", None, &[]).await;
+        assert_eq!(status, 200, "JMAP session for {creds:?}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Creates an app password for the account with `Replace` permissions and
+    /// an expiry one day ahead; returns its secret.
+    pub async fn create_app_password(&self, permissions: &[&str]) -> String {
+        let perms: serde_json::Map<String, Value> = permissions
+            .iter()
+            .map(|p| (p.to_string(), Value::Bool(true)))
+            .collect();
+        let expires = rfc3339_in_one_day();
+        let (status, resp) = self
+            .jmap(
+                Creds::Account,
+                json!({
+                    "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+                    "methodCalls": [["x:AppPassword/set", {
+                        "create": {"p": {
+                            "description": "stalwart-mcp test",
+                            "expiresAt": expires,
+                            "permissions": {"@type": "Replace", "permissions": perms}
+                        }}
+                    }, "0"]]
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        resp["methodResponses"][0][1]["created"]["p"]["secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("app password not created: {}", redact(&resp)))
+            .to_string()
+    }
+
+    async fn wait_for_admin(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let ok = reqwest::Client::new()
+                .get(self.http_base.join("/jmap/session").unwrap())
+                .basic_auth("admin", Some(&self.admin_password))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ok {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Stalwart did not come up within 60 s"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn create_account(&self) {
+        let (status, resp) = self
+            .jmap(
+                Creds::Admin,
+                json!({
+                    "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+                    "methodCalls": [
+                        ["x:Domain/set", {"create": {"d": {"name": DOMAIN}}}, "0"],
+                        ["x:Account/set", {"create": {"a": {
+                            "@type": "User",
+                            "name": USER_NAME,
+                            "domainId": "#d",
+                            "roles": {"@type": "User"},
+                            "credentials": {"0": {"@type": "Password", "secret": self.account_password}}
+                        }}}, "1"]
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        for i in 0..2 {
+            assert!(
+                resp["methodResponses"][i][1]["created"].is_object(),
+                "bootstrap step {i} failed: {}",
+                redact(&resp)
+            );
+        }
+    }
+
+    async fn wait_for_dav(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, _, _) = self
+                .raw(
+                    Creds::AppPassword,
+                    "PROPFIND",
+                    &self.calendar_home(),
+                    None,
+                    &[("Depth", "0")],
+                )
+                .await;
+            if status == 207 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CalDAV not ready within 30 s (last status {status})"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+impl Drop for TestStalwart {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.container])
+            .output();
+        if let Ok(mut ids) = CONTAINERS.lock() {
+            ids.retain(|id| id != &self.container);
+        }
+    }
+}
+
+/// Removes every `"secret"` value from a JSON value before it is printed.
+pub fn redact(v: &Value) -> String {
+    let mut v = v.clone();
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m.iter_mut() {
+                    if k == "secret" {
+                        *val = Value::String("<redacted>".into());
+                    } else {
+                        walk(val);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut v);
+    v.to_string()
+}
+
+fn rfc3339_in_one_day() -> String {
+    let t = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
+    t.round(jiff::Unit::Second).unwrap().to_string()
+}
