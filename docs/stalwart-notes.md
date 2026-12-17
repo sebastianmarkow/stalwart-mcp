@@ -63,3 +63,24 @@ No way was found to read a credential's effective permissions back (the JMAP
 session lists the server's capabilities, not the credential's), so
 `calendarSchedulingSend` is checked by behaviour in iteration 2, when the
 password gets write permissions.
+
+## Concurrency limit
+
+Stalwart allows 4 concurrent requests per account by default
+(`maxConcurrentRequests` in the JMAP session) and applies it to CalDAV too.
+A request over the limit gets `400` with a JMAP problem body
+`{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}`.
+The limit is shared by every client of the account, so stalwart-mcp sends at
+most 2 requests at once and retries a refused one with backoff (50 ms doubling
+to 1.6 s, with jitter). Test: `parallel_calls_stay_within_stalwart_concurrency_limit`.
+
+## Recurring events
+
+Stalwart honours CalDAV `<C:expand>`, but returns every occurrence in UTC:
+all-day dates become midnight UTC and floating times become UTC, so the
+original form is lost. stalwart-mcp therefore asks Stalwart only to select
+the objects (`time-range` widened by two days for floating and all-day
+times) and expands recurrences itself with `calcard` (Stalwart's own library),
+reading floating and all-day times in the requested time zone. `calcard`
+expands by count from the first occurrence; the cap is 50,000 occurrences per
+object.

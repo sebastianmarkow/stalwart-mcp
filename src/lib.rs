@@ -2,6 +2,7 @@ pub mod caldav;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod ical;
 pub mod ids;
 pub mod keys;
 pub mod mcp;

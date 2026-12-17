@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//stalwart-mcp tests//EN
+BEGIN:VEVENT
+UID:event-long@example.com
+DTSTAMP:20260101T000000Z
+DTSTART:20260901T090000Z
+DTEND:20260901T100000Z
+SUMMARY:Long description
+DESCRIPTION:Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ipsum dolor sit amet, Lorem ip
+END:VEVENT
+END:VCALENDAR

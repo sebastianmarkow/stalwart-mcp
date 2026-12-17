@@ -62,7 +62,7 @@ pub struct Config {
     /// `Host` header values accepted (DNS rebinding protection): loopback
     /// names, the listen address, and the configured public host names.
     pub allowed_hosts: Vec<String>,
-    pub default_timezone: jiff::tz::TimeZone,
+    pub default_timezone: chrono_tz::Tz,
 }
 
 #[derive(serde::Deserialize)]
@@ -147,7 +147,7 @@ impl Config {
             return Err(invalid("stalwart.password_file is empty"));
         }
 
-        let default_timezone = jiff::tz::TimeZone::get(&raw.default_timezone).map_err(|_| {
+        let default_timezone: chrono_tz::Tz = raw.default_timezone.parse().map_err(|_| {
             invalid(format!(
                 "default_timezone \"{}\" is not an IANA time zone",
                 raw.default_timezone
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(cfg.listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(cfg.keys.len(), 1);
         assert_eq!(cfg.keys[0].sha256[..4], [0xba, 0x78, 0x16, 0xbf]);
-        assert_eq!(cfg.default_timezone.iana_name(), Some("Europe/Berlin"));
+        assert_eq!(cfg.default_timezone.name(), "Europe/Berlin");
         assert!(cfg.allowed_origins.is_empty());
     }
 

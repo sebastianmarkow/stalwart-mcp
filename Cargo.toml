@@ -10,8 +10,10 @@ publish = false
 [dependencies]
 axum = "0.8"
 base64 = "0.23"
+calcard = "0.3.14"
+chrono = "0.4"
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
-jiff = { version = "1.1", features = ["serde", "tzdb-bundle-always"] }
 quick-xml = "0.42.0"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -29,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }
 
 [dev-dependencies]
+futures = "0.3"
 libc = "0.2.191"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rmcp = { version = "3.15", features = ["client", "transport-streamable-http-client-reqwest"] }

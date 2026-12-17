@@ -10,14 +10,58 @@ use support::stalwart::{Creds, TestStalwart, shared};
 /// Fixtures created once per container.
 static FIXTURES: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
+fn mkcalendar_body(name: &str, color: &str, comp: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:A="http://apple.com/ns/ical/"><D:set><D:prop><D:displayname>{name}</D:displayname><A:calendar-color>{color}</A:calendar-color><C:supported-calendar-component-set><C:comp name="{comp}"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>"#
+    )
+}
+
+/// Collections: `default/` (Stalwart's), `errands/` (tasks only), `work/`
+/// (events only). Fixture files go to `work/` when named `work-*`, to
+/// `errands/` when named `errands-*`, else to `default/`.
 async fn stalwart() -> &'static TestStalwart {
     let s = shared().await;
     FIXTURES
         .get_or_init(|| async {
-            let body = r#"<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:A="http://apple.com/ns/ical/"><D:set><D:prop><D:displayname>Errands</D:displayname><A:calendar-color>#FF2968FF</A:calendar-color><C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>"#;
-            let path = format!("{}errands/", s.calendar_home());
-            let (status, _, _) = s.raw(Creds::Account, "MKCALENDAR", &path, Some(body), &[]).await;
-            assert_eq!(status, 201, "MKCALENDAR errands");
+            for (dir, name, color, comp) in [
+                ("errands", "Errands", "#FF2968FF", "VTODO"),
+                ("work", "Work", "#1BADF8FF", "VEVENT"),
+            ] {
+                let path = format!("{}{dir}/", s.calendar_home());
+                let body = mkcalendar_body(name, color, comp);
+                let (status, _, _) = s
+                    .raw(Creds::Account, "MKCALENDAR", &path, Some(&body), &[])
+                    .await;
+                assert_eq!(status, 201, "MKCALENDAR {dir}");
+            }
+            let mut files: Vec<_> = std::fs::read_dir("tests/fixtures")
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "ics"))
+                .collect();
+            files.sort();
+            for f in files {
+                let name = f.file_name().unwrap().to_str().unwrap().to_string();
+                let dir = if name.starts_with("work-") {
+                    "work"
+                } else if name.starts_with("errands-") {
+                    "errands"
+                } else {
+                    "default"
+                };
+                let body = std::fs::read_to_string(&f).unwrap();
+                let path = format!("{}{dir}/{name}", s.calendar_home());
+                let (status, _, _) = s
+                    .raw(
+                        Creds::Account,
+                        "PUT",
+                        &path,
+                        Some(&body),
+                        &[("Content-Type", "text/calendar")],
+                    )
+                    .await;
+                assert!(status == 201 || status == 204, "PUT {name}: {status}");
+            }
         })
         .await;
     s
@@ -87,4 +131,248 @@ async fn unreachable_stalwart_is_upstream_error() {
     let (err, out) = call(&c, "list_collections", json!({})).await;
     assert!(err);
     assert_eq!(out["error"], "upstream_error");
+}
+
+async fn events(c: &McpClient, args: Value) -> Value {
+    let (err, out) = call(c, "list_events", args).await;
+    assert!(!err, "{out}");
+    out
+}
+
+fn starts(out: &Value) -> Vec<String> {
+    out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["start"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn single_event_in_range() {
+    let (_s, c) = connect().await;
+    let out = events(&c, json!({"from": "2026-02-02", "to": "2026-02-03"})).await;
+    let list = out["events"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{out}");
+    let e = &list[0];
+    assert_eq!(e["summary"], "Dentist");
+    assert_eq!(e["location"], "Main Street 1");
+    assert_eq!(e["start"], "2026-02-02T10:00:00+01:00");
+    assert_eq!(e["end"], "2026-02-02T11:00:00+01:00");
+    assert_eq!(e["time_zone"], "Europe/Berlin");
+    assert_eq!(e["all_day"], false);
+    assert_eq!(e["status"], "confirmed");
+    assert_eq!(e["recurring"], false);
+    assert_eq!(e["has_attendees"], false);
+    assert_eq!(e["uid"], "event-single@example.com");
+    assert!(e["etag"].as_str().is_some_and(|t| !t.is_empty()));
+    assert_eq!(out["truncated"], false);
+}
+
+#[tokio::test]
+async fn event_outside_range_excluded() {
+    let (_s, c) = connect().await;
+    let out = events(
+        &c,
+        json!({"from": "2026-02-02T11:00:00+01:00", "to": "2026-02-02T12:00:00+01:00"}),
+    )
+    .await;
+    assert_eq!(
+        out["events"],
+        json!([]),
+        "event ending exactly at from is excluded"
+    );
+}
+
+#[tokio::test]
+async fn all_day_multi_day_overlap_edges() {
+    let (_s, c) = connect().await;
+    let trip = |out: &Value| {
+        out["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["summary"] == "Trip")
+    };
+    let last_day = events(&c, json!({"from": "2026-03-12", "to": "2026-03-13"})).await;
+    assert!(trip(&last_day), "last day of the trip overlaps: {last_day}");
+    let e = &last_day["events"][0];
+    assert_eq!(e["all_day"], true);
+    assert_eq!(e["start"], "2026-03-10");
+    assert_eq!(e["end"], "2026-03-13");
+    assert!(
+        !trip(&events(&c, json!({"from": "2026-03-13", "to": "2026-03-14"})).await),
+        "ends at from"
+    );
+    assert!(
+        !trip(&events(&c, json!({"from": "2026-03-09", "to": "2026-03-10"})).await),
+        "starts at to"
+    );
+}
+
+#[tokio::test]
+async fn weekly_series_with_override_and_exdate() {
+    let (_s, c) = connect().await;
+    let out = events(&c, json!({"from": "2026-04-01", "to": "2026-05-10"})).await;
+    assert_eq!(
+        starts(&out),
+        [
+            "2026-04-06T09:00:00+02:00",
+            "2026-04-13T11:00:00+02:00",
+            "2026-04-27T09:00:00+02:00",
+            "2026-05-04T09:00:00+02:00",
+        ]
+    );
+    let list = out["events"].as_array().unwrap();
+    assert!(list.iter().all(|e| e["recurring"] == true));
+    assert_eq!(list[1]["summary"], "Standup (moved)");
+    assert_eq!(list[1]["recurrence_id"], "2026-04-13T09:00:00+02:00");
+    assert_eq!(
+        list[0]["id"], list[1]["id"],
+        "occurrences share the resource id"
+    );
+}
+
+#[tokio::test]
+async fn windows_tzid_event() {
+    let (_s, c) = connect().await;
+    let out = events(&c, json!({"from": "2026-05-20", "to": "2026-05-21"})).await;
+    let e = &out["events"][0];
+    assert_eq!(e["summary"], "Quarterly review");
+    assert_eq!(e["start"], "2026-05-20T14:00:00+02:00");
+    assert_eq!(e["time_zone"], "W. Europe Standard Time");
+}
+
+#[tokio::test]
+async fn floating_event_has_null_time_zone() {
+    let (_s, c) = connect().await;
+    let out = events(&c, json!({"from": "2026-06-03", "to": "2026-06-04"})).await;
+    let e = &out["events"][0];
+    assert_eq!(e["summary"], "Morning run");
+    assert_eq!(e["start"], "2026-06-03T07:00:00");
+    assert_eq!(e["time_zone"], Value::Null);
+}
+
+#[tokio::test]
+async fn text_filter() {
+    let (_s, c) = connect().await;
+    let hit = events(
+        &c,
+        json!({"from": "2026-02-01", "to": "2026-02-28", "text": "DENTIST"}),
+    )
+    .await;
+    assert_eq!(hit["events"].as_array().unwrap().len(), 1);
+    let by_location = events(
+        &c,
+        json!({"from": "2026-02-01", "to": "2026-02-28", "text": "main street"}),
+    )
+    .await;
+    assert_eq!(by_location["events"].as_array().unwrap().len(), 1);
+    let miss = events(
+        &c,
+        json!({"from": "2026-02-01", "to": "2026-02-28", "text": "zzz"}),
+    )
+    .await;
+    assert_eq!(miss["events"], json!([]));
+}
+
+#[tokio::test]
+async fn collection_filter() {
+    let (_s, c) = connect().await;
+    let (_, cols) = call(&c, "list_collections", json!({})).await;
+    let work = find(&cols, "collections", "name", "Work")["id"].clone();
+    let all = events(&c, json!({"from": "2026-10-05", "to": "2026-10-06"})).await;
+    assert_eq!(all["events"].as_array().unwrap().len(), 2, "{all}");
+    let only = events(
+        &c,
+        json!({"from": "2026-10-05", "to": "2026-10-06", "collection_ids": [work]}),
+    )
+    .await;
+    let list = only["events"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{only}");
+    assert_eq!(list[0]["summary"], "Planning");
+    assert_eq!(list[0]["collection_id"], work);
+}
+
+#[tokio::test]
+async fn limit_truncates_in_order() {
+    let (_s, c) = connect().await;
+    let out = events(
+        &c,
+        json!({"from": "2026-07-01", "to": "2026-07-08", "limit": 5}),
+    )
+    .await;
+    let names: Vec<_> = out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Batch 1", "Batch 2", "Batch 3", "Batch 4", "Batch 5"]
+    );
+    assert_eq!(out["truncated"], true);
+}
+
+#[tokio::test]
+async fn description_cut_to_300_chars() {
+    let (_s, c) = connect().await;
+    let out = events(&c, json!({"from": "2026-09-01", "to": "2026-09-02"})).await;
+    let d = out["events"][0]["description"].as_str().unwrap();
+    assert_eq!(d.chars().count(), 301, "300 characters and an ellipsis");
+    assert!(d.ends_with('…'));
+}
+
+#[tokio::test]
+async fn to_before_from_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "2026-02-03", "to": "2026-02-02"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}
+
+#[tokio::test]
+async fn bad_time_zone_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "Mars/Olympus"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}
+
+/// Stalwart allows 4 concurrent requests per account by default and answers
+/// more with a 400 `maxConcurrentRequests` error. Three servers (like three
+/// clients of one account) with many parallel calls each must all succeed.
+#[tokio::test]
+async fn parallel_calls_stay_within_stalwart_concurrency_limit() {
+    let mut clients = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..3 {
+        let (s, c) = connect().await;
+        servers.push(s);
+        clients.push(c);
+    }
+    let mut calls = Vec::new();
+    for c in &clients {
+        for _ in 0..6 {
+            calls.push(call(
+                c,
+                "list_events",
+                json!({"from": "2026-04-01", "to": "2026-05-10"}),
+            ));
+        }
+    }
+    for (err, out) in futures::future::join_all(calls).await {
+        assert!(!err, "{out}");
+    }
 }

@@ -407,8 +407,8 @@ pub fn redact(v: &Value) -> String {
 }
 
 fn rfc3339_in_one_day() -> String {
-    let t = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
-    t.round(jiff::Unit::Second).unwrap().to_string()
+    (chrono::Utc::now() + chrono::TimeDelta::hours(24))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 static SHARED: tokio::sync::OnceCell<TestStalwart> = tokio::sync::OnceCell::const_new();

@@ -31,8 +31,18 @@ pub struct RawItem {
     pub ical: String,
 }
 
+/// Requests this server sends to Stalwart at once. Stalwart allows 4
+/// concurrent requests per account by default (`maxConcurrentRequests`),
+/// shared with the account's other clients.
+const MAX_IN_FLIGHT: usize = 2;
+
+/// Waits before retrying a request Stalwart refused for exceeding its
+/// concurrency limit (another client of the account may hold the slots).
+const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
 pub struct CalDav {
     http: reqwest::Client,
+    in_flight: tokio::sync::Semaphore,
     base: url::Url,
     user: String,
     password: Secret,
@@ -60,6 +70,7 @@ impl CalDav {
             .map_err(|_| ToolError::Upstream)?;
         let mut dav = CalDav {
             http,
+            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             base: cfg.url.clone(),
             user: cfg.username.clone(),
             password: cfg.password.clone(),
@@ -135,6 +146,63 @@ impl CalDav {
         Ok(out)
     }
 
+    /// `calendar-query` REPORT on one collection for events or tasks, with an
+    /// optional time range (UTC). Returns each matching resource in full.
+    pub async fn query(
+        &self,
+        collection_href: &str,
+        comp: Comp,
+        range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+    ) -> Result<Vec<RawItem>, ToolError> {
+        let name = match comp {
+            Comp::Event => "VEVENT",
+            Comp::Task => "VTODO",
+        };
+        let time_range = range
+            .map(|(start, end)| {
+                format!(
+                    r#"<C:time-range start="{}" end="{}"/>"#,
+                    start.format("%Y%m%dT%H%M%SZ"),
+                    end.format("%Y%m%dT%H%M%SZ")
+                )
+            })
+            .unwrap_or_default();
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{time_range}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
+        );
+        let (status, text) = self
+            .send(
+                Method::from_bytes(b"REPORT").unwrap(),
+                collection_href,
+                &[("Depth", "1")],
+                Some(&body),
+            )
+            .await?;
+        if status != StatusCode::MULTI_STATUS {
+            tracing::warn!(%status, "unexpected REPORT status from Stalwart");
+            return Err(ToolError::Upstream);
+        }
+        let responses = xml::multistatus(&text).map_err(|e| {
+            tracing::warn!(error = %e, "unreadable REPORT response from Stalwart");
+            ToolError::Upstream
+        })?;
+        Ok(responses
+            .into_iter()
+            .filter_map(|r| {
+                let ical = r.prop(CALDAV, "calendar-data")?.text.clone();
+                let etag = r
+                    .prop(DAV, "getetag")
+                    .map(|e| e.text.trim().to_string())
+                    .unwrap_or_default();
+                Some(RawItem {
+                    href: href_path(&r.href),
+                    etag,
+                    ical,
+                })
+            })
+            .collect())
+    }
+
     async fn propfind(
         &self,
         path: &str,
@@ -160,7 +228,8 @@ impl CalDav {
     }
 
     /// Sends a request; maps 401/403 to `UpstreamAuth`, 404 to `NotFound`,
-    /// transport errors to `Upstream`. Response bodies are never logged.
+    /// transport errors to `Upstream`. Retries when Stalwart refuses it for
+    /// its per-account concurrency limit. Response bodies are never logged.
     async fn send(
         &self,
         method: Method,
@@ -169,29 +238,75 @@ impl CalDav {
         body: Option<&str>,
     ) -> Result<(StatusCode, String), ToolError> {
         let url = self.base.join(path).map_err(|_| ToolError::InvalidId)?;
-        let mut req = self
-            .http
-            .request(method, url)
-            .basic_auth(&self.user, Some(self.password.expose()))
-            .header("Content-Type", "application/xml; charset=utf-8");
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        if let Some(b) = body {
-            req = req.body(b.to_string());
-        }
-        let resp = req.send().await.map_err(|e| {
-            tracing::warn!(error = %e.without_url(), "Stalwart request failed");
-            ToolError::Upstream
-        })?;
-        let status = resp.status();
-        match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                tracing::warn!(%status, "Stalwart refused the app password");
-                Err(ToolError::UpstreamAuth)
+        let _permit = self
+            .in_flight
+            .acquire()
+            .await
+            .map_err(|_| ToolError::Upstream)?;
+        let mut backoff = LIMIT_BACKOFF_MS.iter();
+        loop {
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .basic_auth(&self.user, Some(self.password.expose()))
+                .header("Content-Type", "application/xml; charset=utf-8");
+            for (k, v) in headers {
+                req = req.header(*k, *v);
             }
-            StatusCode::NOT_FOUND => Err(ToolError::NotFound),
-            _ => Ok((status, resp.text().await.map_err(|_| ToolError::Upstream)?)),
+            if let Some(b) = body {
+                req = req.body(b.to_string());
+            }
+            let resp = req.send().await.map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Stalwart request failed");
+                ToolError::Upstream
+            })?;
+            let status = resp.status();
+            match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    tracing::warn!(%status, "Stalwart refused the app password");
+                    return Err(ToolError::UpstreamAuth);
+                }
+                StatusCode::NOT_FOUND => return Err(ToolError::NotFound),
+                _ => {}
+            }
+            let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
+            if is_concurrency_limit(status, &text) {
+                match backoff.next() {
+                    Some(ms) => {
+                        let jitter = rand::random::<u64>() % (ms / 2 + 1);
+                        tokio::time::sleep(Duration::from_millis(ms + jitter)).await;
+                        continue;
+                    }
+                    None => {
+                        tracing::warn!("Stalwart concurrency limit still reached after retries");
+                        return Err(ToolError::Upstream);
+                    }
+                }
+            }
+            return Ok((status, text));
         }
+    }
+}
+
+/// Stalwart's answer to a request over the account's concurrency limit:
+/// 400 (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
+fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
+    (status == StatusCode::BAD_REQUEST || status == StatusCode::TOO_MANY_REQUESTS)
+        && body.contains("maxConcurrentRequests")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_stalwart_concurrency_limit() {
+        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
+        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            "malformed REPORT"
+        ));
+        assert!(!is_concurrency_limit(StatusCode::MULTI_STATUS, body));
     }
 }
