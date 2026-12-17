@@ -154,11 +154,7 @@ impl CalDav {
         comp: Comp,
         range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
     ) -> Result<Vec<RawItem>, ToolError> {
-        let name = match comp {
-            Comp::Event => "VEVENT",
-            Comp::Task => "VTODO",
-        };
-        let time_range = range
+        let filter = range
             .map(|(start, end)| {
                 format!(
                     r#"<C:time-range start="{}" end="{}"/>"#,
@@ -167,6 +163,33 @@ impl CalDav {
                 )
             })
             .unwrap_or_default();
+        self.report(collection_href, comp, &filter).await
+    }
+
+    /// Every recurring object (with an `RRULE`) in a collection. Stalwart's
+    /// time-range filter only considers the first `maxRecurrenceExpansions`
+    /// occurrences of a series (3000 by default), so long-running series
+    /// are fetched this way and expanded here.
+    pub async fn query_recurring(
+        &self,
+        collection_href: &str,
+        comp: Comp,
+    ) -> Result<Vec<RawItem>, ToolError> {
+        self.report(collection_href, comp, r#"<C:prop-filter name="RRULE"/>"#)
+            .await
+    }
+
+    async fn report(
+        &self,
+        collection_href: &str,
+        comp: Comp,
+        filter: &str,
+    ) -> Result<Vec<RawItem>, ToolError> {
+        let name = match comp {
+            Comp::Event => "VEVENT",
+            Comp::Task => "VTODO",
+        };
+        let time_range = filter;
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{time_range}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
         );

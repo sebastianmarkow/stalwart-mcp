@@ -96,59 +96,141 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     // the server-side filter so none are missed, then filter exactly.
     let margin = chrono::TimeDelta::days(2);
     let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, Value)> = Vec::new();
-    for (collection_id, c) in &collections {
-        for item in dav
+    let mut warnings: Vec<String> = Vec::new();
+    for (collection_id, c) in collections {
+        let mut items = dav
             .query(&c.href, Comp::Event, Some((from - margin, to + margin)))
-            .await?
-        {
-            let Ok(id) = ids::encode(dav.home(), &item.href) else {
-                continue;
-            };
-            let Some(cal) = ical::parse(&item.ical) else {
-                tracing::warn!(href = %item.href, "unparseable calendar object skipped");
-                continue;
-            };
-            for o in ical::event_occurrences(&cal, from, to, tz) {
-                let summary = ical::text(o.comp, calcard::icalendar::ICalendarProperty::Summary);
-                let location = ical::text(o.comp, calcard::icalendar::ICalendarProperty::Location);
-                if let Some(n) = &needle {
-                    let hit = [&summary, &location]
-                        .iter()
-                        .any(|f| f.as_ref().is_some_and(|t| t.to_lowercase().contains(n)));
-                    if !hit {
-                        continue;
-                    }
-                }
-                let description =
-                    ical::text(o.comp, calcard::icalendar::ICalendarProperty::Description)
-                        .map(|d| ical::cut(&d, ical::LIST_DESCRIPTION_CHARS));
-                let value = json!({
-                    "id": id,
-                    "collection_id": collection_id,
-                    "uid": o.comp.uid(),
-                    "etag": item.etag,
-                    "summary": summary,
-                    "start": ical::format_time(&o.start, &o.anchor),
-                    "end": ical::format_time(&o.end, &o.anchor),
-                    "all_day": o.anchor == ical::Anchor::AllDay,
-                    "time_zone": ical::time_zone_name(&o.anchor),
-                    "location": location,
-                    "status": ical::status(o.comp),
-                    "recurring": o.recurrence_id.is_some(),
-                    "recurrence_id": o.recurrence_id,
-                    "has_attendees": ical::has_attendees(o.comp),
-                    "description": description,
-                });
-                found.push((
-                    o.start.with_timezone(&chrono::Utc),
-                    summary.unwrap_or_default(),
-                    value,
-                ));
+            .await?;
+        for item in dav.query_recurring(&c.href, Comp::Event).await? {
+            if !items.iter().any(|i| i.href == item.href) {
+                items.push(item);
             }
+        }
+        let home = dav.home().to_string();
+        let needle = needle.clone();
+        // Expansion is CPU work; keep it off the async workers.
+        let (mut part, cut) = tokio::task::spawn_blocking(move || {
+            occurrences_json(
+                items,
+                &home,
+                &collection_id,
+                from,
+                to,
+                tz,
+                needle.as_deref(),
+                ical::MAX_OCCURRENCES,
+            )
+        })
+        .await
+        .map_err(|_| ToolError::Upstream)?;
+        found.append(&mut part);
+        for id in cut {
+            warnings.push(format!(
+                "recurring event {id} has too many occurrences before this range to expand; \
+                 some of its occurrences may be missing"
+            ));
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let truncated = found.len() > limit;
-    let events: Vec<Value> = found.into_iter().take(limit).map(|(_, _, v)| v).collect();
-    Ok(json!({"events": events, "truncated": truncated}))
+    let (events, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
+    let mut out = json!({"events": events, "truncated": truncated});
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
+
+type Found = (chrono::DateTime<chrono::Utc>, String, Value);
+
+/// Occurrences of the given calendar objects as list entries, plus the ids
+/// of objects whose expansion was cut.
+#[allow(clippy::too_many_arguments)]
+fn occurrences_json(
+    items: Vec<crate::caldav::RawItem>,
+    home: &str,
+    collection_id: &str,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    tz: chrono_tz::Tz,
+    needle: Option<&str>,
+    cap: usize,
+) -> (Vec<Found>, Vec<String>) {
+    use calcard::icalendar::ICalendarProperty;
+    let mut found = Vec::new();
+    let mut cut = Vec::new();
+    for item in items {
+        let Ok(id) = ids::encode(home, &item.href) else {
+            continue;
+        };
+        let Some(cal) = ical::parse(&item.ical) else {
+            tracing::warn!(href = %item.href, "unparseable calendar object skipped");
+            continue;
+        };
+        let (occurrences, incomplete) = ical::event_occurrences_capped(&cal, from, to, tz, cap);
+        if incomplete {
+            cut.push(id.clone());
+        }
+        for o in occurrences {
+            let summary = ical::text(o.comp, ICalendarProperty::Summary);
+            let location = ical::text(o.comp, ICalendarProperty::Location);
+            if let Some(n) = needle {
+                let hit = [&summary, &location]
+                    .iter()
+                    .any(|f| f.as_ref().is_some_and(|t| t.to_lowercase().contains(n)));
+                if !hit {
+                    continue;
+                }
+            }
+            let description = ical::text(o.comp, ICalendarProperty::Description)
+                .map(|d| ical::cut(&d, ical::LIST_DESCRIPTION_CHARS));
+            let value = json!({
+                "id": id,
+                "collection_id": collection_id,
+                "uid": o.comp.uid(),
+                "etag": item.etag,
+                "summary": summary,
+                "start": ical::format_time(&o.start, &o.anchor),
+                "end": ical::format_time(&o.end, &o.anchor),
+                "all_day": o.anchor == ical::Anchor::AllDay,
+                "time_zone": ical::time_zone_name(&o.anchor),
+                "location": location,
+                "status": ical::status(o.comp),
+                "recurring": o.recurrence_id.is_some(),
+                "recurrence_id": o.recurrence_id,
+                "has_attendees": ical::has_attendees(o.comp),
+                "description": description,
+            });
+            found.push((
+                o.start.with_timezone(&chrono::Utc),
+                summary.unwrap_or_default(),
+                value,
+            ));
+        }
+    }
+    (found, cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_expansion_names_the_item() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20200101T000000Z\r\nDTSTART:20200101T000000Z\r\nDTEND:20200101T000100Z\r\nRRULE:FREQ=MINUTELY\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let home = "/dav/cal/a/";
+        let item = crate::caldav::RawItem {
+            href: "/dav/cal/a/default/m.ics".into(),
+            etag: "\"1\"".into(),
+            ical: ics.into(),
+        };
+        let from = "2026-06-01T00:00:00Z".parse().unwrap();
+        let to = "2026-06-01T00:10:00Z".parse().unwrap();
+        let (found, cut) =
+            occurrences_json(vec![item], home, "c", from, to, chrono_tz::UTC, None, 4096);
+        assert!(found.is_empty());
+        assert_eq!(
+            cut,
+            [ids::encode(home, "/dav/cal/a/default/m.ics").unwrap()]
+        );
+    }
 }

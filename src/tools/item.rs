@@ -31,6 +31,23 @@ pub fn spec() -> ToolSpec {
     }
 }
 
+/// Characters of a description returned by get_item.
+const ITEM_DESCRIPTION_CHARS: usize = 20_000;
+
+/// The stored iCalendar text, or a warning when it would not fit in a tool
+/// result (large inline attachments).
+fn raw_field(text: String) -> (Option<String>, Option<String>) {
+    if text.len() > super::RESULT_BUDGET_CHARS {
+        let warning = format!(
+            "raw iCalendar is {} characters, too large to return",
+            text.len()
+        );
+        (None, Some(warning))
+    } else {
+        (Some(text), None)
+    }
+}
+
 fn lower(s: &str) -> String {
     s.to_ascii_lowercase()
 }
@@ -146,7 +163,10 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     );
     out.insert(
         "description".into(),
-        json!(ical::text(comp, ICalendarProperty::Description)),
+        json!(
+            ical::text(comp, ICalendarProperty::Description)
+                .map(|d| ical::cut(&d, ITEM_DESCRIPTION_CHARS))
+        ),
     );
     out.insert(
         "location".into(),
@@ -211,7 +231,26 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         ),
     );
     if args.raw {
-        out.insert("raw".into(), json!(item.ical));
+        let (raw, warning) = raw_field(item.ical.clone());
+        out.insert("raw".into(), json!(raw));
+        if let Some(w) = warning {
+            out.insert("warnings".into(), json!([w]));
+        }
     }
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_raw_is_withheld_with_a_warning() {
+        let (raw, warning) = raw_field("x".repeat(super::super::RESULT_BUDGET_CHARS + 1));
+        assert!(raw.is_none());
+        assert!(warning.is_some_and(|w| w.contains("too large")));
+        let (raw, warning) = raw_field("BEGIN:VCALENDAR".into());
+        assert_eq!(raw.as_deref(), Some("BEGIN:VCALENDAR"));
+        assert!(warning.is_none());
+    }
 }

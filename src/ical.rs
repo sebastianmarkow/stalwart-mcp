@@ -11,9 +11,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 
 use crate::error::ToolError;
 
-/// Upper bound of occurrences generated per calendar object (an unbounded
-/// rule is expanded from its first occurrence).
-const MAX_OCCURRENCES: usize = 50_000;
+/// Upper bound of occurrences generated per calendar object. A rule is
+/// expanded from its first occurrence, so an open-ended series far in the
+/// past needs many; expansion starts small and grows until the range is
+/// covered.
+pub const MAX_OCCURRENCES: usize = 1 << 20;
+const FIRST_EXPANSION: usize = 1024;
 
 /// Characters of a description shown in lists.
 pub const LIST_DESCRIPTION_CHARS: usize = 300;
@@ -90,6 +93,9 @@ pub enum Anchor {
     Floating,
     /// With `TZID` (as written) or UTC (`"UTC"`).
     Zoned(String),
+    /// With a `TZID` that neither names a known zone nor is recognised from
+    /// its `VTIMEZONE`: only the local wall time is known.
+    Unresolved(String),
 }
 
 pub fn anchor(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Anchor> {
@@ -111,6 +117,32 @@ pub fn anchor(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Anch
     })
 }
 
+/// A local time in `zone`: the earlier offset in a fold, shifted forward
+/// across a gap (RFC 5545, 3.3.5).
+pub fn resolve_local(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Tz>> {
+    use chrono::offset::LocalResult;
+    match zone.from_local_datetime(&local) {
+        LocalResult::Single(t) => Some(t),
+        LocalResult::Ambiguous(earlier, _) => Some(earlier),
+        // In a gap, use the offset in force before it: resolve an earlier
+        // local time that exists and move forward by the same amount.
+        LocalResult::None => (1..=4).find_map(|step| {
+            let back = chrono::TimeDelta::minutes(30 * step);
+            zone.from_local_datetime(&(local - back))
+                .earliest()
+                .map(|t| t + back)
+        }),
+    }
+}
+
+/// Marks a `TZID` that the calendar's resolver cannot map to a zone.
+fn classify(anchor: Anchor, resolver: &calcard::icalendar::timezone::TzResolver<&str>) -> Anchor {
+    match anchor {
+        Anchor::Zoned(t) if t != "UTC" && resolver.resolve(&t).is_none() => Anchor::Unresolved(t),
+        other => other,
+    }
+}
+
 /// Formats an instant the way the anchor says: a date, a local time, or
 /// RFC 3339 with the offset of the event's zone.
 pub fn format_time(t: &DateTime<Tz>, anchor: &Anchor) -> String {
@@ -118,12 +150,13 @@ pub fn format_time(t: &DateTime<Tz>, anchor: &Anchor) -> String {
         Anchor::AllDay => t.date_naive().format("%Y-%m-%d").to_string(),
         Anchor::Floating => t.naive_local().format("%Y-%m-%dT%H:%M:%S").to_string(),
         Anchor::Zoned(_) => t.fixed_offset().to_rfc3339_opts(SecondsFormat::Secs, true),
+        Anchor::Unresolved(_) => t.naive_local().format("%Y-%m-%dT%H:%M:%S").to_string(),
     }
 }
 
 pub fn time_zone_name(anchor: &Anchor) -> Option<String> {
     match anchor {
-        Anchor::Zoned(t) => Some(t.clone()),
+        Anchor::Zoned(t) | Anchor::Unresolved(t) => Some(t.clone()),
         _ => None,
     }
 }
@@ -144,64 +177,179 @@ pub fn event_occurrences<'a>(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     tz: chrono_tz::Tz,
-) -> Vec<Occurrence<'a>> {
-    let expanded = ical.expand_dates(tz, MAX_OCCURRENCES);
+) -> (Vec<Occurrence<'a>>, bool) {
+    event_occurrences_capped(ical, from, to, tz, MAX_OCCURRENCES)
+}
+
+/// As `event_occurrences` with an explicit cap on generated occurrences.
+/// The flag is true when the cap may have cut occurrences in the range.
+pub fn event_occurrences_capped<'a>(
+    ical: &'a ICalendar,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    tz: chrono_tz::Tz,
+    cap: usize,
+) -> (Vec<Occurrence<'a>>, bool) {
     let resolver = ical.build_tz_resolver().with_default(tz);
+    let is_event = |c: &ICalendarComponent| c.component_type == ICalendarComponentType::VEvent;
+
+    // calcard's limit counts rule iterations, each of which yields an
+    // occurrence or hits an EXDATE. Grow it until a recurring series has
+    // passed `to` or every series ended below the limit.
+    let exdates: usize = ical
+        .components
+        .iter()
+        .flat_map(|c| c.properties(&ICalendarProperty::Exdate))
+        .map(|e| e.values.len())
+        .sum();
+    let mut limit = FIRST_EXPANSION.min(cap);
+    let (expanded, incomplete) = loop {
+        let e = ical.expand_dates(tz, limit);
+        let maybe_cut = e.events.len() + exdates >= limit;
+        let passed_range = e.events.iter().any(|ev| {
+            ical.component_by_id(ev.comp_id)
+                .is_some_and(|c| c.is_recurrent())
+                && ev.start.with_timezone(&Utc) >= to
+        });
+        if !maybe_cut || passed_range {
+            break (e, false);
+        }
+        if limit >= cap {
+            break (e, true);
+        }
+        limit = (limit * 4).min(cap);
+    };
+    if incomplete {
+        tracing::warn!(uid = ?ical.uids().next(), "recurrence expansion cut at the occurrence cap");
+    }
+
     let mut out = Vec::new();
+    let mut push =
+        |comp: &'a ICalendarComponent, start: DateTime<Tz>, end: DateTime<Tz>, anchor: Anchor| {
+            let (s, e) = (start.with_timezone(&Utc), end.with_timezone(&Utc));
+            let overlaps = if e > s {
+                s < to && e > from
+            } else {
+                s >= from && s < to
+            };
+            if !overlaps {
+                return;
+            }
+            let recurrence_id = if comp.is_recurrence_override() {
+                recurrence_id(comp, &resolver, tz)
+            } else if comp.is_recurrent() {
+                Some(format_time(&start, &anchor))
+            } else {
+                None
+            };
+            out.push(Occurrence {
+                comp,
+                start,
+                end,
+                anchor,
+                recurrence_id,
+            });
+        };
+
     for ev in expanded.events {
-        let Some(comp) = ical.component_by_id(ev.comp_id) else {
+        let Some(comp) = ical.component_by_id(ev.comp_id).filter(|c| is_event(c)) else {
             continue;
         };
-        if comp.component_type != ICalendarComponentType::VEvent {
-            continue;
-        }
-        let start = ev.start;
-        let end = match ev.end {
+        let anchor = classify(
+            anchor(comp, ICalendarProperty::Dtstart).unwrap_or(Anchor::Floating),
+            &resolver,
+        );
+        let mut start = ev.start;
+        let mut end = match ev.end {
             TimeOrDelta::Time(t) => t,
             TimeOrDelta::Delta(d) => start + d,
         };
-        let (s, e) = (start.with_timezone(&Utc), end.with_timezone(&Utc));
-        let overlaps = if e > s {
-            s < to && e > from
-        } else {
-            s >= from && s < to
+        // A generated occurrence in a DST gap or fold comes back floating.
+        if start.timezone().is_floating()
+            && let Anchor::Zoned(t) = &anchor
+            && t != "UTC"
+            && let Some(fixed) =
+                resolve_local(resolver.resolve_or_default(Some(t)), start.naive_local())
+        {
+            let length = end.naive_local() - start.naive_local();
+            start = fixed;
+            end = fixed + length;
+        }
+        // RFC 5545: a timed event without DTEND or DURATION has no length.
+        if anchor != Anchor::AllDay
+            && !comp.has_property(&ICalendarProperty::Dtend)
+            && !comp.has_property(&ICalendarProperty::Duration)
+        {
+            end = start;
+        }
+        // Present the instant in the event's own zone (calcard may hand back
+        // generated occurrences in the default zone).
+        let own_zone = match &anchor {
+            Anchor::Zoned(t) if t == "UTC" => Some(Tz::UTC),
+            Anchor::Zoned(t) => resolver.resolve(t),
+            _ => None,
         };
-        if !overlaps {
+        if let Some(zone) = own_zone {
+            start = start.with_timezone(&zone);
+            end = end.with_timezone(&zone);
+        }
+        push(comp, start, end, anchor);
+    }
+
+    // Single events calcard could not place (a DST gap or fold).
+    for err in expanded.errors {
+        let Some(comp) = ical.component_by_id(err.comp_id).filter(|c| is_event(c)) else {
+            continue;
+        };
+        if comp.is_recurrent_or_override() {
+            tracing::warn!(uid = ?comp.uid(), error = ?err.error, "recurring event could not be expanded");
             continue;
         }
-        let anchor = anchor(comp, ICalendarProperty::Dtstart).unwrap_or(Anchor::Floating);
-        let recurrence_id = if comp.is_recurrence_override() {
-            recurrence_id(comp, &resolver)
-        } else if comp.is_recurrent() {
-            Some(format_time(&start, &anchor))
-        } else {
-            None
+        let Some((start, anchor)) = prop_time(ical, comp, ICalendarProperty::Dtstart, tz) else {
+            tracing::warn!(uid = ?comp.uid(), error = ?err.error, "event start could not be read");
+            continue;
         };
-        out.push(Occurrence {
-            comp,
-            start,
-            end,
-            anchor,
-            recurrence_id,
-        });
+        let end = prop_time(ical, comp, ICalendarProperty::Dtend, tz)
+            .map(|(t, _)| t)
+            .or_else(|| {
+                comp.property(&ICalendarProperty::Duration)
+                    .and_then(|e| e.values.first())
+                    .and_then(|v| match v {
+                        ICalendarValue::Duration(d) => d.to_time_delta(),
+                        _ => None,
+                    })
+                    .map(|d| start + d)
+            })
+            .unwrap_or(if anchor == Anchor::AllDay {
+                start + chrono::TimeDelta::days(1)
+            } else {
+                start
+            });
+        push(comp, start, end, anchor);
     }
-    out
+    (out, incomplete)
 }
 
 fn recurrence_id(
     comp: &ICalendarComponent,
     resolver: &calcard::icalendar::timezone::TzResolver<&str>,
+    tz: chrono_tz::Tz,
 ) -> Option<String> {
     let entry = comp.property(&ICalendarProperty::RecurrenceId)?;
     let ICalendarValue::PartialDateTime(pdt) = entry.values.first()? else {
         return None;
     };
-    let anchor = anchor(comp, ICalendarProperty::RecurrenceId)?;
-    let tzid = match &anchor {
-        Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
-        _ => None,
+    let anchor = classify(anchor(comp, ICalendarProperty::RecurrenceId)?, resolver);
+    let dt = pdt.to_date_time()?;
+    let t = if dt.offset.is_some() {
+        dt.to_date_time_with_tz(Tz::from(tz))?
+    } else {
+        let tzid = match &anchor {
+            Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
+            _ => None,
+        };
+        resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
     };
-    let t = pdt.to_date_time_with_tz(resolver.resolve_or_default(tzid))?;
     Some(format_time(&t, &anchor))
 }
 
@@ -217,20 +365,25 @@ pub fn prop_time(
     let ICalendarValue::PartialDateTime(pdt) = entry.values.first()? else {
         return None;
     };
-    let anchor = anchor(comp, prop)?;
     let resolver = ical.build_tz_resolver().with_default(tz);
-    let tzid = match &anchor {
-        Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
-        _ => None,
-    };
+    let anchor = classify(anchor(comp, prop)?, &resolver);
     let t = if pdt.hour.is_none() {
         let mut full = (**pdt).clone();
         full.hour = Some(0);
         full.minute = Some(0);
         full.second = Some(0);
-        full.to_date_time_with_tz(Tz::from(tz))?
+        resolve_local(Tz::from(tz), full.to_date_time()?.date_time)?
     } else {
-        pdt.to_date_time_with_tz(resolver.resolve_or_default(tzid))?
+        let dt = pdt.to_date_time()?;
+        if dt.offset.is_some() {
+            dt.to_date_time_with_tz(Tz::from(tz))?
+        } else {
+            let tzid = match &anchor {
+                Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
+                _ => None,
+            };
+            resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
+        }
     };
     Some((t, anchor))
 }
@@ -343,5 +496,178 @@ mod tests {
         assert_eq!(cut("abc", 3), "abc");
         assert_eq!(cut("abcd", 3), "abc…");
         assert_eq!(cut("äöüß", 2), "äö…");
+    }
+    fn cal(body: &str) -> ICalendar {
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n{}END:VCALENDAR\r\n",
+            body.replace('\n', "\r\n")
+        );
+        parse(&text).expect("parse")
+    }
+
+    const BERLIN_TZ: &str = "BEGIN:VTIMEZONE\nTZID:Europe/Berlin\nBEGIN:STANDARD\nDTSTART:19701025T030000\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\nEND:STANDARD\nBEGIN:DAYLIGHT\nDTSTART:19700329T020000\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nEND:DAYLIGHT\nEND:VTIMEZONE\n";
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn starts(ical: &ICalendar, from: &str, to: &str, tz: chrono_tz::Tz) -> Vec<String> {
+        event_occurrences(ical, utc(from), utc(to), tz)
+            .0
+            .iter()
+            .map(|o| format_time(&o.start, &o.anchor))
+            .collect()
+    }
+
+    #[test]
+    fn unresolved_tzid_is_not_read_in_caller_zone() {
+        let c = cal(&format!(
+            "{}BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART;TZID=Customized Time Zone:20260520T140000\nDTEND;TZID=Customized Time Zone:20260520T150000\nSUMMARY:x\nEND:VEVENT\n",
+            BERLIN_TZ.replace("Europe/Berlin", "Customized Time Zone")
+        ));
+        let occ = event_occurrences(
+            &c,
+            utc("2026-05-20T00:00:00Z"),
+            utc("2026-05-21T00:00:00Z"),
+            chrono_tz::America::New_York,
+        )
+        .0;
+        assert_eq!(occ.len(), 1);
+        assert_eq!(
+            occ[0].anchor,
+            Anchor::Unresolved("Customized Time Zone".into())
+        );
+        assert_eq!(
+            format_time(&occ[0].start, &occ[0].anchor),
+            "2026-05-20T14:00:00",
+            "wall time without a claimed offset"
+        );
+        assert_eq!(
+            time_zone_name(&occ[0].anchor).as_deref(),
+            Some("Customized Time Zone")
+        );
+    }
+
+    #[test]
+    fn dst_fold_single_event_kept_at_earlier_offset() {
+        let c = cal(&format!(
+            "{BERLIN_TZ}BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART;TZID=Europe/Berlin:20261025T023000\nDTEND;TZID=Europe/Berlin:20261025T040000\nSUMMARY:x\nEND:VEVENT\n"
+        ));
+        assert_eq!(
+            starts(
+                &c,
+                "2026-10-24T00:00:00Z",
+                "2026-10-26T00:00:00Z",
+                chrono_tz::UTC
+            ),
+            ["2026-10-25T02:30:00+02:00"]
+        );
+    }
+
+    #[test]
+    fn dst_gap_single_event_shifted_forward() {
+        let c = cal(&format!(
+            "{BERLIN_TZ}BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART;TZID=Europe/Berlin:20260329T023000\nDTEND;TZID=Europe/Berlin:20260329T040000\nSUMMARY:x\nEND:VEVENT\n"
+        ));
+        assert_eq!(
+            starts(
+                &c,
+                "2026-03-28T00:00:00Z",
+                "2026-03-30T00:00:00Z",
+                chrono_tz::UTC
+            ),
+            ["2026-03-29T03:30:00+02:00"]
+        );
+    }
+
+    #[test]
+    fn daily_series_across_fold_keeps_zone_offset() {
+        let c = cal(&format!(
+            "{BERLIN_TZ}BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART;TZID=Europe/Berlin:20261024T023000\nDTEND;TZID=Europe/Berlin:20261024T030000\nRRULE:FREQ=DAILY;COUNT=3\nSUMMARY:x\nEND:VEVENT\n"
+        ));
+        assert_eq!(
+            starts(
+                &c,
+                "2026-10-23T00:00:00Z",
+                "2026-10-28T00:00:00Z",
+                chrono_tz::UTC
+            ),
+            [
+                "2026-10-24T02:30:00+02:00",
+                "2026-10-25T02:30:00+02:00",
+                "2026-10-26T02:30:00+01:00"
+            ]
+        );
+    }
+
+    #[test]
+    fn task_due_in_dst_gap_is_not_lost() {
+        let c = cal(&format!(
+            "{BERLIN_TZ}BEGIN:VTODO\nUID:t\nDTSTAMP:20260101T000000Z\nDUE;TZID=Europe/Berlin:20260329T023000\nSUMMARY:x\nEND:VTODO\n"
+        ));
+        let comp = c
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VTodo)
+            .unwrap();
+        let (t, a) = prop_time(&c, comp, ICalendarProperty::Due, chrono_tz::UTC).expect("due");
+        assert_eq!(format_time(&t, &a), "2026-03-29T03:30:00+02:00");
+    }
+
+    #[test]
+    fn timed_event_without_end_is_zero_length() {
+        let c = cal(
+            "BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART:20260601T100000Z\nSUMMARY:x\nEND:VEVENT\n",
+        );
+        let occ = event_occurrences(
+            &c,
+            utc("2026-06-01T09:00:00Z"),
+            utc("2026-06-01T11:00:00Z"),
+            chrono_tz::UTC,
+        )
+        .0;
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].end, occ[0].start);
+        assert!(
+            event_occurrences(
+                &c,
+                utc("2026-06-01T15:00:00Z"),
+                utc("2026-06-01T16:00:00Z"),
+                chrono_tz::UTC
+            )
+            .0
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn hourly_series_from_2020_found_in_2026() {
+        let c = cal(
+            "BEGIN:VEVENT\nUID:a\nDTSTAMP:20200101T000000Z\nDTSTART:20200101T000000Z\nDTEND:20200101T001500Z\nRRULE:FREQ=HOURLY\nSUMMARY:x\nEND:VEVENT\n",
+        );
+        let (occ, incomplete) = event_occurrences(
+            &c,
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-02T00:00:00Z"),
+            chrono_tz::UTC,
+        );
+        assert_eq!(occ.len(), 24);
+        assert!(!incomplete);
+    }
+
+    #[test]
+    fn capped_expansion_is_reported() {
+        let c = cal(
+            "BEGIN:VEVENT\nUID:a\nDTSTAMP:20200101T000000Z\nDTSTART:20200101T000000Z\nDTEND:20200101T000100Z\nRRULE:FREQ=MINUTELY\nSUMMARY:x\nEND:VEVENT\n",
+        );
+        let (occ, incomplete) = event_occurrences_capped(
+            &c,
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-01T00:10:00Z"),
+            chrono_tz::UTC,
+            4096,
+        );
+        assert!(occ.is_empty());
+        assert!(incomplete, "a cut expansion must be reported");
     }
 }

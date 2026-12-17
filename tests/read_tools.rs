@@ -595,3 +595,21 @@ async fn foreign_id_invalid_id() {
         assert_eq!(out["error"], "invalid_id", "{id}");
     }
 }
+
+/// Stalwart's time-range filter only looks at the first
+/// `maxRecurrenceExpansions` (default 3000) occurrences of a series. This
+/// hourly series reaches May 2027 only after 3,300 occurrences.
+#[tokio::test]
+async fn long_series_beyond_stalwart_expansion_limit_is_listed() {
+    let (_s, c) = connect().await;
+    let out = events(
+        &c,
+        json!({"from": "2027-05-20T10:00:00Z", "to": "2027-05-20T12:00:00Z"}),
+    )
+    .await;
+    assert_eq!(
+        starts(&out),
+        ["2027-05-20T10:00:00Z", "2027-05-20T11:00:00Z"],
+        "{out}"
+    );
+}

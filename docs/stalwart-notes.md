@@ -78,12 +78,27 @@ to 1.6 s, with jitter). Test: `parallel_calls_stay_within_stalwart_concurrency_l
 
 Stalwart honours CalDAV `<C:expand>`, but returns every occurrence in UTC:
 all-day dates become midnight UTC and floating times become UTC, so the
-original form is lost. stalwart-mcp therefore asks Stalwart only to select
-the objects (`time-range` widened by two days for floating and all-day
-times) and expands recurrences itself with `calcard` (Stalwart's own library),
-reading floating and all-day times in the requested time zone. `calcard`
-expands by count from the first occurrence; the cap is 50,000 occurrences per
-object.
+original form is lost. stalwart-mcp therefore expands recurrences itself with
+`calcard` (Stalwart's own library), reading floating and all-day times in the
+requested time zone.
+
+Stalwart's `time-range` filter only looks at the first
+`maxRecurrenceExpansions` occurrences of a series (`x:Calendar` setting,
+**3000** by default; the limit exists since CVE-2025-59045). A daily series
+older than about eight years, or an hourly one older than four months, is not
+returned for a later range. stalwart-mcp therefore sends two queries per
+collection and merges them: the range (widened by two days for floating and
+all-day times) and every object with an `RRULE`
+(`<C:prop-filter name="RRULE"/>`, supported by Stalwart). Test:
+`long_series_beyond_stalwart_expansion_limit_is_listed`.
+
+`calcard` expands by count from the first occurrence. stalwart-mcp starts at
+1,024 iterations and grows them fourfold until the series has passed the end
+of the range, up to 1,048,576; when that cap cuts a series the result carries
+a `warnings` entry naming it. Occurrences in a DST gap are moved forward, in a
+fold they take the earlier offset (RFC 5545), and a `TZID` that is neither an
+IANA/Windows name nor recognisable from its `VTIMEZONE` is reported as local
+wall time without an offset.
 
 ## Invitations stored by an attendee
 

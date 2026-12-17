@@ -122,7 +122,6 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.1.cmp(&b.1),
     });
-    let truncated = found.len() > limit;
-    let tasks: Vec<Value> = found.into_iter().take(limit).map(|(_, _, v)| v).collect();
+    let (tasks, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
     Ok(json!({"tasks": tasks, "truncated": truncated}))
 }

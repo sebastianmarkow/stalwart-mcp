@@ -53,6 +53,28 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, To
     serde_json::from_value(args).map_err(|e| ToolError::InvalidArgument(e.to_string()))
 }
 
+/// Characters a tool result may use: well under claude.ai's limit of about
+/// 150,000 characters per tool result.
+pub const RESULT_BUDGET_CHARS: usize = 100_000;
+
+/// Keeps items in order while both the count and the serialised size stay
+/// within bounds. The flag says whether anything was left out.
+pub(crate) fn fit(items: Vec<Value>, limit: usize) -> (Vec<Value>, bool) {
+    let total = items.len();
+    let mut size = 0;
+    let mut kept = Vec::new();
+    for item in items {
+        let len = item.to_string().len() + 1;
+        if kept.len() == limit || size + len > RESULT_BUDGET_CHARS {
+            break;
+        }
+        size += len;
+        kept.push(item);
+    }
+    let truncated = kept.len() < total;
+    (kept, truncated)
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         collections::spec(),
@@ -71,5 +93,31 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fit_stops_at_character_budget() {
+        let items: Vec<Value> = (0..300)
+            .map(|i| json!({"n": i, "pad": "x".repeat(1000)}))
+            .collect();
+        let (kept, truncated) = fit(items, 500);
+        let size: usize = kept.iter().map(|v| v.to_string().len()).sum();
+        assert!(size <= RESULT_BUDGET_CHARS, "{size}");
+        assert!(kept.len() < 300 && !kept.is_empty());
+        assert!(truncated);
+    }
+
+    #[test]
+    fn fit_respects_limit_and_reports_nothing_cut() {
+        let items: Vec<Value> = (0..10).map(|i| json!({"n": i})).collect();
+        assert_eq!(fit(items.clone(), 5).0.len(), 5);
+        assert!(fit(items.clone(), 5).1);
+        assert!(!fit(items, 10).1);
     }
 }
