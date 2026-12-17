@@ -376,3 +376,101 @@ async fn parallel_calls_stay_within_stalwart_concurrency_limit() {
         assert!(!err, "{out}");
     }
 }
+
+async fn tasks(c: &McpClient, args: Value) -> Value {
+    let (err, out) = call(c, "list_tasks", args).await;
+    assert!(!err, "{out}");
+    out
+}
+
+fn summaries(out: &Value) -> Vec<String> {
+    out["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["summary"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn default_lists_open_only() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({})).await;
+    assert_eq!(
+        summaries(&out),
+        ["Write report", "Pick up parcel", "Buy milk", "Call plumber"],
+        "open tasks by due date, undated last"
+    );
+    let report = &out["tasks"][0];
+    assert_eq!(report["status"], "in-process");
+    assert_eq!(report["due"], "2026-12-18T09:00:00Z");
+    assert_eq!(report["percent_complete"], 40);
+    assert_eq!(report["description"], "Quarterly numbers");
+    let parcel = &out["tasks"][1];
+    assert_eq!(parcel["due"], "2026-12-19");
+    assert_eq!(parcel["status"], Value::Null);
+    let milk = &out["tasks"][2];
+    assert_eq!(milk["priority"], 1);
+    assert!(milk["etag"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(out["truncated"], false);
+}
+
+#[tokio::test]
+async fn completed_filter() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"status": "completed"})).await;
+    assert_eq!(summaries(&out), ["Pay rent"]);
+    assert_eq!(out["tasks"][0]["completed"], "2026-12-01T10:00:00Z");
+}
+
+#[tokio::test]
+async fn all_includes_cancelled() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"status": "all"})).await;
+    let names = summaries(&out);
+    assert_eq!(names.len(), 6, "{names:?}");
+    assert!(names.contains(&"Old idea".to_string()));
+}
+
+#[tokio::test]
+async fn due_before_excludes_undated() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"due_before": "2026-12-20"})).await;
+    assert_eq!(summaries(&out), ["Write report", "Pick up parcel"]);
+}
+
+#[tokio::test]
+async fn tasks_limit_truncates_in_order() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"limit": 2})).await;
+    assert_eq!(summaries(&out), ["Write report", "Pick up parcel"]);
+    assert_eq!(out["truncated"], true);
+}
+
+#[tokio::test]
+async fn tasks_in_task_only_collection_are_listed() {
+    let (_s, c) = connect().await;
+    let (_, cols) = call(&c, "list_collections", json!({})).await;
+    let errands = find(&cols, "collections", "name", "Errands")["id"].clone();
+    let out = tasks(&c, json!({"status": "all", "collection_ids": [errands]})).await;
+    assert_eq!(
+        summaries(&out).len(),
+        5,
+        "everything but the Apple reminder"
+    );
+    assert!(
+        out["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["collection_id"] == errands)
+    );
+}
+
+#[tokio::test]
+async fn unknown_status_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    let (err, out) = call(&c, "list_tasks", json!({"status": "done"})).await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}

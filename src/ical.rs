@@ -205,6 +205,42 @@ fn recurrence_id(
     Some(format_time(&t, &anchor))
 }
 
+/// A date-time property of `comp` as an instant plus how it is anchored.
+/// Floating and all-day values are read in `tz`.
+pub fn prop_time(
+    ical: &ICalendar,
+    comp: &ICalendarComponent,
+    prop: ICalendarProperty,
+    tz: chrono_tz::Tz,
+) -> Option<(DateTime<Tz>, Anchor)> {
+    let entry = comp.property(&prop)?;
+    let ICalendarValue::PartialDateTime(pdt) = entry.values.first()? else {
+        return None;
+    };
+    let anchor = anchor(comp, prop)?;
+    let resolver = ical.build_tz_resolver().with_default(tz);
+    let tzid = match &anchor {
+        Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
+        _ => None,
+    };
+    let t = if pdt.hour.is_none() {
+        let mut full = (**pdt).clone();
+        full.hour = Some(0);
+        full.minute = Some(0);
+        full.second = Some(0);
+        full.to_date_time_with_tz(Tz::from(tz))?
+    } else {
+        pdt.to_date_time_with_tz(resolver.resolve_or_default(tzid))?
+    };
+    Some((t, anchor))
+}
+
+pub fn integer(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<i64> {
+    comp.property(&prop)
+        .and_then(|e| e.values.first())
+        .and_then(|v| v.as_integer())
+}
+
 pub fn has_attendees(comp: &ICalendarComponent) -> bool {
     comp.has_property(&ICalendarProperty::Attendee)
 }

@@ -1,0 +1,9 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//stalwart-mcp tests//EN
+BEGIN:VTODO
+UID:errands-open-nodue@example.com
+DTSTAMP:20261201T000000Z
+SUMMARY:Call plumber
+END:VTODO
+END:VCALENDAR
