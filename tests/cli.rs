@@ -33,3 +33,65 @@ fn example_config_loads() {
     std::fs::write(dir.path().join("stalwart-app-password"), "x\n").unwrap();
     stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
 }
+
+#[test]
+fn serve_starts_and_requires_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(dir.path().join("pw"), "x").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "listen = \"127.0.0.1:{port}\"\ndefault_timezone = \"UTC\"\n[stalwart]\n\
+             url = \"https://mail.example.com\"\nusername = \"a@example.com\"\npassword_file = \"pw\"\n\
+             [[keys]]\nname = \"c\"\nsha256 = \"{}\"\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["serve", "--config"])
+        .arg(dir.path().join("config.toml"))
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            use std::io::{Read, Write};
+            s.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            status = buf.split_whitespace().nth(1).map(str::to_string);
+            break;
+        }
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert_eq!(status.as_deref(), Some("401"));
+}
+
+#[test]
+fn serve_refuses_bad_config_without_printing_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pw"), "very-secret-pw").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "default_timezone = \"UTC\"\n[stalwart]\nurl = \"http://mail.example.com\"\n\
+         username = \"a@example.com\"\npassword_file = \"pw\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["serve", "--config"])
+        .arg(dir.path().join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("https"), "{err}");
+    assert!(!err.contains("very-secret-pw"));
+}

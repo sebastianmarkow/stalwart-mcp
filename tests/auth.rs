@@ -1,0 +1,137 @@
+//! Key and Origin checks in front of `/mcp`. Stalwart is not needed: the
+//! server points at a closed port.
+
+mod support;
+
+use serde_json::json;
+use support::server::{TestServer, captured_logs, client, spawn, tool_names};
+
+const CLOSED: &str = "http://127.0.0.1:9";
+
+async fn server() -> TestServer {
+    spawn(
+        CLOSED,
+        "alice@example.com",
+        "unused",
+        "allowed_origins = [\"https://claude.ai\"]",
+    )
+    .await
+}
+
+fn initialize() -> serde_json::Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"}}})
+}
+
+async fn post(s: &TestServer, url: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(initialize().to_string());
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let _ = s;
+    req.send().await.unwrap()
+}
+
+#[tokio::test]
+async fn no_key_401() {
+    let s = server().await;
+    let r = post(&s, &s.url(), &[]).await;
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer");
+    assert!(r.text().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wrong_key_401() {
+    let s = server().await;
+    let r = post(&s, &s.url(), &[("Authorization", "Bearer smcp_wrong")]).await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn key_in_query_string_401() {
+    let s = server().await;
+    let url = format!("{}?key={}", s.url(), s.key);
+    assert_eq!(post(&s, &url, &[]).await.status(), 401);
+}
+
+#[tokio::test]
+async fn x_api_key_accepted() {
+    let s = server().await;
+    let r = post(&s, &s.url(), &[("X-Api-Key", &s.key)]).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn bearer_key_lists_tools() {
+    let s = server().await;
+    let c = client(&s, &s.key).await;
+    let _ = tool_names(&c).await;
+}
+
+#[tokio::test]
+async fn foreign_origin_403() {
+    let s = server().await;
+    let auth = format!("Bearer {}", s.key);
+    let r = post(
+        &s,
+        &s.url(),
+        &[("Authorization", &auth), ("Origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn listed_origin_ok() {
+    let s = server().await;
+    let auth = format!("Bearer {}", s.key);
+    let r = post(
+        &s,
+        &s.url(),
+        &[("Authorization", &auth), ("Origin", "https://claude.ai")],
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn foreign_host_refused() {
+    let s = server().await;
+    let auth = format!("Bearer {}", s.key);
+    let r = post(
+        &s,
+        &s.url(),
+        &[("Authorization", &auth), ("Host", "rebind.example")],
+    )
+    .await;
+    assert!(r.status().is_client_error(), "{}", r.status());
+}
+
+#[tokio::test]
+async fn log_does_not_contain_key() {
+    let s = server().await;
+    let auth = format!("Bearer {}", s.key);
+    let _ = post(&s, &s.url(), &[("Authorization", &auth)]).await;
+    let _ = post(
+        &s,
+        &s.url(),
+        &[("Authorization", "Bearer smcp_wrong-key-value")],
+    )
+    .await;
+    let logs = captured_logs();
+    assert!(
+        logs.contains("test-client"),
+        "the client name is logged: {logs}"
+    );
+    assert!(!logs.contains(&s.key), "key leaked into logs");
+    assert!(
+        !logs.contains("smcp_wrong-key-value"),
+        "presented key leaked into logs"
+    );
+}

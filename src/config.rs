@@ -59,6 +59,9 @@ pub struct Config {
     pub stalwart: StalwartConfig,
     pub keys: Vec<KeyConfig>,
     pub allowed_origins: Vec<String>,
+    /// `Host` header values accepted (DNS rebinding protection): loopback
+    /// names, the listen address, and the configured public host names.
+    pub allowed_hosts: Vec<String>,
     pub default_timezone: jiff::tz::TimeZone,
 }
 
@@ -69,6 +72,8 @@ struct RawConfig {
     default_timezone: String,
     #[serde(default)]
     allowed_origins: Vec<String>,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
     stalwart: RawStalwart,
     #[serde(default)]
     keys: Vec<RawKey>,
@@ -167,10 +172,26 @@ impl Config {
             });
         }
 
+        let listen = raw
+            .listen
+            .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080)));
+        let port = listen.port();
+        let mut allowed_hosts: Vec<String> = vec![
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "[::1]".into(),
+            format!("localhost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+            listen.ip().to_string(),
+            listen.to_string(),
+        ];
+        allowed_hosts.extend(raw.allowed_hosts);
+        allowed_hosts.sort();
+        allowed_hosts.dedup();
+
         Ok(Config {
-            listen: raw
-                .listen
-                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            listen,
             stalwart: StalwartConfig {
                 url,
                 username: raw.stalwart.username,
@@ -178,6 +199,7 @@ impl Config {
             },
             keys,
             allowed_origins: raw.allowed_origins,
+            allowed_hosts,
             default_timezone,
         })
     }
@@ -298,5 +320,31 @@ mod tests {
         );
         // `surprise` lands in the last table ([[keys]]), which must reject it.
         assert!(load(&toml).is_err());
+    }
+    #[test]
+    fn allowed_hosts_default_to_loopback_and_listen() {
+        let toml = format!(
+            "listen = \"127.0.0.1:9000\"\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        let cfg = load(&toml).unwrap();
+        for h in ["localhost", "127.0.0.1", "127.0.0.1:9000", "localhost:9000"] {
+            assert!(
+                cfg.allowed_hosts.iter().any(|a| a == h),
+                "{h} missing: {:?}",
+                cfg.allowed_hosts
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_from_config_are_added() {
+        let toml = format!(
+            "allowed_hosts = [\"mcp.example.com\"]\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        let cfg = load(&toml).unwrap();
+        assert!(cfg.allowed_hosts.iter().any(|a| a == "mcp.example.com"));
+        assert!(cfg.allowed_hosts.iter().any(|a| a == "localhost"));
     }
 }

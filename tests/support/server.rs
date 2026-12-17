@@ -1,0 +1,124 @@
+//! Runs stalwart-mcp in-process on a random port for tests.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::Value;
+
+pub struct TestServer {
+    pub addr: SocketAddr,
+    /// A key with access to every tool.
+    pub key: String,
+    _dir: tempfile::TempDir,
+}
+
+impl TestServer {
+    pub fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+}
+
+/// Starts the server against `stalwart_url` with the given account and app
+/// password. `extra_toml` is prepended to the generated configuration.
+pub async fn spawn(
+    stalwart_url: &str,
+    user: &str,
+    app_password: &str,
+    extra_toml: &str,
+) -> TestServer {
+    capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app-password"), app_password).unwrap();
+    let (key, hash) = stalwart_mcp::keys::generate();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let toml = format!(
+        "{extra_toml}\nlisten = \"{addr}\"\ndefault_timezone = \"Europe/Berlin\"\n\
+         [stalwart]\nurl = \"{stalwart_url}\"\nusername = \"{user}\"\n\
+         password_file = \"app-password\"\nallow_insecure_http = true\n\
+         [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\n"
+    );
+    std::fs::write(dir.path().join("config.toml"), toml).unwrap();
+    let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    let app = stalwart_mcp::http::router(Arc::new(cfg));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    TestServer {
+        addr,
+        key,
+        _dir: dir,
+    }
+}
+
+pub type McpClient = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+pub async fn client(server: &TestServer, key: &str) -> McpClient {
+    let cfg =
+        StreamableHttpClientTransportConfig::with_uri(server.url()).auth_header(key.to_string());
+    ().serve(StreamableHttpClientTransport::from_config(cfg))
+        .await
+        .unwrap()
+}
+
+pub async fn tool_names(c: &McpClient) -> Vec<String> {
+    let mut names: Vec<String> = c
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Calls a tool; returns (is_error, JSON of the first text block).
+pub async fn call(c: &McpClient, name: &str, args: Value) -> (bool, Value) {
+    let params = CallToolRequestParams::new(name.to_string())
+        .with_arguments(args.as_object().cloned().unwrap_or_default());
+    let r: CallToolResult = c.call_tool(params).await.unwrap();
+    let text = r.content[0].as_text().expect("text content").text.clone();
+    (
+        r.is_error == Some(true),
+        serde_json::from_str(&text).unwrap(),
+    )
+}
+
+static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_logs() {
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(buf.clone());
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("debug")
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .try_init();
+        buf
+    });
+}
+
+/// Everything logged by the server in this test binary so far.
+pub fn captured_logs() -> String {
+    LOGS.get()
+        .map(|b| String::from_utf8_lossy(&b.lock().unwrap()).into_owned())
+        .unwrap_or_default()
+}

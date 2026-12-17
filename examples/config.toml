@@ -6,9 +6,15 @@ listen = "127.0.0.1:8080"
 # Time zone for tool inputs that name none.
 default_timezone = "Europe/Berlin"
 
+# Public host names clients use to reach the server (the Host header the
+# reverse proxy passes on). Loopback names and the listen address are always
+# allowed; anything else is refused (DNS rebinding protection).
+allowed_hosts = ["mcp.example.com"]
+
 # Browser origins allowed to call the server. Requests without an Origin
-# header (MCP clients that are not browsers) are always allowed.
-allowed_origins = []
+# header (MCP clients that are not browsers) are always allowed; requests with
+# any other Origin are refused. Whether claude.ai sends one is not verified.
+allowed_origins = ["https://claude.ai"]
 
 [stalwart]
 url = "https://mail.example.com"
