@@ -92,3 +92,14 @@ which lists the account as `ATTENDEE` is accepted (201). Whether Stalwart
 queues any scheduling message for it was not observed: the test container has
 no log output configured. Iteration 2 checks scheduling by behaviour before
 any tool can change such events.
+
+## Status of the design's untested points after iteration 1
+
+| Point | Result |
+| --- | --- |
+| Bootstrapping a fresh server for tests | Settled, see "A fresh server for tests". |
+| Calendar-only app password | Go, see "Go/no-go". `calendarSchedulingSend` is checked by behaviour in iteration 2. |
+| Recurrence expansion | Client-side with `calcard`, see "Recurring events". |
+| `calcard` keeps unknown properties on a round trip | Open: needed for writes, checked first in iteration 2. Reads return the stored text unchanged (`get_item` with `raw`). |
+| Stalwart on PUT with attendees | Accepted; scheduling messages not observed yet, see "Invitations stored by an attendee". |
+| Retention of deleted events | Open (iteration 2, with delete). |
