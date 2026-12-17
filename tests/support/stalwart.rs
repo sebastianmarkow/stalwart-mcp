@@ -196,6 +196,19 @@ impl TestStalwart {
         headers: &[(&str, &str)],
     ) -> (u16, String, Option<String>) {
         let (user, password) = self.creds(creds);
+        self.raw_as(&user, password, method, path, body, headers)
+            .await
+    }
+
+    async fn raw_as(
+        &self,
+        user: &str,
+        password: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, Option<String>) {
         let url = self.http_base.join(path).unwrap();
         let mut req = reqwest::Client::new()
             .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
@@ -218,9 +231,23 @@ impl TestStalwart {
 
     /// One JMAP request (`/jmap/`) with the given credentials.
     pub async fn jmap(&self, creds: Creds, body: Value) -> (u16, Value) {
+        let (user, password) = self.creds(creds);
+        let password = password.to_string();
+        self.jmap_as(&user, &password, body).await
+    }
+
+    /// JMAP request as the account with another password (e.g. a second app
+    /// password created by a test).
+    pub async fn jmap_with_password(&self, password: &str, body: Value) -> (u16, Value) {
+        let user = self.user.clone();
+        self.jmap_as(&user, password, body).await
+    }
+
+    async fn jmap_as(&self, user: &str, password: &str, body: Value) -> (u16, Value) {
         let (status, text, _) = self
-            .raw(
-                creds,
+            .raw_as(
+                user,
+                password,
                 "POST",
                 "/jmap/",
                 Some(&body.to_string()),
@@ -243,6 +270,12 @@ impl TestStalwart {
             .iter()
             .map(|p| (p.to_string(), Value::Bool(true)))
             .collect();
+        self.create_app_password_with(json!({"@type": "Replace", "permissions": perms}))
+            .await
+    }
+
+    /// Creates an app password with the given `permissions` object.
+    pub async fn create_app_password_with(&self, permissions: Value) -> String {
         let expires = rfc3339_in_one_day();
         let (status, resp) = self
             .jmap(
@@ -253,7 +286,7 @@ impl TestStalwart {
                         "create": {"p": {
                             "description": "stalwart-mcp test",
                             "expiresAt": expires,
-                            "permissions": {"@type": "Replace", "permissions": perms}
+                            "permissions": permissions
                         }}
                     }, "0"]]
                 }),
@@ -376,4 +409,11 @@ pub fn redact(v: &Value) -> String {
 fn rfc3339_in_one_day() -> String {
     let t = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
     t.round(jiff::Unit::Second).unwrap().to_string()
+}
+
+static SHARED: tokio::sync::OnceCell<TestStalwart> = tokio::sync::OnceCell::const_new();
+
+/// One container shared by all tests of a test binary.
+pub async fn shared() -> &'static TestStalwart {
+    SHARED.get_or_init(TestStalwart::start).await
 }

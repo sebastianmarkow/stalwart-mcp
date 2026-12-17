@@ -49,3 +49,17 @@ Read path (iteration 1): `authenticate`, `davCalPropFind`, `davCalGet`,
 `davPrincipalSearch`, `davPrincipalSearchPropSet`, `davExpandProperty`,
 `davSyncCollection`. Not granted: `calendarSchedulingSend` and everything
 outside CalDAV calendars.
+
+## Go/no-go: the app password is calendar-only (1.3.1)
+
+`tests/app_password_scope.rs`, against a live container. With the `Replace`
+list above, Stalwart answers `forbidden` to JMAP `Mailbox/get` and
+`Email/query`, to `x:AppPassword/set` (no new credentials) and to
+`x:Account/set` (no account changes), and 403 to a CalDAV `PUT`. The account's
+own password reads mail, and an app password with `Inherit` permissions is not
+refused, so the refusals come from the permission list. Result: **go**.
+
+No way was found to read a credential's effective permissions back (the JMAP
+session lists the server's capabilities, not the credential's), so
+`calendarSchedulingSend` is checked by behaviour in iteration 2, when the
+password gets write permissions.
