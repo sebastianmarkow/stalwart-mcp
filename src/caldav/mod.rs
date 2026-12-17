@@ -170,7 +170,7 @@ impl CalDav {
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{time_range}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
         );
-        let (status, text) = self
+        let (status, text, _) = self
             .send(
                 Method::from_bytes(b"REPORT").unwrap(),
                 collection_href,
@@ -203,13 +203,27 @@ impl CalDav {
             .collect())
     }
 
+    /// One calendar object with its ETag.
+    pub async fn get(&self, href: &str) -> Result<RawItem, ToolError> {
+        let (status, ical, etag) = self.send(Method::GET, href, &[], None).await?;
+        if !status.is_success() {
+            tracing::warn!(%status, "unexpected GET status from Stalwart");
+            return Err(ToolError::Upstream);
+        }
+        Ok(RawItem {
+            href: href.to_string(),
+            etag: etag.unwrap_or_default(),
+            ical,
+        })
+    }
+
     async fn propfind(
         &self,
         path: &str,
         depth: &str,
         body: &str,
     ) -> Result<Vec<DavResponse>, ToolError> {
-        let (status, text) = self
+        let (status, text, _) = self
             .send(
                 Method::from_bytes(b"PROPFIND").unwrap(),
                 path,
@@ -236,7 +250,7 @@ impl CalDav {
         path: &str,
         headers: &[(&str, &str)],
         body: Option<&str>,
-    ) -> Result<(StatusCode, String), ToolError> {
+    ) -> Result<(StatusCode, String, Option<String>), ToolError> {
         let url = self.base.join(path).map_err(|_| ToolError::InvalidId)?;
         let _permit = self
             .in_flight
@@ -269,6 +283,11 @@ impl CalDav {
                 StatusCode::NOT_FOUND => return Err(ToolError::NotFound),
                 _ => {}
             }
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
             if is_concurrency_limit(status, &text) {
                 match backoff.next() {
@@ -283,7 +302,7 @@ impl CalDav {
                     }
                 }
             }
-            return Ok((status, text));
+            return Ok((status, text, etag));
         }
     }
 }

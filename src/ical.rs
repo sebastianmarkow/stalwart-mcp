@@ -241,6 +241,57 @@ pub fn integer(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<i64
         .and_then(|v| v.as_integer())
 }
 
+/// Parameters and value of a property as written in iCalendar (unfolded),
+/// e.g. `RRULE` → `FREQ=WEEKLY;COUNT=5`, `ATTENDEE` → params `CN`,
+/// `PARTSTAT` and value `mailto:...`.
+pub fn content_line(entry: &calcard::icalendar::ICalendarEntry) -> (Vec<(String, String)>, String) {
+    let mut line = String::new();
+    let _ = entry.write_to(&mut line);
+    let line = line.replace("\r\n ", "").replace("\r\n\t", "");
+    let line = line.trim_end_matches(['\r', '\n']);
+    // Split "NAME;P=V;P2=\"V:2\":value" at the first colon outside quotes.
+    let mut in_quotes = false;
+    let mut split = line.len();
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ':' if !in_quotes => {
+                split = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (head, value) = (&line[..split], line.get(split + 1..).unwrap_or(""));
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, ch) in head.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                parts.push(&head[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&head[start..]);
+    for p in parts.into_iter().skip(1) {
+        if let Some((k, v)) = p.split_once('=') {
+            params.push((k.to_ascii_uppercase(), v.trim_matches('"').to_string()));
+        }
+    }
+    (params, value.to_string())
+}
+
+pub fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
 pub fn has_attendees(comp: &ICalendarComponent) -> bool {
     comp.has_property(&ICalendarProperty::Attendee)
 }
@@ -273,6 +324,18 @@ mod tests {
             "2026-07-01T10:00:00+00:00"
         );
         assert!(parse_bound("tomorrow", berlin).is_err());
+    }
+
+    #[test]
+    fn content_line_splits_params_and_value() {
+        let cal = parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nATTENDEE;CN=\"Doe, Jane\";PARTSTAT=ACCEPTED:mailto:jane@example.com\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+        let comp = &cal.components[1];
+        let (params, value) = content_line(comp.property(&ICalendarProperty::Attendee).unwrap());
+        assert_eq!(param(&params, "CN"), Some("Doe, Jane"));
+        assert_eq!(param(&params, "PARTSTAT"), Some("ACCEPTED"));
+        assert_eq!(value, "mailto:jane@example.com");
+        let (_, rrule) = content_line(comp.property(&ICalendarProperty::Rrule).unwrap());
+        assert_eq!(rrule, "FREQ=WEEKLY;COUNT=5");
     }
 
     #[test]

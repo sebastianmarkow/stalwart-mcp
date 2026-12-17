@@ -84,3 +84,11 @@ times) and expands recurrences itself with `calcard` (Stalwart's own library),
 reading floating and all-day times in the requested time zone. `calcard`
 expands by count from the first occurrence; the cap is 50,000 occurrences per
 object.
+
+## Invitations stored by an attendee
+
+A `PUT` (account password) of an event whose `ORGANIZER` is someone else and
+which lists the account as `ATTENDEE` is accepted (201). Whether Stalwart
+queues any scheduling message for it was not observed: the test container has
+no log output configured. Iteration 2 checks scheduling by behaviour before
+any tool can change such events.

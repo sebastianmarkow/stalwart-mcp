@@ -474,3 +474,124 @@ async fn unknown_status_is_invalid_argument() {
     assert!(err);
     assert_eq!(out["error"], "invalid_argument");
 }
+
+async fn item_id(c: &McpClient, from: &str, to: &str, summary: &str) -> String {
+    let out = events(c, json!({"from": from, "to": to})).await;
+    find(&out, "events", "summary", summary)["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn get(c: &McpClient, args: Value) -> Value {
+    let (err, out) = call(c, "get_item", args).await;
+    assert!(!err, "{out}");
+    out
+}
+
+#[tokio::test]
+async fn event_details_with_alarm_and_x_props() {
+    let (_s, c) = connect().await;
+    let id = item_id(&c, "2026-08-05", "2026-08-06", "Coffee with Dana").await;
+    let out = get(&c, json!({"id": id, "raw": true})).await;
+    assert_eq!(out["kind"], "event");
+    assert_eq!(out["location"], "Corner Café");
+    assert_eq!(out["start"], "2026-08-05T08:00:00Z");
+    assert_eq!(out["end"], "2026-08-05T09:00:00Z");
+    assert_eq!(
+        out["alarms"],
+        json!([{"action": "display", "trigger": "-PT15M"}])
+    );
+    let raw = out["raw"].as_str().unwrap();
+    assert!(
+        raw.contains("X-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC"),
+        "{raw}"
+    );
+    let plain = get(&c, json!({"id": id})).await;
+    assert!(
+        plain.get("raw").is_none_or(Value::is_null),
+        "raw only on request"
+    );
+}
+
+#[tokio::test]
+async fn series_lists_override_and_exdate() {
+    let (_s, c) = connect().await;
+    let id = item_id(&c, "2026-04-01", "2026-04-08", "Standup").await;
+    let out = get(&c, json!({"id": id})).await;
+    assert_eq!(out["summary"], "Standup");
+    assert_eq!(out["start"], "2026-04-06T09:00:00+02:00");
+    assert_eq!(out["time_zone"], "Europe/Berlin");
+    assert_eq!(out["recurrence_rule"], "FREQ=WEEKLY;COUNT=5");
+    assert_eq!(out["exdates"], json!(["2026-04-20T09:00:00+02:00"]));
+    assert_eq!(
+        out["overrides"],
+        json!([{
+            "recurrence_id": "2026-04-13T09:00:00+02:00",
+            "start": "2026-04-13T11:00:00+02:00",
+            "end": "2026-04-13T11:30:00+02:00",
+            "summary": "Standup (moved)"
+        }])
+    );
+}
+
+#[tokio::test]
+async fn task_details() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({})).await;
+    let id = find(&out, "tasks", "summary", "Write report")["id"].clone();
+    let t = get(&c, json!({"id": id})).await;
+    assert_eq!(t["kind"], "task");
+    assert_eq!(t["status"], "in-process");
+    assert_eq!(t["due"], "2026-12-18T09:00:00Z");
+    assert_eq!(t["percent_complete"], 40);
+    assert_eq!(t["description"], "Quarterly numbers");
+    assert!(t.get("end").is_none(), "tasks have due, not end");
+}
+
+#[tokio::test]
+async fn invitation_lists_attendees() {
+    let (_s, c) = connect().await;
+    let id = item_id(&c, "2026-08-12", "2026-08-13", "Project sync").await;
+    let out = get(&c, json!({"id": id})).await;
+    assert_eq!(
+        out["organizer"],
+        json!({"email": "bob@example.com", "name": "Bob"})
+    );
+    assert_eq!(
+        out["attendees"],
+        json!([
+            {"email": "alice@example.com", "name": "Alice", "partstat": "needs-action", "role": "req-participant"},
+            {"email": "carol@example.com", "name": "Carol, PhD", "partstat": "accepted", "role": "opt-participant"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn unknown_id_not_found() {
+    use base64::Engine;
+    let (_s, c) = connect().await;
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/does-not-exist.ics");
+    let (err, out) = call(&c, "get_item", json!({"id": id})).await;
+    assert!(err);
+    assert_eq!(out["error"], "not_found");
+}
+
+#[tokio::test]
+async fn foreign_id_invalid_id() {
+    use base64::Engine;
+    let (_s, c) = connect().await;
+    let enc = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+    for id in [
+        enc("../bob%40example.com/default/x.ics"),
+        enc("/dav/cal/bob%40example.com/default/x.ics"),
+        enc("default/"),
+        "not-base64!".to_string(),
+    ] {
+        let (err, out) = call(&c, "get_item", json!({"id": id})).await;
+        assert!(err);
+        // invalid_id (not not_found) shows the id was refused before any
+        // request for it was sent to Stalwart.
+        assert_eq!(out["error"], "invalid_id", "{id}");
+    }
+}

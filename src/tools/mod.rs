@@ -2,6 +2,7 @@
 
 mod collections;
 mod events;
+mod item;
 mod tasks;
 
 use std::sync::Arc;
@@ -53,7 +54,12 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, To
 }
 
 pub fn specs() -> Vec<ToolSpec> {
-    vec![collections::spec(), events::spec(), tasks::spec()]
+    vec![
+        collections::spec(),
+        events::spec(),
+        tasks::spec(),
+        item::spec(),
+    ]
 }
 
 pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError> {
@@ -61,6 +67,7 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "list_collections" => collections::call(ctx, args).await,
         "list_events" => events::call(ctx, args).await,
         "list_tasks" => tasks::call(ctx, args).await,
+        "get_item" => item::call(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),
