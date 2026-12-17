@@ -1,0 +1,22 @@
+# stalwart-mcp configuration. Paths are relative to this file.
+
+# Address the HTTP server listens on. Put a TLS reverse proxy in front of it.
+listen = "127.0.0.1:8080"
+
+# Time zone for tool inputs that name none.
+default_timezone = "Europe/Berlin"
+
+# Browser origins allowed to call the server. Requests without an Origin
+# header (MCP clients that are not browsers) are always allowed.
+allowed_origins = []
+
+[stalwart]
+url = "https://mail.example.com"
+username = "alice@example.com"
+# A Stalwart app password limited to calendar permissions (docs/stalwart-notes.md).
+password_file = "stalwart-app-password"
+
+# One entry per client. Generate with: stalwart-mcp keygen --name <name>
+[[keys]]
+name = "claude-ai"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

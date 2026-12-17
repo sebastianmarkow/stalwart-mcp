@@ -1,0 +1,302 @@
+//! Configuration file (TOML). Secrets are read from files named in it.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// A secret value; never printed.
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StalwartConfig {
+    pub url: url::Url,
+    pub username: String,
+    pub password: Secret,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyConfig {
+    pub name: String,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub stalwart: StalwartConfig,
+    pub keys: Vec<KeyConfig>,
+    pub allowed_origins: Vec<String>,
+    pub default_timezone: jiff::tz::TimeZone,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    listen: Option<SocketAddr>,
+    default_timezone: String,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+    stalwart: RawStalwart,
+    #[serde(default)]
+    keys: Vec<RawKey>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStalwart {
+    url: url::Url,
+    username: String,
+    password_file: std::path::PathBuf,
+    #[serde(default)]
+    allow_insecure_http: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKey {
+    name: String,
+    sha256: String,
+}
+
+fn invalid(msg: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(msg.into())
+}
+
+fn parse_hash(name: &str, hex: &str) -> Result<[u8; 32], ConfigError> {
+    let bad = || invalid(format!("key \"{name}\": sha256 must be 64 hex characters"));
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+impl Config {
+    /// Reads and validates the file. `password_file` is relative to the
+    /// directory of the configuration file unless absolute.
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let read = |p: &Path| {
+            std::fs::read_to_string(p).map_err(|source| ConfigError::Read {
+                path: p.display().to_string(),
+                source,
+            })
+        };
+        let raw: RawConfig =
+            toml::from_str(&read(path)?).map_err(|e| invalid(e.message().to_string()))?;
+
+        let url = raw.stalwart.url;
+        match url.scheme() {
+            "https" => {}
+            "http" if raw.stalwart.allow_insecure_http => {}
+            _ => {
+                return Err(invalid(
+                    "stalwart.url must use https (set allow_insecure_http = true only for tests)",
+                ));
+            }
+        }
+
+        let password_path = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(&raw.stalwart.password_file);
+        let password = read(&password_path)?
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if password.is_empty() {
+            return Err(invalid("stalwart.password_file is empty"));
+        }
+
+        let default_timezone = jiff::tz::TimeZone::get(&raw.default_timezone).map_err(|_| {
+            invalid(format!(
+                "default_timezone \"{}\" is not an IANA time zone",
+                raw.default_timezone
+            ))
+        })?;
+
+        if raw.keys.is_empty() {
+            return Err(invalid("at least one [[keys]] entry is required"));
+        }
+        let mut keys: Vec<KeyConfig> = Vec::with_capacity(raw.keys.len());
+        for k in raw.keys {
+            if k.name.is_empty() {
+                return Err(invalid("key name must not be empty"));
+            }
+            if keys.iter().any(|existing| existing.name == k.name) {
+                return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
+            }
+            let sha256 = parse_hash(&k.name, &k.sha256)?;
+            keys.push(KeyConfig {
+                name: k.name,
+                sha256,
+            });
+        }
+
+        Ok(Config {
+            listen: raw
+                .listen
+                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            stalwart: StalwartConfig {
+                url,
+                username: raw.stalwart.username,
+                password: Secret::new(password),
+            },
+            keys,
+            allowed_origins: raw.allowed_origins,
+            default_timezone,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn write(dir: &Path, toml: &str) -> std::path::PathBuf {
+        std::fs::write(dir.join("app-password"), "s3cret-value\n").unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, toml).unwrap();
+        p
+    }
+
+    fn base(url: &str, extra_stalwart: &str, keys: &str, tz: &str) -> String {
+        format!(
+            "default_timezone = \"{tz}\"\n\
+             [stalwart]\nurl = \"{url}\"\nusername = \"alice@example.com\"\n\
+             password_file = \"app-password\"\n{extra_stalwart}\n{keys}"
+        )
+    }
+
+    fn key(name: &str) -> String {
+        format!("[[keys]]\nname = \"{name}\"\nsha256 = \"{HASH}\"\n")
+    }
+
+    fn load(toml: &str) -> Result<Config, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        Config::load(&write(dir.path(), toml))
+    }
+
+    #[test]
+    fn minimal_config_loads_with_defaults() {
+        let cfg = load(&base(
+            "https://mail.example.com",
+            "",
+            &key("claude"),
+            "Europe/Berlin",
+        ))
+        .unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(cfg.keys.len(), 1);
+        assert_eq!(cfg.keys[0].sha256[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(cfg.default_timezone.iana_name(), Some("Europe/Berlin"));
+        assert!(cfg.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn rejects_http_without_flag() {
+        let err = load(&base("http://127.0.0.1:8080", "", &key("c"), "UTC")).unwrap_err();
+        assert!(err.to_string().contains("https"), "{err}");
+    }
+
+    #[test]
+    fn accepts_http_with_flag() {
+        let cfg = load(&base(
+            "http://127.0.0.1:8080",
+            "allow_insecure_http = true",
+            &key("c"),
+            "UTC",
+        ));
+        assert!(cfg.is_ok(), "{:?}", cfg.err());
+    }
+
+    #[test]
+    fn rejects_unknown_timezone() {
+        let err = load(&base(
+            "https://mail.example.com",
+            "",
+            &key("c"),
+            "Mars/Olympus",
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("Mars/Olympus"), "{err}");
+    }
+
+    #[test]
+    fn reads_password_from_file_and_trims_newline() {
+        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        assert_eq!(cfg.stalwart.password.expose(), "s3cret-value");
+    }
+
+    #[test]
+    fn debug_does_not_print_password() {
+        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("s3cret-value"), "{dbg}");
+    }
+
+    #[test]
+    fn rejects_duplicate_key_names() {
+        let keys = format!("{}{}", key("same"), key("same"));
+        let err = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap_err();
+        assert!(err.to_string().contains("same"), "{err}");
+    }
+
+    #[test]
+    fn rejects_empty_keys() {
+        let err = load(&base("https://mail.example.com", "", "", "UTC")).unwrap_err();
+        assert!(err.to_string().contains("keys"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_hash() {
+        let keys = "[[keys]]\nname = \"c\"\nsha256 = \"abc\"\n";
+        assert!(load(&base("https://mail.example.com", "", keys, "UTC")).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let toml = format!(
+            "{}\nsurprise = 1\n",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        // `surprise` lands in the last table ([[keys]]), which must reject it.
+        assert!(load(&toml).is_err());
+    }
+}
