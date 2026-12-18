@@ -40,6 +40,26 @@ const MAX_IN_FLIGHT: usize = 2;
 /// concurrency limit (another client of the account may hold the slots).
 const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
+/// Condition a write is made under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Precondition {
+    /// Only if the stored object still has this ETag.
+    IfMatch(String),
+    /// Only if no object exists at the href yet.
+    IfNoneMatch,
+}
+
+/// How a request's errors are read: a 403 on a read means the app password
+/// lacks permissions; on a write it means Stalwart refused this change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    Write,
+}
+
+const XML: &str = "application/xml; charset=utf-8";
+const ICALENDAR: &str = "text/calendar; charset=utf-8";
+
 pub struct CalDav {
     http: reqwest::Client,
     in_flight: tokio::sync::Semaphore,
@@ -195,8 +215,10 @@ impl CalDav {
         );
         let (status, text, _) = self
             .send(
+                Kind::Read,
                 Method::from_bytes(b"REPORT").unwrap(),
                 collection_href,
+                XML,
                 &[("Depth", "1")],
                 Some(&body),
             )
@@ -228,7 +250,9 @@ impl CalDav {
 
     /// One calendar object with its ETag.
     pub async fn get(&self, href: &str) -> Result<RawItem, ToolError> {
-        let (status, ical, etag) = self.send(Method::GET, href, &[], None).await?;
+        let (status, ical, etag) = self
+            .send(Kind::Read, Method::GET, href, XML, &[], None)
+            .await?;
         if !status.is_success() {
             tracing::warn!(%status, "unexpected GET status from Stalwart");
             return Err(ToolError::Upstream);
@@ -240,6 +264,63 @@ impl CalDav {
         })
     }
 
+    /// Stores a calendar object; returns its new ETag. A failed condition is
+    /// `Conflict`.
+    pub async fn put(
+        &self,
+        href: &str,
+        ical: &str,
+        pre: Precondition,
+    ) -> Result<String, ToolError> {
+        let condition = match &pre {
+            Precondition::IfMatch(etag) => ("If-Match", etag.as_str()),
+            Precondition::IfNoneMatch => ("If-None-Match", "*"),
+        };
+        let (status, _, etag) = self
+            .send(
+                Kind::Write,
+                Method::PUT,
+                href,
+                ICALENDAR,
+                &[condition],
+                Some(ical),
+            )
+            .await?;
+        match status {
+            StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK => match etag {
+                Some(e) => Ok(e),
+                None => Ok(self.get(href).await?.etag),
+            },
+            StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => Err(
+                ToolError::InvalidArgument("Stalwart rejected the calendar data".into()),
+            ),
+            other => {
+                tracing::warn!(status = %other, "unexpected PUT status from Stalwart");
+                Err(ToolError::Upstream)
+            }
+        }
+    }
+
+    /// Deletes a calendar object if it still has `etag`.
+    pub async fn delete(&self, href: &str, etag: &str) -> Result<(), ToolError> {
+        let (status, _, _) = self
+            .send(
+                Kind::Write,
+                Method::DELETE,
+                href,
+                XML,
+                &[("If-Match", etag)],
+                None,
+            )
+            .await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            tracing::warn!(%status, "unexpected DELETE status from Stalwart");
+            Err(ToolError::Upstream)
+        }
+    }
+
     async fn propfind(
         &self,
         path: &str,
@@ -248,8 +329,10 @@ impl CalDav {
     ) -> Result<Vec<DavResponse>, ToolError> {
         let (status, text, _) = self
             .send(
+                Kind::Read,
                 Method::from_bytes(b"PROPFIND").unwrap(),
                 path,
+                XML,
                 &[("Depth", depth)],
                 Some(body),
             )
@@ -267,10 +350,13 @@ impl CalDav {
     /// Sends a request; maps 401/403 to `UpstreamAuth`, 404 to `NotFound`,
     /// transport errors to `Upstream`. Retries when Stalwart refuses it for
     /// its per-account concurrency limit. Response bodies are never logged.
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
+        kind: Kind,
         method: Method,
         path: &str,
+        content_type: &str,
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<(StatusCode, String, Option<String>), ToolError> {
@@ -286,7 +372,7 @@ impl CalDav {
                 .http
                 .request(method.clone(), url.clone())
                 .basic_auth(&self.user, Some(self.password.expose()))
-                .header("Content-Type", "application/xml; charset=utf-8");
+                .header("Content-Type", content_type);
             for (k, v) in headers {
                 req = req.header(*k, *v);
             }
@@ -299,11 +385,18 @@ impl CalDav {
             })?;
             let status = resp.status();
             match status {
+                StatusCode::FORBIDDEN if kind == Kind::Write => {
+                    tracing::warn!(%status, "Stalwart refused a change");
+                    return Err(ToolError::Forbidden);
+                }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     tracing::warn!(%status, "Stalwart refused the app password");
                     return Err(ToolError::UpstreamAuth);
                 }
                 StatusCode::NOT_FOUND => return Err(ToolError::NotFound),
+                StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
+                    return Err(ToolError::Conflict);
+                }
                 _ => {}
             }
             let etag = resp
