@@ -90,23 +90,135 @@ async fn cannot_change_account() {
     );
 }
 
+fn event(uid: &str, extra: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20270310T090000Z\r\nDTEND:20270310T100000Z\r\nSUMMARY:{uid}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
 #[tokio::test]
-async fn cannot_write_calendars_on_read_path() {
+async fn can_write_and_delete_own_calendar() {
     let s = shared().await;
-    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:scope-test\r\nDTSTAMP:20261217T000000Z\r\nDTSTART:20261218T090000Z\r\nDTEND:20261218T100000Z\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-    let path = format!("{}default/scope-test.ics", s.calendar_home());
+    let path = format!("{}default/scope-write.ics", s.calendar_home());
+    let ics = event("scope-write", "");
     let (status, _, _) = s
         .raw(
             Creds::AppPassword,
             "PUT",
             &path,
-            Some(ics),
+            Some(&ics),
+            &[("Content-Type", "text/calendar")],
+        )
+        .await;
+    assert_eq!(status, 201, "PUT with the app password");
+    let (status, _, _) = s.raw(Creds::AppPassword, "DELETE", &path, None, &[]).await;
+    assert!(
+        status == 204 || status == 200,
+        "DELETE with the app password: {status}"
+    );
+}
+
+#[tokio::test]
+async fn cannot_write_other_accounts_calendar() {
+    let s = shared().await;
+    let path = format!("{}default/intruder.ics", s.other_calendar_home());
+    let ics = event("intruder", "");
+    let (status, _, _) = s
+        .raw(
+            Creds::AppPassword,
+            "PUT",
+            &path,
+            Some(&ics),
             &[("Content-Type", "text/calendar")],
         )
         .await;
     assert!(
-        status == 403 || status == 401,
-        "read-only app password could PUT: {status}"
+        status == 403 || status == 404,
+        "PUT into another account: {status}"
+    );
+}
+
+/// Whether anything about invitation `uid` reached the second account: an
+/// email mentioning it or a calendar object with that UID.
+async fn reached_other(s: &TestStalwart, uid: &str) -> bool {
+    let session = s.session(Creds::Other).await;
+    let id = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, resp) = s
+        .jmap(
+            Creds::Other,
+            json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Email/query", {"accountId": id, "filter": {"text": uid}}, "0"]]
+            }),
+        )
+        .await;
+    let emails = resp["methodResponses"][0][1]["ids"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let report = format!(
+        r#"<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:prop-filter name="UID"><C:text-match collation="i;octet">{uid}</C:text-match></C:prop-filter></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
+    );
+    let (_, body, _) = s
+        .raw(
+            Creds::Other,
+            "REPORT",
+            &format!("{}default/", s.other_calendar_home()),
+            Some(&report),
+            &[("Depth", "1")],
+        )
+        .await;
+    emails > 0 || body.contains("<D:href>")
+}
+
+/// PUTs an invitation from alice to bob with `creds`; returns the PUT status
+/// and whether anything reached bob within five seconds.
+async fn invite_other(s: &TestStalwart, creds: Creds, uid: &str) -> (u16, bool) {
+    let ics = event(
+        uid,
+        "ORGANIZER:mailto:alice@example.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.com\r\n",
+    );
+    let path = format!("{}default/{uid}.ics", s.calendar_home());
+    let (status, _, _) = s
+        .raw(
+            creds,
+            "PUT",
+            &path,
+            Some(&ics),
+            &[("Content-Type", "text/calendar")],
+        )
+        .await;
+    for _ in 0..20 {
+        if reached_other(s, uid).await {
+            return (status, true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    (status, false)
+}
+
+#[tokio::test]
+async fn account_password_invitation_reaches_attendee() {
+    // Control: proves the check below can see an invitation arrive.
+    let s = shared().await;
+    let (status, reached) = invite_other(s, Creds::Account, "invite-control").await;
+    assert_eq!(status, 201);
+    assert!(
+        reached,
+        "an invitation from the account password should reach bob"
+    );
+}
+
+#[tokio::test]
+async fn scheduling_not_sent_with_app_password() {
+    let s = shared().await;
+    let (status, reached) = invite_other(s, Creds::AppPassword, "invite-app-password").await;
+    eprintln!("app password invitation: PUT {status}, reached bob: {reached}");
+    assert!(
+        status == 403 || !reached,
+        "an app password without calendarSchedulingSend sent an invitation (PUT {status})"
     );
 }
 

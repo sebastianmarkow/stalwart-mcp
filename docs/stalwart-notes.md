@@ -44,11 +44,20 @@ web UI bundle from GitHub; tests do not depend on it.
 
 ## App password permissions
 
-Read path (iteration 1): `authenticate`, `davCalPropFind`, `davCalGet`,
-`davCalQuery`, `davCalMultiGet`, `davPrincipalList`, `davPrincipalMatch`,
+`authenticate`, `davCalPropFind`, `davCalGet`, `davCalQuery`,
+`davCalMultiGet`, `davPrincipalList`, `davPrincipalMatch`,
 `davPrincipalSearch`, `davPrincipalSearchPropSet`, `davExpandProperty`,
-`davSyncCollection`. Not granted: `calendarSchedulingSend` and everything
-outside CalDAV calendars.
+`davSyncCollection`, and for writes `davCalPut`, `davCalDelete`. Not granted:
+`calendarSchedulingSend` and everything outside CalDAV calendars.
+
+### Scheduling with the app password (1.3.1)
+
+`tests/app_password_scope.rs`: alice `PUT`s an event she organises with bob as
+attendee. With alice's own password the invitation reaches bob (email or
+calendar object with that UID, within 5 s): the control. With the app password
+above (no `calendarSchedulingSend`) the `PUT` is accepted (201) and nothing
+reaches bob. So a write through the server cannot send invitations even if a
+tool guard failed.
 
 ## Go/no-go: the app password is calendar-only (1.3.1)
 
@@ -103,18 +112,16 @@ wall time without an offset.
 ## Invitations stored by an attendee
 
 A `PUT` (account password) of an event whose `ORGANIZER` is someone else and
-which lists the account as `ATTENDEE` is accepted (201). Whether Stalwart
-queues any scheduling message for it was not observed: the test container has
-no log output configured. Iteration 2 checks scheduling by behaviour before
-any tool can change such events.
+which lists the account as `ATTENDEE` is accepted (201). For the app password
+the scheduling check above shows nothing is sent.
 
 ## Status of the design's untested points after iteration 1
 
 | Point | Result |
 | --- | --- |
 | Bootstrapping a fresh server for tests | Settled, see "A fresh server for tests". |
-| Calendar-only app password | Go, see "Go/no-go". `calendarSchedulingSend` is checked by behaviour in iteration 2. |
+| Calendar-only app password | Go, see "Go/no-go"; scheduling checked by behaviour: nothing is sent. |
 | Recurrence expansion | Client-side with `calcard`, see "Recurring events". |
 | `calcard` keeps unknown properties on a round trip | Open: needed for writes, checked first in iteration 2. Reads return the stored text unchanged (`get_item` with `raw`). |
-| Stalwart on PUT with attendees | Accepted; scheduling messages not observed yet, see "Invitations stored by an attendee". |
+| Stalwart on PUT with attendees | Accepted; with the app password no invitation is sent. |
 | Retention of deleted events | Open (iteration 2, with delete). |

@@ -33,13 +33,20 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "davPrincipalSearchPropSet",
     "davExpandProperty",
     "davSyncCollection",
+    "davCalPut",
+    "davCalDelete",
 ];
+
+/// A second account, e.g. as an attendee.
+pub const OTHER_USER_NAME: &str = "bob";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Creds {
     Admin,
     Account,
     AppPassword,
+    /// The second account (`bob@example.com`) with its password.
+    Other,
 }
 
 pub struct TestStalwart {
@@ -49,6 +56,7 @@ pub struct TestStalwart {
     container: String,
     admin_password: String,
     account_password: String,
+    other_password: String,
     account_id: String,
 }
 
@@ -154,6 +162,7 @@ impl TestStalwart {
             container,
             admin_password,
             account_password: random_secret(),
+            other_password: random_secret(),
             account_id: String::new(),
         };
         s.wait_for_admin().await;
@@ -171,6 +180,7 @@ impl TestStalwart {
         match creds {
             Creds::Admin => ("admin".to_string(), &self.admin_password),
             Creds::Account => (self.user.clone(), &self.account_password),
+            Creds::Other => (format!("{OTHER_USER_NAME}@{DOMAIN}"), &self.other_password),
             Creds::AppPassword => (self.user.clone(), &self.app_password),
         }
     }
@@ -178,6 +188,11 @@ impl TestStalwart {
     /// The account's CalDAV calendar home, e.g. `/dav/cal/alice%40example.com/`.
     pub fn calendar_home(&self) -> String {
         format!("/dav/cal/{USER_NAME}%40{DOMAIN}/")
+    }
+
+    /// The second account's calendar home.
+    pub fn other_calendar_home(&self) -> String {
+        format!("/dav/cal/{OTHER_USER_NAME}%40{DOMAIN}/")
     }
 
     /// JMAP account id of the test account.
@@ -334,6 +349,12 @@ impl TestStalwart {
                             "domainId": "#d",
                             "roles": {"@type": "User"},
                             "credentials": {"0": {"@type": "Password", "secret": self.account_password}}
+                        }, "b": {
+                            "@type": "User",
+                            "name": OTHER_USER_NAME,
+                            "domainId": "#d",
+                            "roles": {"@type": "User"},
+                            "credentials": {"0": {"@type": "Password", "secret": self.other_password}}
                         }}}, "1"]
                     ]
                 }),
