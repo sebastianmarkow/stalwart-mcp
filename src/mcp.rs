@@ -12,9 +12,10 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 
+use crate::config::Access;
 use crate::config::Config;
 use crate::error::ToolError;
-use crate::http::ClientName;
+use crate::http::Client;
 use crate::tools::{self, Ctx};
 
 /// Maximum request body accepted on `/mcp`.
@@ -25,13 +26,12 @@ pub struct McpHandler {
     ctx: Arc<Ctx>,
 }
 
-fn client_name(context: &RequestContext<RoleServer>) -> String {
+fn client(context: &RequestContext<RoleServer>) -> Option<Client> {
     context
         .extensions
         .get::<axum::http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<ClientName>())
-        .map(|c| c.0.clone())
-        .unwrap_or_default()
+        .and_then(|parts| parts.extensions.get::<Client>())
+        .cloned()
 }
 
 pub fn result(r: Result<Value, ToolError>) -> CallToolResponse {
@@ -51,9 +51,10 @@ impl ServerHandler for McpHandler {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let tools: Vec<Tool> = tools::specs()
+        let access = client(&context).map_or(Access::Read, |c| c.access);
+        let tools: Vec<Tool> = tools::visible(tools::specs(), access)
             .into_iter()
             .map(|t| Tool::new(t.name, t.description, Arc::new(t.input_schema)))
             .collect();
@@ -65,10 +66,19 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let client = client_name(&context);
-        let args = Value::Object(request.arguments.unwrap_or_default());
-        let out: Result<Value, ToolError> = tools::call(&self.ctx, &request.name, args).await;
-        tracing::info!(client, tool = %request.name, ok = out.is_ok(), "tool call");
+        let (name, access) =
+            client(&context).map_or((String::new(), Access::Read), |c| (c.name, c.access));
+        let allowed = tools::visible(tools::specs(), access)
+            .iter()
+            .any(|t| t.name == request.name);
+        let known = tools::specs().iter().any(|t| t.name == request.name);
+        let out: Result<Value, ToolError> = if known && !allowed {
+            Err(ToolError::Forbidden)
+        } else {
+            let args = Value::Object(request.arguments.unwrap_or_default());
+            tools::call(&self.ctx, &request.name, args).await
+        };
+        tracing::info!(client = name, tool = %request.name, ok = out.is_ok(), "tool call");
         Ok(result(out))
     }
 }

@@ -24,16 +24,20 @@ enum Command {
         /// Name of the client, e.g. claude-ai.
         #[arg(long)]
         name: String,
+        /// What the key may do: read (read tools only) or write (all tools).
+        #[arg(long, value_enum)]
+        access: stalwart_mcp::config::Access,
     },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Keygen { name } => {
+        Command::Keygen { name, access } => {
             let (key, hex) = stalwart_mcp::keys::generate();
             println!("Key for {name} (shown once; give it to the client):\n\n  {key}\n");
             println!(
-                "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\""
+                "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\"\naccess = \"{}\"",
+                access.as_str()
             );
             ExitCode::SUCCESS
         }

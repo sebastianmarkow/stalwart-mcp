@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn keygen_prints_key_and_matching_snippet() {
     let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
-        .args(["keygen", "--name", "claude-ai"])
+        .args(["keygen", "--name", "claude-ai", "--access", "write"])
         .output()
         .unwrap();
     assert!(
@@ -23,6 +23,16 @@ fn keygen_prints_key_and_matching_snippet() {
     assert!(text.contains("[[keys]]"), "{text}");
     assert!(text.contains("name = \"claude-ai\""), "{text}");
     assert!(text.contains(&format!("sha256 = \"{hex}\"")), "{text}");
+    assert!(text.contains("access = \"write\""), "{text}");
+}
+
+#[test]
+fn keygen_requires_access() {
+    let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["keygen", "--name", "claude-ai"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }
 
 #[test]
@@ -48,7 +58,7 @@ fn serve_starts_and_requires_a_key() {
         format!(
             "listen = \"127.0.0.1:{port}\"\ndefault_timezone = \"UTC\"\n[stalwart]\n\
              url = \"https://mail.example.com\"\nusername = \"a@example.com\"\npassword_file = \"pw\"\n\
-             [[keys]]\nname = \"c\"\nsha256 = \"{}\"\n",
+             [[keys]]\nname = \"c\"\nsha256 = \"{}\"\naccess = \"read\"\n",
             "0".repeat(64)
         ),
     )

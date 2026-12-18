@@ -8,6 +8,12 @@ pub enum ToolError {
     NotFound,
     UpstreamAuth,
     Upstream,
+    /// The key may not use the tool, or Stalwart refused the change.
+    Forbidden,
+    /// The item changed since the caller read it (etag mismatch, HTTP 412).
+    Conflict,
+    /// The server will not make this change (attendees, series exceptions).
+    Refused(String),
 }
 
 impl ToolError {
@@ -18,6 +24,9 @@ impl ToolError {
             ToolError::NotFound => "not_found",
             ToolError::UpstreamAuth => "upstream_auth",
             ToolError::Upstream => "upstream_error",
+            ToolError::Forbidden => "forbidden",
+            ToolError::Conflict => "conflict",
+            ToolError::Refused(_) => "refused",
         }
     }
 
@@ -30,6 +39,14 @@ impl ToolError {
                 "Stalwart rejected the server's app password (wrong or expired)".into()
             }
             ToolError::Upstream => "Stalwart could not be reached or answered with an error".into(),
+            ToolError::Forbidden => {
+                "not allowed: this key may not use this tool, or Stalwart refused the change".into()
+            }
+            ToolError::Conflict => {
+                "the item changed since you read it; read it again and retry with its new etag"
+                    .into()
+            }
+            ToolError::Refused(m) => m.clone(),
         }
     }
 

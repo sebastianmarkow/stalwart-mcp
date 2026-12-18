@@ -14,6 +14,8 @@ pub struct TestServer {
     pub addr: SocketAddr,
     /// A key with access to every tool.
     pub key: String,
+    /// A key limited to the read tools.
+    pub read_key: String,
     _dir: tempfile::TempDir,
 }
 
@@ -35,13 +37,15 @@ pub async fn spawn(
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app-password"), app_password).unwrap();
     let (key, hash) = stalwart_mcp::keys::generate();
+    let (read_key, read_hash) = stalwart_mcp::keys::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let toml = format!(
         "{extra_toml}\nlisten = \"{addr}\"\ndefault_timezone = \"Europe/Berlin\"\n\
          [stalwart]\nurl = \"{stalwart_url}\"\nusername = \"{user}\"\n\
          password_file = \"app-password\"\nallow_insecure_http = true\n\
-         [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\n"
+         [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\naccess = \"write\"\n\
+         [[keys]]\nname = \"test-reader\"\nsha256 = \"{read_hash}\"\naccess = \"read\"\n"
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
@@ -50,6 +54,7 @@ pub async fn spawn(
     TestServer {
         addr,
         key,
+        read_key,
         _dir: dir,
     }
 }

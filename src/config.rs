@@ -47,10 +47,28 @@ pub struct StalwartConfig {
     pub password: Secret,
 }
 
+/// What a client's key may do: read tools only, or every tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyConfig {
     pub name: String,
     pub sha256: [u8; 32],
+    pub access: Access,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +112,7 @@ struct RawStalwart {
 struct RawKey {
     name: String,
     sha256: String,
+    access: Access,
 }
 
 fn invalid(msg: impl Into<String>) -> ConfigError {
@@ -169,6 +188,7 @@ impl Config {
             keys.push(KeyConfig {
                 name: k.name,
                 sha256,
+                access: k.access,
             });
         }
 
@@ -227,7 +247,7 @@ mod tests {
     }
 
     fn key(name: &str) -> String {
-        format!("[[keys]]\nname = \"{name}\"\nsha256 = \"{HASH}\"\n")
+        format!("[[keys]]\nname = \"{name}\"\nsha256 = \"{HASH}\"\naccess = \"write\"\n")
     }
 
     fn load(toml: &str) -> Result<Config, ConfigError> {
@@ -308,7 +328,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_hash() {
-        let keys = "[[keys]]\nname = \"c\"\nsha256 = \"abc\"\n";
+        let keys = "[[keys]]\nname = \"c\"\nsha256 = \"abc\"\naccess = \"read\"\n";
         assert!(load(&base("https://mail.example.com", "", keys, "UTC")).is_err());
     }
 
@@ -346,5 +366,24 @@ mod tests {
         let cfg = load(&toml).unwrap();
         assert!(cfg.allowed_hosts.iter().any(|a| a == "mcp.example.com"));
         assert!(cfg.allowed_hosts.iter().any(|a| a == "localhost"));
+    }
+    #[test]
+    fn rejects_key_without_access() {
+        let keys = format!("[[keys]]\nname = \"c\"\nsha256 = \"{HASH}\"\n");
+        let err = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap_err();
+        assert!(err.to_string().contains("access"), "{err}");
+    }
+
+    #[test]
+    fn parses_read_and_write_access() {
+        let keys = format!(
+            "[[keys]]\nname = \"r\"\nsha256 = \"{HASH}\"\naccess = \"read\"\n{}",
+            key("w")
+        );
+        let cfg = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap();
+        assert_eq!(cfg.keys[0].access, Access::Read);
+        assert_eq!(cfg.keys[1].access, Access::Write);
+        let bad = format!("[[keys]]\nname = \"x\"\nsha256 = \"{HASH}\"\naccess = \"admin\"\n");
+        assert!(load(&base("https://mail.example.com", "", &bad, "UTC")).is_err());
     }
 }

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
 use crate::caldav::CalDav;
-use crate::config::Config;
+use crate::config::{Access, Config};
 use crate::error::ToolError;
 
 /// Shared state of all tool calls: configuration and the CalDAV client,
@@ -40,6 +40,15 @@ pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Map<String, Value>,
+    pub access: Access,
+}
+
+/// The tools a key with `access` may see and call.
+pub fn visible(specs: Vec<ToolSpec>, access: Access) -> Vec<ToolSpec> {
+    specs
+        .into_iter()
+        .filter(|s| access == Access::Write || s.access == Access::Read)
+        .collect()
 }
 
 pub(crate) fn schema<T: schemars::JsonSchema>() -> Map<String, Value> {
@@ -100,6 +109,23 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn spec(name: &'static str, access: Access) -> ToolSpec {
+        ToolSpec {
+            name,
+            description: "",
+            input_schema: Map::new(),
+            access,
+        }
+    }
+
+    #[test]
+    fn read_access_sees_only_read_tools() {
+        let specs = || vec![spec("r", Access::Read), spec("w", Access::Write)];
+        let names = |v: Vec<ToolSpec>| v.into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(visible(specs(), Access::Read)), ["r"]);
+        assert_eq!(names(visible(specs(), Access::Write)), ["r", "w"]);
+    }
 
     #[test]
     fn fit_stops_at_character_budget() {

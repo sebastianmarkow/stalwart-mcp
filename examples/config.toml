@@ -22,7 +22,10 @@ username = "alice@example.com"
 # A Stalwart app password limited to calendar permissions (docs/stalwart-notes.md).
 password_file = "stalwart-app-password"
 
-# One entry per client. Generate with: stalwart-mcp keygen --name <name>
+# One entry per client. Generate with:
+#   stalwart-mcp keygen --name <name> --access <read|write>
+# "read" keys see and call only the read tools; "write" keys see all tools.
 [[keys]]
 name = "claude-ai"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+access = "write"
