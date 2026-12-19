@@ -3,6 +3,7 @@
 mod collections;
 mod events;
 pub(crate) mod item;
+mod mail;
 mod tasks;
 mod write;
 
@@ -149,6 +150,7 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
     .into_iter()
     .chain(write::specs())
+    .chain(mail::specs())
     .collect()
 }
 
@@ -163,6 +165,7 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "update_event" => write::update_event(ctx, args).await,
         "update_task" => write::update_task(ctx, args).await,
         "delete_item" => write::delete_item(ctx, args).await,
+        "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

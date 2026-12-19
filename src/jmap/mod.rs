@@ -50,10 +50,18 @@ impl Session {
     /// `base`: the host in it is whatever the server calls itself, and the
     /// app password is never sent to a host named in a response.
     fn read(base: &url::Url, session: &Value) -> Result<Session, ToolError> {
-        let account_id = session["primaryAccounts"][MAIL]
-            .as_str()
-            .and_then(|id| valid_id(id).ok())
-            .ok_or(ToolError::Upstream)?;
+        // Stalwart names a primary account only for capabilities the
+        // credential may use: none for mail means the app password lacks
+        // the mail permissions.
+        let account_id = match &session["primaryAccounts"][MAIL] {
+            Value::Null if session["primaryAccounts"].is_object() => {
+                return Err(ToolError::UpstreamAuth);
+            }
+            id => id
+                .as_str()
+                .and_then(|id| valid_id(id).ok())
+                .ok_or(ToolError::Upstream)?,
+        };
         let api_url = session["apiUrl"].as_str().ok_or(ToolError::Upstream)?;
         let path = match url::Url::parse(api_url) {
             Ok(u) => u.path().to_string(),
@@ -124,8 +132,11 @@ impl Jmap {
             .join("/jmap/session")
             .map_err(|_| ToolError::Upstream)?;
         let session = jmap.send(url, None).await?;
-        jmap.session = Session::read(&cfg.url, &session).inspect_err(|_| {
-            tracing::warn!("unusable JMAP session from Stalwart");
+        jmap.session = Session::read(&cfg.url, &session).inspect_err(|e| match e {
+            ToolError::UpstreamAuth => {
+                tracing::warn!("the app password has no mail permissions in Stalwart")
+            }
+            _ => tracing::warn!("unusable JMAP session from Stalwart"),
         })?;
         Ok(jmap)
     }
@@ -342,15 +353,22 @@ mod tests {
         assert_eq!(relative.api.as_str(), "https://mail.example.com/jmap/");
     }
 
+    /// Stalwart lists a primary account only for the capabilities the
+    /// credential has permissions for.
     #[test]
-    fn session_without_mail_account_or_api_url_is_an_error() {
+    fn session_without_mail_account_means_missing_permissions() {
         let base = url::Url::parse("https://mail.example.com").unwrap();
         let mut no_mail = session("/jmap/");
-        no_mail["primaryAccounts"] = json!({"urn:ietf:params:jmap:calendars": "c"});
+        no_mail["primaryAccounts"] = json!({"urn:ietf:params:jmap:principals": "c"});
         assert_eq!(
             Session::read(&base, &no_mail).err(),
-            Some(ToolError::Upstream)
+            Some(ToolError::UpstreamAuth)
         );
+    }
+
+    #[test]
+    fn session_without_api_url_or_usable_account_id_is_an_error() {
+        let base = url::Url::parse("https://mail.example.com").unwrap();
         let mut no_api = session("/jmap/");
         no_api.as_object_mut().unwrap().remove("apiUrl");
         assert_eq!(
