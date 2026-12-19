@@ -1,0 +1,680 @@
+//! `send_draft` and what a `send` key sees, through an MCP client against
+//! stalwart-mcp and a live Stalwart container. Mail goes to the second
+//! account (`bob@example.com`), delivered locally.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::server::{McpClient, TestServer, call, captured_logs, client, spawn, tool_names};
+use support::stalwart::{
+    APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_SEND_PERMISSIONS, TestStalwart, shared,
+};
+
+const PLAIN: &[u8] = include_bytes!("fixtures/mail/plain.eml");
+
+/// Sending allowed to the test domain.
+const ALLOW_EXAMPLE_COM: &str = "mail.send_allowed_recipients = [\"*@example.com\"]";
+
+struct Mail {
+    /// App password with the calendar permissions and the mail-send ones.
+    password: String,
+    /// `plain.eml` in the inbox.
+    plain: Imported,
+    drafts: String,
+    sent: String,
+    inbox: String,
+    junk: String,
+}
+
+static MAIL: tokio::sync::OnceCell<Mail> = tokio::sync::OnceCell::const_new();
+
+async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
+    let s = shared().await;
+    let mail = MAIL
+        .get_or_init(|| async {
+            let permissions: Vec<&str> = APP_PASSWORD_PERMISSIONS
+                .iter()
+                .chain(MAIL_SEND_PERMISSIONS.iter().skip(1))
+                .copied()
+                .collect();
+            Mail {
+                password: s.create_app_password(&permissions).await,
+                plain: s
+                    .import_email(PLAIN, "inbox", &[], "2026-11-02T09:00:00Z")
+                    .await,
+                drafts: s.mailbox_id("drafts").await,
+                sent: s.mailbox_id("sent").await,
+                inbox: s.mailbox_id("inbox").await,
+                junk: s.mailbox_id("junk").await,
+            }
+        })
+        .await;
+    (s, mail)
+}
+
+/// A stalwart-mcp on the send app password with `extra_toml`, a client
+/// with the `write` key (it makes the drafts) and one with the `send` key.
+async fn connect(extra_toml: &str) -> (TestServer, McpClient, McpClient) {
+    let (s, mail) = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
+    let writer = client(&server, &server.mail_write_key).await;
+    let sender = client(&server, &server.mail_send_key).await;
+    (server, writer, sender)
+}
+
+async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(!err, "{tool}: {out}");
+    out
+}
+
+async fn fails(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(err, "{tool} should fail: {out}");
+    out
+}
+
+/// Calls a tool that must be refused; returns the error.
+async fn refused(c: &McpClient, tool: &str, args: Value, reason: &str) -> Value {
+    let out = fails(c, tool, args).await;
+    assert_eq!(out["error"], "refused", "{out}");
+    assert_eq!(out["reason"], reason, "{out}");
+    out
+}
+
+/// A draft to bob with this subject, made with the write key; its id.
+async fn draft_to_bob(writer: &McpClient, subject: &str) -> String {
+    draft(
+        writer,
+        json!({"to": [{"email": "bob@example.com"}], "subject": subject, "body": "Hello Bob."}),
+    )
+    .await
+}
+
+async fn draft(writer: &McpClient, args: Value) -> String {
+    ok(writer, "create_draft", args).await["id"]
+        .as_str()
+        .expect("draft id")
+        .to_string()
+}
+
+/// A draft stored as another mail client would: the raw message in Drafts
+/// with `$draft`.
+async fn foreign_draft(s: &TestStalwart, headers: &str) -> String {
+    let raw = format!(
+        "{headers}Date: Mon, 02 Nov 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\nA draft from elsewhere.\r\n"
+    );
+    s.import_email(
+        raw.as_bytes(),
+        "drafts",
+        &["$draft", "$seen"],
+        "2026-11-05T09:00:00Z",
+    )
+    .await
+    .id
+}
+
+/// How many messages with this subject bob has, after waiting `secs` for
+/// `expected` of them.
+async fn bob_has(s: &TestStalwart, subject: &str, expected: usize, secs: u64) -> usize {
+    s.other_inbox(subject, expected, Duration::from_secs(secs), &[])
+        .await
+        .len()
+}
+
+async fn still_a_draft(s: &TestStalwart, mail: &Mail, id: &str) {
+    let stored = s.email(id, &["mailboxIds", "keywords"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.drafts: true}));
+    assert_eq!(stored["keywords"]["$draft"], true);
+}
+
+// ---- what a send key sees ---------------------------------------------------
+
+#[tokio::test]
+async fn send_key_lists_the_drafts_tools_only() {
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let names = tool_names(&sender).await;
+    for tool in ["search_emails", "get_email", "delete_draft", "send_draft"] {
+        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
+    }
+    for (tool, args) in [
+        ("list_mailboxes", json!({})),
+        ("get_thread", json!({"id": "a"})),
+        (
+            "create_draft",
+            json!({"to": [{"email": "bob@example.com"}], "body": "x"}),
+        ),
+        ("update_email", json!({"id": "a", "flagged": true})),
+    ] {
+        assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
+        assert_eq!(
+            fails(&sender, tool, args).await["error"],
+            "mail_not_enabled",
+            "{tool}"
+        );
+    }
+    // The calendar level of the key still counts.
+    assert!(names.contains(&"list_events".to_string()), "{names:?}");
+    // A write key neither lists nor may call send_draft.
+    assert!(
+        !tool_names(&writer)
+            .await
+            .contains(&"send_draft".to_string())
+    );
+    let id = draft_to_bob(&writer, "Send: a write key may not").await;
+    assert_eq!(
+        fails(&writer, "send_draft", json!({"id": id})).await["error"],
+        "mail_not_enabled"
+    );
+}
+
+#[tokio::test]
+async fn keys_without_the_send_level_cannot_send() {
+    let (s, mail) = stalwart().await;
+    let (server, writer, _sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let subject = "Send: other keys may not";
+    let id = draft_to_bob(&writer, subject).await;
+    for key in [&server.key, &server.read_key, &server.mail_key] {
+        let c = client(&server, key).await;
+        assert!(!tool_names(&c).await.contains(&"send_draft".to_string()));
+        assert_eq!(
+            fails(&c, "send_draft", json!({"id": id})).await["error"],
+            "mail_not_enabled"
+        );
+    }
+    still_a_draft(s, mail, &id).await;
+    assert_eq!(bob_has(s, subject, 1, 1).await, 0);
+}
+
+#[tokio::test]
+async fn send_draft_is_annotated_as_what_it_is() {
+    let (_server, _writer, sender) = connect("").await;
+    let tools = sender.list_all_tools().await.unwrap();
+    let t = tools.iter().find(|t| t.name == "send_draft").expect("tool");
+    let a = t.annotations.as_ref().expect("annotations");
+    assert_eq!(a.read_only_hint, Some(false));
+    assert_eq!(a.destructive_hint, Some(true));
+    assert_eq!(a.idempotent_hint, Some(false));
+    assert_eq!(a.open_world_hint, Some(true));
+    let d = t.description.as_deref().unwrap_or_default();
+    assert!(d.contains("show the user the draft"), "{d}");
+    assert!(d.contains("explicit yes"), "{d}");
+}
+
+#[tokio::test]
+async fn send_key_searches_drafts_only() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect("").await;
+    let id = draft_to_bob(&writer, "Send: visible to the send key").await;
+    // In Drafts without the keyword: no draft, so not shown either.
+    let unmarked = s
+        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-05T10:00:00Z")
+        .await;
+    for args in [
+        json!({}),
+        json!({"mailbox_id": mail.drafts}),
+        json!({"include_junk": false}),
+    ] {
+        let out = ok(&sender, "search_emails", args).await;
+        let emails = out["emails"].as_array().expect("emails");
+        assert!(emails.iter().any(|e| e["id"] == json!(id)), "{out}");
+        for e in emails {
+            assert_eq!(e["mailbox_ids"], json!([mail.drafts]), "{e}");
+            assert_ne!(e["id"], json!(mail.plain.id));
+            assert_ne!(e["id"], json!(unmarked.id));
+        }
+    }
+    // The inbox message matches this, and is not found.
+    let out = ok(&sender, "search_emails", json!({"subject": "Airship"})).await;
+    assert_eq!(out["total"], 0, "{out}");
+    for args in [
+        json!({"mailbox_id": mail.inbox}),
+        json!({"mailbox_id": mail.junk}),
+        json!({"include_junk": true}),
+        json!({"mailbox_id": mail.drafts, "include_junk": true}),
+    ] {
+        refused(&sender, "search_emails", args, "drafts_only").await;
+    }
+    // The write key on the same server still searches everything.
+    let all = ok(&writer, "search_emails", json!({"subject": "Airship"})).await;
+    assert!(all["total"].as_u64().is_some_and(|n| n >= 1), "{all}");
+}
+
+#[tokio::test]
+async fn send_key_reads_drafts_only() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect("").await;
+    let id = draft_to_bob(&writer, "Send: readable by the send key").await;
+    let out = ok(&sender, "get_email", json!({"id": id})).await;
+    assert_eq!(out["subject"], "Send: readable by the send key");
+    assert_eq!(out["body"], "Hello Bob.");
+    let unmarked = s
+        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-05T11:00:00Z")
+        .await;
+    let misplaced = s
+        .import_email(PLAIN, "inbox", &["$draft"], "2026-11-05T12:00:00Z")
+        .await;
+    for id in [&mail.plain.id, &unmarked.id, &misplaced.id] {
+        let out = refused(&sender, "get_email", json!({"id": id}), "not_a_draft").await;
+        assert!(!out.to_string().contains("zeppelin"), "no content: {out}");
+        assert!(!out.to_string().contains("Airship"), "no content: {out}");
+    }
+    assert_eq!(
+        fails(&sender, "get_email", json!({"id": "zzzzzzzzzz"})).await["error"],
+        "not_found"
+    );
+    // The write key reads the inbox message as before.
+    ok(&writer, "get_email", json!({"id": mail.plain.id})).await;
+}
+
+// ---- send_draft -------------------------------------------------------------
+
+#[tokio::test]
+async fn sends_a_draft_to_bob() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let subject = "Send: delivered";
+    let id = draft_to_bob(&writer, subject).await;
+    let out = ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(out["id"], json!(id));
+    assert_eq!(out["recipients"], 1);
+    assert_eq!(out["moved_to_sent"], true);
+    let submission = out["submission_id"].as_str().expect("submission_id");
+    assert!(
+        !out.to_string().contains("bob@example.com"),
+        "no addresses in the result: {out}"
+    );
+
+    let delivered = s
+        .other_inbox(
+            subject,
+            1,
+            Duration::from_secs(5),
+            &["from", "to", "textBody", "bodyValues"],
+        )
+        .await;
+    assert_eq!(delivered.len(), 1, "bob has it within 5 s");
+    assert_eq!(delivered[0]["from"][0]["email"], "alice@example.com");
+    assert_eq!(delivered[0]["to"][0]["email"], "bob@example.com");
+
+    // The draft is in Sent and no draft any more.
+    let stored = s.email(&id, &["mailboxIds", "keywords"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.sent: true}));
+    assert!(stored["keywords"].get("$draft").is_none(), "{stored}");
+    // So it cannot be sent again, and the send key no longer reads it.
+    refused(&sender, "send_draft", json!({"id": id}), "not_a_draft").await;
+    refused(&sender, "get_email", json!({"id": id}), "not_a_draft").await;
+    assert_eq!(bob_has(s, subject, 2, 1).await, 1, "one copy");
+
+    // The envelope is the one built here, read back with the account password.
+    let got = s
+        .jmap_calls(
+            Creds::Account,
+            &[("EmailSubmission/get", json!({"ids": [submission]}))],
+        )
+        .await;
+    let envelope = &got[0]["list"][0]["envelope"];
+    assert_eq!(envelope["mailFrom"]["email"], "alice@example.com");
+    assert_eq!(
+        envelope["rcptTo"],
+        json!([{"email": "bob@example.com", "parameters": null}])
+    );
+    assert_eq!(got[0]["list"][0]["emailId"], json!(id));
+
+    // One audit line: who, which draft, which submission, how many.
+    let logs = captured_logs();
+    let line = logs
+        .lines()
+        .find(|l| l.contains("mail sent") && l.contains(&format!("draft=\"{id}\"")))
+        .unwrap_or_else(|| panic!("no audit line for {id}"));
+    assert!(line.contains("INFO"), "{line}");
+    assert!(line.contains("client=\"test-mail-sender\""), "{line}");
+    assert!(
+        line.contains(&format!("submission=\"{submission}\"")),
+        "{line}"
+    );
+    assert!(line.contains("recipients=1"), "{line}");
+    assert!(
+        !line.contains("example.com") && !line.contains("delivered"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn envelope_holds_every_checked_recipient_once() {
+    let (s, _mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let id = draft(
+        &writer,
+        json!({
+            "to": [{"email": "bob@example.com"}, {"email": "alice@example.com"}],
+            "cc": [{"email": "Bob@Example.com", "name": "Bob again"}],
+            "subject": "Send: envelope",
+            "body": "x"
+        }),
+    )
+    .await;
+    let out = ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(out["recipients"], 2, "bob counts once");
+    let got = s
+        .jmap_calls(
+            Creds::Account,
+            &[(
+                "EmailSubmission/get",
+                json!({"ids": [out["submission_id"]]}),
+            )],
+        )
+        .await;
+    let rcpt: Vec<&str> = got[0]["list"][0]["envelope"]["rcptTo"]
+        .as_array()
+        .expect("rcptTo")
+        .iter()
+        .filter_map(|r| r["email"].as_str())
+        .collect();
+    assert_eq!(rcpt, ["bob@example.com", "alice@example.com"]);
+    assert_eq!(
+        bob_has(s, "Send: envelope", 2, 2).await,
+        1,
+        "one copy for bob"
+    );
+}
+
+#[tokio::test]
+async fn recipient_outside_the_allowlist_is_refused_and_nothing_is_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let cases = [
+        (
+            "Send: outsider in to",
+            json!({"to": [{"email": "bob@example.com"}, {"email": "eve@example.org"}]}),
+        ),
+        (
+            "Send: outsider in cc",
+            json!({"to": [{"email": "bob@example.com"}], "cc": [{"email": "eve@example.org"}]}),
+        ),
+        (
+            "Send: outsider in bcc",
+            json!({"to": [{"email": "bob@example.com"}], "bcc": [{"email": "eve@example.org"}]}),
+        ),
+        (
+            "Send: subdomain is another domain",
+            json!({"to": [{"email": "bob@example.com"}, {"email": "eve@sub.example.com"}]}),
+        ),
+    ];
+    for (subject, recipients) in cases {
+        let mut args = recipients;
+        args["subject"] = json!(subject);
+        args["body"] = json!("x");
+        let id = draft(&writer, args).await;
+        let out = refused(
+            &sender,
+            "send_draft",
+            json!({"id": id}),
+            "recipient_not_allowed",
+        )
+        .await;
+        let text = out.to_string();
+        assert!(text.contains("1 of the draft's 2 recipients"), "{text}");
+        assert!(
+            !text.contains("eve@") && !text.contains("example.org"),
+            "{text}"
+        );
+        still_a_draft(s, mail, &id).await;
+        assert_eq!(bob_has(s, subject, 1, 1).await, 0, "{subject}");
+    }
+    // An operator sees the attempts: a WARN line with the client, the
+    // reason and the count, and no address.
+    let logs = captured_logs();
+    let line = logs
+        .lines()
+        .find(|l| l.contains("send refused") && l.contains("recipient_not_allowed"))
+        .expect("a WARN line for the refusal");
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("client=\"test-mail-sender\""), "{line}");
+    assert!(line.contains("count=1"), "{line}");
+    assert!(!line.contains('@'), "{line}");
+}
+
+#[tokio::test]
+async fn without_an_allowlist_nothing_is_sent() {
+    let (s, mail) = stalwart().await;
+    for extra in [
+        "",
+        "mail.send_limit_per_day = 5",
+        "mail.authserv_id = \"mx.example.com\"",
+    ] {
+        let (_server, writer, sender) = connect(extra).await;
+        let subject = format!("Send: not configured {}", extra.len());
+        let id = draft_to_bob(&writer, &subject).await;
+        refused(
+            &sender,
+            "send_draft",
+            json!({"id": id}),
+            "send_not_configured",
+        )
+        .await;
+        still_a_draft(s, mail, &id).await;
+        assert_eq!(bob_has(s, &subject, 1, 1).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn daily_cap_stops_the_second_send() {
+    let (s, mail) = stalwart().await;
+    let extra = format!("{ALLOW_EXAMPLE_COM}\nmail.send_limit_per_day = 1");
+    let (_server, writer, sender) = connect(&extra).await;
+    let first = draft_to_bob(&writer, "Send: cap first").await;
+    let second = draft_to_bob(&writer, "Send: cap second").await;
+    // Refusals before the cap do not use it up.
+    refused(
+        &sender,
+        "send_draft",
+        json!({"id": mail.plain.id}),
+        "not_a_draft",
+    )
+    .await;
+    ok(&sender, "send_draft", json!({"id": first})).await;
+    let out = refused(
+        &sender,
+        "send_draft",
+        json!({"id": second}),
+        "send_limit_reached",
+    )
+    .await;
+    assert!(
+        out["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("send_limit_per_day"))
+    );
+    still_a_draft(s, mail, &second).await;
+    assert_eq!(bob_has(s, "Send: cap first", 1, 5).await, 1);
+    assert_eq!(bob_has(s, "Send: cap second", 1, 1).await, 0);
+    let logs = captured_logs();
+    let line = logs
+        .lines()
+        .find(|l| l.contains("send refused") && l.contains("send_limit_reached"))
+        .expect("a WARN line for the cap");
+    assert!(line.contains("WARN") && line.contains("count=1"), "{line}");
+}
+
+#[tokio::test]
+async fn concurrent_sends_of_one_draft_send_it_once() {
+    let (s, _mail) = stalwart().await;
+    let (server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let other_sender = client(&server, &server.mail_send_key).await;
+    let subject = "Send: racing";
+    let id = draft_to_bob(&writer, subject).await;
+    let (a, b) = tokio::join!(
+        call(&sender, "send_draft", json!({"id": id})),
+        call(&other_sender, "send_draft", json!({"id": id}))
+    );
+    let (sent, lost): (Vec<_>, Vec<_>) = [a, b].into_iter().partition(|(err, _)| !err);
+    assert_eq!(sent.len(), 1, "one call sent it: {sent:?} {lost:?}");
+    assert_eq!(lost[0].1["reason"], "not_a_draft", "{lost:?}");
+    assert_eq!(bob_has(s, subject, 2, 3).await, 1, "bob has one copy");
+}
+
+/// RFC 8621 section 7.5: the server removes Bcc during delivery. If this
+/// fails, drafts with a Bcc must not be sent at all (the design's `has_bcc`).
+#[tokio::test]
+async fn bcc_recipient_gets_the_mail_and_no_copy_shows_the_bcc() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let subject = "Send: blind copy";
+    let id = draft(
+        &writer,
+        json!({
+            "to": [{"email": "alice@example.com"}],
+            "bcc": [{"email": "bob@example.com", "name": "Bob Blind"}],
+            "subject": subject,
+            "body": "x"
+        }),
+    )
+    .await;
+    let out = ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(out["recipients"], 2);
+    let properties = ["bcc", "headers", "to"];
+    let bobs = s
+        .other_inbox(subject, 1, Duration::from_secs(5), &properties)
+        .await;
+    assert_eq!(bobs.len(), 1, "bob got the blind copy");
+    // Alice's own copy, delivered to her inbox.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let alices = loop {
+        let got = s
+            .jmap_calls(
+                Creds::Account,
+                &[
+                    ("Email/query", json!({"filter": {"inMailbox": mail.inbox}})),
+                    (
+                        "Email/get",
+                        json!({
+                            "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                            "properties": ["subject", "bcc", "headers", "to"]
+                        }),
+                    ),
+                ],
+            )
+            .await;
+        let found: Vec<Value> = got[1]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["subject"] == subject)
+            .cloned()
+            .collect();
+        if !found.is_empty() || std::time::Instant::now() > deadline {
+            break found;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(alices.len(), 1, "alice got her copy");
+    for copy in [&bobs[0], &alices[0]] {
+        assert!(copy["bcc"].is_null(), "{copy}");
+        let headers = copy["headers"].as_array().expect("headers");
+        assert!(
+            !headers.iter().any(|h| h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("bcc"))),
+            "{copy}"
+        );
+        assert!(!copy.to_string().contains("Bob Blind"), "{copy}");
+        assert_eq!(copy["to"][0]["email"], "alice@example.com");
+    }
+}
+
+#[tokio::test]
+async fn draft_without_recipients_is_refused() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let id = foreign_draft(
+        s,
+        "From: Alice Example <alice@example.com>\r\nSubject: Send: nobody\r\n\
+         Message-ID: <nobody-1@example.com>\r\n",
+    )
+    .await;
+    refused(&sender, "send_draft", json!({"id": id}), "no_recipients").await;
+    still_a_draft(s, mail, &id).await;
+}
+
+#[tokio::test]
+async fn draft_from_someone_else_is_refused() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    for (n, from) in [
+        "Mallory <mallory@example.org>",
+        "Bob Example <bob@example.com>",
+        "Alice <alice@example.com>, Mallory <mallory@example.org>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let subject = format!("Send: wrong sender {n}");
+        let id = foreign_draft(
+            s,
+            &format!(
+                "From: {from}\r\nTo: Bob Example <bob@example.com>\r\nSubject: {subject}\r\n\
+                 Message-ID: <sender-{n}@example.com>\r\n"
+            ),
+        )
+        .await;
+        refused(&sender, "send_draft", json!({"id": id}), "unknown_sender").await;
+        still_a_draft(s, mail, &id).await;
+        assert_eq!(bob_has(s, &subject, 1, 1).await, 0);
+    }
+    // A foreign draft from the account's own address is sent.
+    let id = foreign_draft(
+        s,
+        "From: Alice Example <ALICE@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+         Subject: Send: foreign but mine\r\nMessage-ID: <mine-1@example.com>\r\n",
+    )
+    .await;
+    ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(bob_has(s, "Send: foreign but mine", 1, 5).await, 1);
+}
+
+#[tokio::test]
+async fn what_is_no_draft_is_not_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let raw = "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+               Subject: Send: no draft\r\nMessage-ID: <nodraft-1@example.com>\r\n\
+               MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nx\r\n";
+    let unmarked = s
+        .import_email(raw.as_bytes(), "drafts", &["$seen"], "2026-11-05T13:00:00Z")
+        .await;
+    let misplaced = s
+        .import_email(raw.as_bytes(), "inbox", &["$draft"], "2026-11-05T14:00:00Z")
+        .await;
+    for id in [&mail.plain.id, &unmarked.id, &misplaced.id] {
+        refused(&sender, "send_draft", json!({"id": id}), "not_a_draft").await;
+    }
+    assert_eq!(
+        fails(&sender, "send_draft", json!({"id": "zzzzzzzzzz"})).await["error"],
+        "not_found"
+    );
+    assert_eq!(
+        fails(&sender, "send_draft", json!({"id": "../x"})).await["error"],
+        "invalid_id"
+    );
+    assert_eq!(bob_has(s, "Send: no draft", 1, 1).await, 0);
+}
+
+#[tokio::test]
+async fn send_key_deletes_a_draft_and_nothing_else() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let id = draft_to_bob(&writer, "Send: delete instead").await;
+    ok(&sender, "delete_draft", json!({"id": id})).await;
+    assert!(s.email(&id, &["id"]).await.is_null());
+    refused(
+        &sender,
+        "delete_draft",
+        json!({"id": mail.plain.id}),
+        "not_a_draft",
+    )
+    .await;
+}

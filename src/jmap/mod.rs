@@ -182,6 +182,13 @@ impl Jmap {
     /// each call's response arguments in order.
     pub async fn call(&self, calls: Vec<(&'static str, Value)>) -> Result<Vec<Value>, ToolError> {
         let count = calls.len();
+        method_results(&self.request(calls).await?, count)
+    }
+
+    /// As `call`, but returns Stalwart's whole answer, method errors
+    /// included: for a caller that has to tell a request Stalwart answered
+    /// (an `Ok`, whatever the methods came to) from one it did not.
+    pub async fn request(&self, calls: Vec<(&'static str, Value)>) -> Result<Value, ToolError> {
         let method_calls: Vec<Value> = calls
             .into_iter()
             .enumerate()
@@ -193,10 +200,8 @@ impl Jmap {
             })
             .collect();
         let body = json!({"using": [CORE, MAIL, SUBMISSION], "methodCalls": method_calls});
-        let resp = self
-            .send(self.session.api.clone(), Some(body.to_string()))
-            .await?;
-        method_results(&resp, count)
+        self.send(self.session.api.clone(), Some(body.to_string()))
+            .await
     }
 
     /// Sends a GET (no body) or a JSON POST and parses the JSON answer.
@@ -283,7 +288,7 @@ impl Jmap {
 /// call that failed decides the error: `forbidden` means the app password
 /// lacks a permission. Only the error's type is logged, never its
 /// description, which can repeat request content.
-fn method_results(resp: &Value, count: usize) -> Result<Vec<Value>, ToolError> {
+pub(crate) fn method_results(resp: &Value, count: usize) -> Result<Vec<Value>, ToolError> {
     let responses = resp["methodResponses"]
         .as_array()
         .ok_or(ToolError::Upstream)?;

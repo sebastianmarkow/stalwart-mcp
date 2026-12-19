@@ -169,6 +169,25 @@ impl AllowedRecipient {
     }
 }
 
+impl AllowedRecipient {
+    /// Whether this entry allows sending to `address`.
+    pub fn allows(&self, address: &str) -> bool {
+        let address = address.to_lowercase();
+        match self {
+            AllowedRecipient::Anyone => true,
+            AllowedRecipient::Address(allowed) => address == *allowed,
+            // An address has one `@`; with more, nothing matches.
+            AllowedRecipient::Domain(allowed) => {
+                let mut parts = address.split('@');
+                matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some(_), Some(domain), None) if domain == allowed
+                )
+            }
+        }
+    }
+}
+
 pub const DEFAULT_SEND_LIMIT_PER_DAY: u32 = 20;
 pub const MAX_SEND_LIMIT_PER_DAY: u32 = 1000;
 
@@ -790,6 +809,40 @@ mod tests {
         let err =
             with_mail("send_allowed_recipients = [\"ok@example.com\", \"nope\"]").unwrap_err();
         assert!(err.to_string().contains("entry 2"), "{err}");
+    }
+
+    #[test]
+    fn allowlist_matches_whole_addresses_without_regard_to_case() {
+        let address = AllowedRecipient::parse("Friend@Example.org").unwrap();
+        assert!(address.allows("friend@example.org"));
+        assert!(address.allows("FRIEND@EXAMPLE.ORG"));
+        for other in [
+            "friend@example.com",
+            "other@example.org",
+            "friend@example.org.example.net",
+            "xfriend@example.org",
+            "friend@sub.example.org",
+        ] {
+            assert!(!address.allows(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn domain_entry_matches_that_domain_only() {
+        let domain = AllowedRecipient::parse("*@example.com").unwrap();
+        assert!(domain.allows("bob@example.com"));
+        assert!(domain.allows("Bob@EXAMPLE.com"));
+        for other in [
+            "bob@sub.example.com",
+            "bob@example.com.example.org",
+            "bob@notexample.com",
+            "bob@example.org",
+            "example.com",
+            "bob@example.com@example.org",
+        ] {
+            assert!(!domain.allows(other), "{other}");
+        }
+        assert!(AllowedRecipient::Anyone.allows("anyone@example.net"));
     }
 
     #[test]

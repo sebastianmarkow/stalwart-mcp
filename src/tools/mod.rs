@@ -5,6 +5,7 @@ mod events;
 pub(crate) mod item;
 #[macro_use]
 mod mail;
+mod mail_send;
 mod mail_write;
 mod tasks;
 mod write;
@@ -32,6 +33,17 @@ pub struct Ctx {
     /// Held while a draft is looked up and created, so a retry running at
     /// the same time finds the first one's draft.
     pub(crate) draft_creation: tokio::sync::Mutex<()>,
+    /// Held by `send_draft` from its checks to the end of the submission:
+    /// one send at a time in this process.
+    pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
+}
+
+/// Who calls a tool: the client's name (for the audit log) and its key's
+/// mail level (some tools do less for a `send` key).
+#[derive(Clone, Copy, Debug)]
+pub struct Caller<'a> {
+    pub name: &'a str,
+    pub mail: MailAccess,
 }
 
 impl Ctx {
@@ -66,6 +78,7 @@ impl Ctx {
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
             draft_creation: tokio::sync::Mutex::new(()),
+            sending: Default::default(),
         }
     }
 
@@ -213,10 +226,16 @@ pub fn specs() -> Vec<ToolSpec> {
     .chain(write::specs())
     .chain(mail::specs())
     .chain(mail_write::specs())
+    .chain(std::iter::once(mail_send::spec()))
     .collect()
 }
 
-pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError> {
+pub async fn call(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
     match name {
         "list_collections" => collections::call(ctx, args).await,
         "list_events" => events::call(ctx, args).await,
@@ -228,12 +247,13 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "update_task" => write::update_task(ctx, args).await,
         "delete_item" => write::delete_item(ctx, args).await,
         "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
-        "search_emails" => mail::search_emails(ctx, args).await,
-        "get_email" => mail::get_email(ctx, args).await,
+        "search_emails" => mail::search_emails(ctx, caller.mail, args).await,
+        "get_email" => mail::get_email(ctx, caller.mail, args).await,
         "get_thread" => mail::get_thread(ctx, args).await,
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
         "update_email" => mail_write::update_email(ctx, args).await,
+        "send_draft" => mail_send::send_draft(ctx, caller, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

@@ -114,9 +114,9 @@ impl ServerHandler for McpHandler {
             ))
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
-            match tokio::time::timeout(CALL_DEADLINE, tools::call(&self.ctx, &request.name, args))
-                .await
-            {
+            let caller = tools::Caller { name: &name, mail };
+            let run = tools::call(&self.ctx, caller, &request.name, args);
+            match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
                 Err(_) => {
                     tracing::warn!(tool = %request.name, "tool call timed out");

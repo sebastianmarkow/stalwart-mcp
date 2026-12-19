@@ -88,7 +88,7 @@ fn spec(
         input_schema,
         access: Access::Read,
         mail: MailAccess::Read,
-        send_key: false,
+        send_key: matches!(name, "search_emails" | "get_email"),
         hints: MAIL_READ,
     }
 }
@@ -508,10 +508,37 @@ fn result_of(call: usize, name: &str, path: &str) -> Value {
     json!({"resultOf": call.to_string(), "name": name, "path": path})
 }
 
-pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
-    let args: SearchArgs = parse(args)?;
+/// Limits a search to the account's drafts, for a key of the level `send`:
+/// it names the Drafts mailbox (any other, or Junk, is refused).
+fn drafts_only(args: &mut SearchArgs, boxes: &Mailboxes) -> Result<(), ToolError> {
+    let drafts = boxes.with_role("drafts").ok_or(ToolError::Upstream)?;
+    let elsewhere = args.mailbox_id.as_deref().is_some_and(|id| id != drafts);
+    if elsewhere || args.include_junk == Some(true) {
+        return Err(ToolError::refused(
+            "drafts_only",
+            "this key searches the Drafts mailbox only",
+        ));
+    }
+    args.mailbox_id = Some(drafts.to_string());
+    Ok(())
+}
+
+pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Value, ToolError> {
+    let mut args: SearchArgs = parse(args)?;
     let boxes = Mailboxes::of(ctx).await?;
-    let filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
+    let drafts_only_key = level == MailAccess::Send;
+    if drafts_only_key {
+        drafts_only(&mut args, &boxes)?;
+    }
+    let mut filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
+    if drafts_only_key {
+        // Drafts, not whatever sits in that mailbox.
+        let draft = json!({"hasKeyword": "$draft"});
+        filter = Some(match filter {
+            Some(f) => json!({"operator": "AND", "conditions": [f, draft]}),
+            None => draft,
+        });
+    }
     let (limit, offset) = page(&args)?;
     let mut query = json!({
         "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -933,12 +960,18 @@ pub(super) fn email_result(
     out
 }
 
-pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Value, ToolError> {
     let args: GetEmailArgs = parse(args)?;
     let id = valid_id(&args.id)?;
     let max_body_chars = body_limit(args.max_body_chars)?;
     let email = fetch_email(ctx, id).await?;
     let boxes = Mailboxes::of(ctx).await?;
+    if level == MailAccess::Send && !boxes.is_draft(&email) {
+        return Err(ToolError::refused(
+            "not_a_draft",
+            "this key reads drafts only; this message is none",
+        ));
+    }
     Ok(Value::Object(email_result(&email, max_body_chars, &boxes)))
 }
 
