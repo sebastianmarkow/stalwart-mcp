@@ -16,6 +16,12 @@ pub enum ToolError {
     ReadOnlyKey,
     /// The client's key was not given mail access and the tool reads mail.
     MailNotEnabled,
+    /// The client's key has no calendar level and the tool or the item
+    /// is about events.
+    CalendarNotEnabled,
+    /// The client's key has no tasks level and the tool or the item is
+    /// about tasks.
+    TasksNotEnabled,
     /// Stalwart refused the change (HTTP 403 on a write).
     UpstreamForbidden,
     /// The item changed since the caller read it (etag mismatch, HTTP 412).
@@ -38,6 +44,8 @@ impl ToolError {
             ToolError::UpstreamTooLarge => "upstream_error",
             ToolError::ReadOnlyKey => "read_only_key",
             ToolError::MailNotEnabled => "mail_not_enabled",
+            ToolError::CalendarNotEnabled => "calendar_not_enabled",
+            ToolError::TasksNotEnabled => "tasks_not_enabled",
             ToolError::UpstreamForbidden => "upstream_forbidden",
             ToolError::Conflict => "conflict",
             ToolError::Refused { .. } => "refused",
@@ -57,6 +65,8 @@ impl ToolError {
             }
             ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
             ToolError::MailNotEnabled => "this key has no access to mail".into(),
+            ToolError::CalendarNotEnabled => "this key has no access to the calendar".into(),
+            ToolError::TasksNotEnabled => "this key has no access to tasks".into(),
             ToolError::UpstreamForbidden => "Stalwart refused this change".into(),
             ToolError::Conflict => {
                 "the item changed since you read it; read it again and retry with its new etag"
@@ -97,5 +107,15 @@ mod tests {
         let v = ToolError::MailNotEnabled.to_json();
         assert_eq!(v["error"], "mail_not_enabled");
         assert_eq!(v["message"], "this key has no access to mail");
+    }
+
+    #[test]
+    fn missing_sides_have_their_own_codes() {
+        let v = ToolError::CalendarNotEnabled.to_json();
+        assert_eq!(v["error"], "calendar_not_enabled");
+        assert_eq!(v["message"], "this key has no access to the calendar");
+        let v = ToolError::TasksNotEnabled.to_json();
+        assert_eq!(v["error"], "tasks_not_enabled");
+        assert_eq!(v["message"], "this key has no access to tasks");
     }
 }

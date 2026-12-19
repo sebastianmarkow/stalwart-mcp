@@ -22,6 +22,14 @@ pub struct TestServer {
     pub mail_write_key: String,
     /// A key limited to the read tools with the mail level `send`.
     pub mail_send_key: String,
+    /// A key for events alone: calendar `write`, no tasks, no mail.
+    pub calendar_key: String,
+    /// A key for tasks alone: tasks `write`, no calendar, no mail.
+    pub tasks_key: String,
+    /// A key for mail alone: mail `read`, no calendar, no tasks.
+    pub mail_only_key: String,
+    /// A key that writes events and only reads tasks.
+    pub planner_key: String,
     _dir: tempfile::TempDir,
 }
 
@@ -47,6 +55,10 @@ pub async fn spawn(
     let (mail_key, mail_hash) = stalwart_mcp::keys::generate();
     let (mail_write_key, write_hash) = stalwart_mcp::keys::generate();
     let (mail_send_key, send_hash) = stalwart_mcp::keys::generate();
+    let (calendar_key, calendar_hash) = stalwart_mcp::keys::generate();
+    let (tasks_key, tasks_hash) = stalwart_mcp::keys::generate();
+    let (mail_only_key, mail_only_hash) = stalwart_mcp::keys::generate();
+    let (planner_key, planner_hash) = stalwart_mcp::keys::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let toml = format!(
@@ -60,7 +72,14 @@ pub async fn spawn(
          [[keys]]\nname = \"test-mail-writer\"\nsha256 = \"{write_hash}\"\naccess = \"read\"\n\
          mail = \"write\"\n\
          [[keys]]\nname = \"test-mail-sender\"\nsha256 = \"{send_hash}\"\naccess = \"read\"\n\
-         mail = \"send\"\n"
+         mail = \"send\"\n\
+         [[keys]]\nname = \"test-calendar\"\nsha256 = \"{calendar_hash}\"\n\
+         calendar = \"write\"\n\
+         [[keys]]\nname = \"test-tasks\"\nsha256 = \"{tasks_hash}\"\ntasks = \"write\"\n\
+         [[keys]]\nname = \"test-mail-only\"\nsha256 = \"{mail_only_hash}\"\n\
+         mail = \"read\"\n\
+         [[keys]]\nname = \"test-planner\"\nsha256 = \"{planner_hash}\"\n\
+         calendar = \"write\"\ntasks = \"read\"\n"
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
@@ -78,6 +97,10 @@ pub async fn spawn(
         mail_key,
         mail_write_key,
         mail_send_key,
+        calendar_key,
+        tasks_key,
+        mail_only_key,
+        planner_key,
         _dir: dir,
     }
 }

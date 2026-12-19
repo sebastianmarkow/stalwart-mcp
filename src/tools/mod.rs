@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
 use crate::caldav::{AuthLatch, CalDav};
-use crate::config::{Access, Config, MailAccess};
+use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::Jmap;
 
@@ -41,11 +41,29 @@ pub struct Ctx {
 }
 
 /// Who calls a tool: the client's name (for the audit log) and its key's
-/// mail level (some tools do less for a `send` key).
+/// levels. Tools that take the id of an item check the stored item
+/// against the calendar and tasks levels; some mail tools do less for a
+/// `send` key.
 #[derive(Clone, Copy, Debug)]
 pub struct Caller<'a> {
     pub name: &'a str,
+    pub calendar: Level,
+    pub tasks: Level,
     pub mail: MailAccess,
+}
+
+/// Which of a key's levels a tool needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The mail level alone (`ToolSpec::mail`, `ToolSpec::send_key`).
+    Mail,
+    /// This level for the calendar (events).
+    Calendar(Level),
+    /// This level for tasks.
+    Tasks(Level),
+    /// This level on either side: the tool works on events and on tasks,
+    /// and checks what it is given against the side it belongs to.
+    Either(Level),
 }
 
 impl Ctx {
@@ -117,8 +135,8 @@ pub struct ToolSpec {
     pub title: &'static str,
     pub description: &'static str,
     pub input_schema: Map<String, Value>,
-    /// Calendar access level the tool needs.
-    pub access: Access,
+    /// The level of the key the tool needs.
+    pub scope: Scope,
     /// Mail level the tool belongs to; `None` for tools that touch no mail.
     pub mail: MailAccess,
     /// Whether a key with the mail level `send` may use the tool (it is
@@ -163,15 +181,40 @@ fn mail_allows(spec: &ToolSpec, mail: MailAccess) -> bool {
     }
 }
 
-/// Why a key with these levels may not use the tool, if it may not: the
-/// mail level is checked first, then the calendar access level.
-pub fn refusal(spec: &ToolSpec, access: Access, mail: MailAccess) -> Option<ToolError> {
-    if !mail_allows(spec, mail) {
-        Some(ToolError::MailNotEnabled)
-    } else if access != Access::Write && spec.access == Access::Write {
+/// Why a key with the level `have` on one side may not do what needs
+/// `need` there, if it may not: `missing` without a level, `read_only_key`
+/// with one that is too low.
+fn side(have: Level, need: Level, missing: ToolError) -> Option<ToolError> {
+    if have == Level::None {
+        Some(missing)
+    } else if have < need {
         Some(ToolError::ReadOnlyKey)
     } else {
         None
+    }
+}
+
+/// Why a key with these levels may not use the tool, if it may not. A mail
+/// tool depends on the mail level alone; every other tool on the calendar
+/// level, the tasks level, or one of the two.
+pub fn refusal(
+    spec: &ToolSpec,
+    calendar: Level,
+    tasks: Level,
+    mail: MailAccess,
+) -> Option<ToolError> {
+    // A tool without a mail level is no mail tool, whatever its scope
+    // says: `mail_allows` would let every key use it.
+    let mail_tool = spec.scope == Scope::Mail;
+    if !mail_allows(spec, mail) || (mail_tool && spec.mail == MailAccess::None) {
+        return Some(ToolError::MailNotEnabled);
+    }
+    match spec.scope {
+        Scope::Mail => None,
+        Scope::Calendar(need) => side(calendar, need, ToolError::CalendarNotEnabled),
+        Scope::Tasks(need) => side(tasks, need, ToolError::TasksNotEnabled),
+        // The better side decides; a key with neither has no calendar.
+        Scope::Either(need) => side(calendar.max(tasks), need, ToolError::CalendarNotEnabled),
     }
 }
 
@@ -188,15 +231,22 @@ pub fn changed_nothing(e: &ToolError) -> bool {
             | ToolError::NotFound
             | ToolError::Conflict
             | ToolError::MailNotEnabled
+            | ToolError::CalendarNotEnabled
+            | ToolError::TasksNotEnabled
             | ToolError::ReadOnlyKey
     )
 }
 
 /// The tools a key with these levels may see and call.
-pub fn visible(specs: Vec<ToolSpec>, access: Access, mail: MailAccess) -> Vec<ToolSpec> {
+pub fn visible(
+    specs: Vec<ToolSpec>,
+    calendar: Level,
+    tasks: Level,
+    mail: MailAccess,
+) -> Vec<ToolSpec> {
     specs
         .into_iter()
-        .filter(|s| refusal(s, access, mail).is_none())
+        .filter(|s| refusal(s, calendar, tasks, mail).is_none())
         .collect()
 }
 
@@ -293,20 +343,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn spec(name: &'static str, access: Access) -> ToolSpec {
-        mail_spec(name, access, MailAccess::None)
-    }
+    use Level::{None as No, Read, Write};
 
-    fn mail_spec(name: &'static str, access: Access, mail: MailAccess) -> ToolSpec {
+    fn spec(name: &'static str, scope: Scope) -> ToolSpec {
         ToolSpec {
             name,
             title: "",
             description: "",
             input_schema: Map::new(),
-            access,
-            mail,
+            scope,
+            mail: MailAccess::None,
             send_key: false,
             hints: Hints::READ,
+        }
+    }
+
+    fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
+        ToolSpec {
+            mail,
+            ..spec(name, Scope::Mail)
         }
     }
 
@@ -314,7 +369,7 @@ mod tests {
     fn drafts_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
         ToolSpec {
             send_key: true,
-            ..mail_spec(name, Access::Read, mail)
+            ..mail_spec(name, mail)
         }
     }
 
@@ -322,19 +377,25 @@ mod tests {
     /// (each once for drafts too), and send.
     fn levels() -> Vec<ToolSpec> {
         vec![
-            spec("cal_r", Access::Read),
-            spec("cal_w", Access::Write),
-            mail_spec("read", Access::Read, MailAccess::Read),
+            spec("cal_r", Scope::Calendar(Read)),
+            spec("cal_w", Scope::Calendar(Write)),
+            mail_spec("read", MailAccess::Read),
             drafts_spec("read_drafts", MailAccess::Read),
-            mail_spec("write", Access::Read, MailAccess::Write),
+            mail_spec("write", MailAccess::Write),
             drafts_spec("write_drafts", MailAccess::Write),
             drafts_spec("send", MailAccess::Send),
         ]
     }
 
+    /// What a key written with the shorthand `access` sees: the same level
+    /// on both sides.
+    fn see(specs: Vec<ToolSpec>, access: Level, mail: MailAccess) -> Vec<&'static str> {
+        names(visible(specs, access, access, mail))
+    }
+
     #[test]
     fn each_mail_level_sees_its_tools() {
-        let see = |mail| names(visible(levels(), Access::Read, mail));
+        let see = |mail| see(levels(), Read, mail);
         assert_eq!(see(MailAccess::None), ["cal_r"]);
         assert_eq!(see(MailAccess::Read), ["cal_r", "read", "read_drafts"]);
         assert_eq!(
@@ -348,14 +409,14 @@ mod tests {
     #[test]
     fn send_level_sees_only_the_drafts_tools() {
         assert_eq!(
-            names(visible(levels(), Access::Read, MailAccess::Send)),
+            see(levels(), Read, MailAccess::Send),
             ["cal_r", "read_drafts", "write_drafts", "send"]
         );
-        let read = mail_spec("read", Access::Read, MailAccess::Read);
-        let write = mail_spec("write", Access::Read, MailAccess::Write);
+        let read = mail_spec("read", MailAccess::Read);
+        let write = mail_spec("write", MailAccess::Write);
         for tool in [&read, &write] {
             assert_eq!(
-                refusal(tool, Access::Write, MailAccess::Send),
+                refusal(tool, Write, Write, MailAccess::Send),
                 Some(ToolError::MailNotEnabled),
                 "{}",
                 tool.name
@@ -368,22 +429,22 @@ mod tests {
         let send = drafts_spec("send", MailAccess::Send);
         for mail in [MailAccess::None, MailAccess::Read, MailAccess::Write] {
             assert_eq!(
-                refusal(&send, Access::Write, mail),
+                refusal(&send, Write, Write, mail),
                 Some(ToolError::MailNotEnabled),
                 "{mail:?}"
             );
         }
-        assert_eq!(refusal(&send, Access::Read, MailAccess::Send), None);
+        assert_eq!(refusal(&send, Read, Read, MailAccess::Send), None);
     }
 
     /// The calendar level still counts for a key with any mail level.
     #[test]
     fn calendar_level_is_independent_of_the_mail_level() {
         for mail in [MailAccess::Write, MailAccess::Send] {
-            let seen = names(visible(levels(), Access::Write, mail));
+            let seen = see(levels(), Write, mail);
             assert!(seen.contains(&"cal_w"), "{mail:?}: {seen:?}");
             assert_eq!(
-                refusal(&spec("cal_w", Access::Write), Access::Read, mail),
+                refusal(&spec("cal_w", Scope::Calendar(Write)), Read, Read, mail),
                 Some(ToolError::ReadOnlyKey)
             );
         }
@@ -395,9 +456,9 @@ mod tests {
 
     fn mixed() -> Vec<ToolSpec> {
         vec![
-            spec("r", Access::Read),
-            spec("w", Access::Write),
-            mail_spec("m", Access::Read, MailAccess::Read),
+            spec("r", Scope::Calendar(Read)),
+            spec("w", Scope::Calendar(Write)),
+            mail_spec("m", MailAccess::Read),
         ]
     }
 
@@ -411,6 +472,8 @@ mod tests {
             ToolError::NotFound,
             ToolError::Conflict,
             ToolError::MailNotEnabled,
+            ToolError::CalendarNotEnabled,
+            ToolError::TasksNotEnabled,
             ToolError::ReadOnlyKey,
         ] {
             assert!(changed_nothing(&nothing), "{nothing:?}");
@@ -427,42 +490,30 @@ mod tests {
 
     #[test]
     fn mail_tools_hidden_without_mail_level() {
-        assert_eq!(
-            names(visible(mixed(), Access::Read, MailAccess::None)),
-            ["r"]
-        );
-        assert_eq!(
-            names(visible(mixed(), Access::Write, MailAccess::None)),
-            ["r", "w"]
-        );
+        assert_eq!(see(mixed(), Read, MailAccess::None), ["r"]);
+        assert_eq!(see(mixed(), Write, MailAccess::None), ["r", "w"]);
     }
 
     #[test]
     fn calendar_tools_visible_with_mail_level() {
-        assert_eq!(
-            names(visible(mixed(), Access::Read, MailAccess::Read)),
-            ["r", "m"]
-        );
-        assert_eq!(
-            names(visible(mixed(), Access::Write, MailAccess::Read)),
-            ["r", "w", "m"]
-        );
+        assert_eq!(see(mixed(), Read, MailAccess::Read), ["r", "m"]);
+        assert_eq!(see(mixed(), Write, MailAccess::Read), ["r", "w", "m"]);
     }
 
     #[test]
     fn refusal_names_the_missing_level() {
-        let m = mail_spec("m", Access::Read, MailAccess::Read);
-        let w = spec("w", Access::Write);
+        let m = mail_spec("m", MailAccess::Read);
+        let w = spec("w", Scope::Calendar(Write));
         assert_eq!(
-            refusal(&m, Access::Write, MailAccess::None),
+            refusal(&m, Write, Write, MailAccess::None),
             Some(ToolError::MailNotEnabled)
         );
         assert_eq!(
-            refusal(&w, Access::Read, MailAccess::Read),
+            refusal(&w, Read, Read, MailAccess::Read),
             Some(ToolError::ReadOnlyKey)
         );
-        assert_eq!(refusal(&m, Access::Read, MailAccess::Read), None);
-        assert_eq!(refusal(&w, Access::Write, MailAccess::None), None);
+        assert_eq!(refusal(&m, Read, Read, MailAccess::Read), None);
+        assert_eq!(refusal(&w, Write, Write, MailAccess::None), None);
     }
 
     #[test]
@@ -474,15 +525,218 @@ mod tests {
 
     #[test]
     fn read_access_sees_only_read_tools() {
-        let specs = || vec![spec("r", Access::Read), spec("w", Access::Write)];
+        let specs = || {
+            vec![
+                spec("r", Scope::Calendar(Read)),
+                spec("w", Scope::Calendar(Write)),
+                spec("tr", Scope::Tasks(Read)),
+                spec("tw", Scope::Tasks(Write)),
+                spec("er", Scope::Either(Read)),
+                spec("ew", Scope::Either(Write)),
+            ]
+        };
+        assert_eq!(see(specs(), Read, MailAccess::None), ["r", "tr", "er"]);
         assert_eq!(
-            names(visible(specs(), Access::Read, MailAccess::None)),
-            ["r"]
+            see(specs(), Write, MailAccess::None),
+            ["r", "w", "tr", "tw", "er", "ew"]
+        );
+    }
+
+    const ALL: [Level; 3] = [No, Read, Write];
+
+    /// A calendar tool looks at the calendar level alone, whatever the
+    /// tasks level is.
+    #[test]
+    fn calendar_scope_follows_the_calendar_level() {
+        let not_enabled = Some(ToolError::CalendarNotEnabled);
+        let read_only = Some(ToolError::ReadOnlyKey);
+        for tasks in ALL {
+            for (need, calendar, expected) in [
+                (Read, No, not_enabled.clone()),
+                (Read, Read, None),
+                (Read, Write, None),
+                (Write, No, not_enabled.clone()),
+                (Write, Read, read_only.clone()),
+                (Write, Write, None),
+            ] {
+                assert_eq!(
+                    refusal(
+                        &spec("c", Scope::Calendar(need)),
+                        calendar,
+                        tasks,
+                        MailAccess::Write
+                    ),
+                    expected,
+                    "need {need:?}, calendar {calendar:?}, tasks {tasks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_scope_follows_the_tasks_level() {
+        let not_enabled = Some(ToolError::TasksNotEnabled);
+        let read_only = Some(ToolError::ReadOnlyKey);
+        for calendar in ALL {
+            for (need, tasks, expected) in [
+                (Read, No, not_enabled.clone()),
+                (Read, Read, None),
+                (Read, Write, None),
+                (Write, No, not_enabled.clone()),
+                (Write, Read, read_only.clone()),
+                (Write, Write, None),
+            ] {
+                assert_eq!(
+                    refusal(
+                        &spec("t", Scope::Tasks(need)),
+                        calendar,
+                        tasks,
+                        MailAccess::Write
+                    ),
+                    expected,
+                    "need {need:?}, calendar {calendar:?}, tasks {tasks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn either_scope_opens_with_one_side() {
+        let read = spec("er", Scope::Either(Read));
+        let write = spec("ew", Scope::Either(Write));
+        for (calendar, tasks) in [(Read, No), (No, Read), (Write, No), (No, Write)] {
+            assert_eq!(
+                refusal(&read, calendar, tasks, MailAccess::None),
+                None,
+                "{calendar:?} {tasks:?}"
+            );
+        }
+        for (calendar, tasks) in [(Write, No), (No, Write), (Write, Read), (Read, Write)] {
+            assert_eq!(
+                refusal(&write, calendar, tasks, MailAccess::None),
+                None,
+                "{calendar:?} {tasks:?}"
+            );
+        }
+    }
+
+    /// The error of the side that is closer: a side that can read makes a
+    /// write tool `read_only_key`; a key with neither side has no calendar.
+    #[test]
+    fn either_scope_names_the_closer_side() {
+        let read = spec("er", Scope::Either(Read));
+        let write = spec("ew", Scope::Either(Write));
+        for (calendar, tasks) in [(Read, No), (No, Read), (Read, Read)] {
+            assert_eq!(
+                refusal(&write, calendar, tasks, MailAccess::None),
+                Some(ToolError::ReadOnlyKey),
+                "{calendar:?} {tasks:?}"
+            );
+        }
+        for mail in [MailAccess::None, MailAccess::Write, MailAccess::Send] {
+            for tool in [&read, &write] {
+                assert_eq!(
+                    refusal(tool, No, No, mail),
+                    Some(ToolError::CalendarNotEnabled),
+                    "{} {mail:?}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mail_tools_need_no_calendar_level() {
+        assert_eq!(
+            names(visible(levels(), No, No, MailAccess::Read)),
+            ["read", "read_drafts"]
         );
         assert_eq!(
-            names(visible(specs(), Access::Write, MailAccess::None)),
-            ["r", "w"]
+            names(visible(levels(), No, No, MailAccess::Write)),
+            ["read", "read_drafts", "write", "write_drafts"]
         );
+        assert_eq!(
+            names(visible(levels(), No, No, MailAccess::Send)),
+            ["read_drafts", "write_drafts", "send"]
+        );
+        // Nor do the calendar and tasks levels open a mail tool.
+        assert_eq!(
+            refusal(
+                &mail_spec("m", MailAccess::Read),
+                Write,
+                Write,
+                MailAccess::None
+            ),
+            Some(ToolError::MailNotEnabled)
+        );
+    }
+
+    /// A key with no level at all (it cannot be configured, but it is what
+    /// a request without a known client gets) sees and calls nothing.
+    #[test]
+    fn no_level_opens_no_tool() {
+        assert_eq!(names(visible(specs(), No, No, MailAccess::None)), [""; 0]);
+    }
+
+    /// A tool declared for mail without a mail level would be open to
+    /// every key: it is refused instead.
+    #[test]
+    fn mail_scope_without_a_mail_level_is_closed() {
+        let broken = spec("broken", Scope::Mail);
+        for mail in [
+            MailAccess::None,
+            MailAccess::Read,
+            MailAccess::Write,
+            MailAccess::Send,
+        ] {
+            assert_eq!(
+                refusal(&broken, Write, Write, mail),
+                Some(ToolError::MailNotEnabled),
+                "{mail:?}"
+            );
+        }
+    }
+
+    /// The scope each tool declares.
+    #[test]
+    fn every_tool_declares_its_side() {
+        let scope_of = |name: &str| {
+            specs()
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .scope
+        };
+        for (name, scope) in [
+            ("list_events", Scope::Calendar(Read)),
+            ("create_event", Scope::Calendar(Write)),
+            ("update_event", Scope::Calendar(Write)),
+            ("list_tasks", Scope::Tasks(Read)),
+            ("create_task", Scope::Tasks(Write)),
+            ("update_task", Scope::Tasks(Write)),
+            ("list_collections", Scope::Either(Read)),
+            ("get_item", Scope::Either(Read)),
+            ("delete_item", Scope::Either(Write)),
+        ] {
+            assert_eq!(scope_of(name), scope, "{name}");
+        }
+        for s in specs() {
+            assert_eq!(
+                s.scope == Scope::Mail,
+                s.mail != MailAccess::None,
+                "{}: a mail tool has the mail scope and a mail level, no other tool has either",
+                s.name
+            );
+            assert!(
+                !matches!(
+                    s.scope,
+                    Scope::Calendar(No) | Scope::Tasks(No) | Scope::Either(No)
+                ),
+                "{}: a tool needs a level",
+                s.name
+            );
+        }
+        assert_eq!(specs().len(), 17, "a new tool is listed above");
     }
 
     #[test]

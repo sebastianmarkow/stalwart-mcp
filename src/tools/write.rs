@@ -3,9 +3,9 @@
 use serde_json::Value;
 use sha2::Digest;
 
-use super::{Ctx, Hints, ToolSpec, parse, schema};
+use super::{Ctx, Hints, Scope, ToolSpec, parse, schema};
 use crate::caldav::{Comp, Precondition, RawCollection};
-use crate::config::Access;
+use crate::config::Level;
 use crate::error::ToolError;
 use crate::ical_write::{self, EventField, EventInput, TaskField, TaskInput, TaskStatus};
 use crate::{ical, ids};
@@ -159,7 +159,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 (recurring_series), and for items too large to return \
                 (too_large_to_return).",
             input_schema: schema::<DeleteArgs>(),
-            access: Access::Write,
+            scope: Scope::Either(Level::Write),
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 and for alarm changes when an existing alarm is not a simple reminder. \
                 Everything else stored in the event is kept as it is.",
             input_schema: schema::<UpdateEventArgs>(),
-            access: Access::Write,
+            scope: Scope::Calendar(Level::Write),
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
@@ -190,7 +190,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 your read; a conflict means it changed since. Refused for tasks with attendees \
                 and for completing a recurring task (recurring_task).",
             input_schema: schema::<UpdateTaskArgs>(),
-            access: Access::Write,
+            scope: Scope::Tasks(Level::Write),
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
@@ -204,7 +204,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 collection_name and existing (true when an identical create had already \
                 happened, e.g. on a retry).",
             input_schema: schema::<CreateEventArgs>(),
-            access: Access::Write,
+            scope: Scope::Calendar(Level::Write),
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CREATE,
@@ -216,7 +216,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 have no alarm. Returns the task as get_item does, plus collection_name and \
                 existing (true when an identical create had already happened).",
             input_schema: schema::<CreateTaskArgs>(),
-            access: Access::Write,
+            scope: Scope::Tasks(Level::Write),
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CREATE,

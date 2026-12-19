@@ -13,7 +13,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 
-use crate::config::{Access, Config, Level, MailAccess};
+use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
@@ -43,14 +43,12 @@ pub struct McpHandler {
     ctx: Arc<Ctx>,
 }
 
-/// Until the tools name the side they need: the level a key has on both
-/// sides. A key that lacks a side gets no tool at all.
-fn both_sides(c: &Client) -> Option<Access> {
-    match c.calendar.min(c.tasks) {
-        Level::None => None,
-        Level::Read => Some(Access::Read),
-        Level::Write => Some(Access::Write),
-    }
+/// The levels of the key that authenticated the request. A request
+/// without one (the key check lets none through) has no level at all.
+fn levels(client: Option<&Client>) -> (Level, Level, MailAccess) {
+    client.map_or((Level::None, Level::None, MailAccess::None), |c| {
+        (c.calendar, c.tasks, c.mail)
+    })
 }
 
 fn client(context: &RequestContext<RoleServer>) -> Option<Client> {
@@ -83,11 +81,8 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let known = client(&context);
-        let access = known.as_ref().map_or(Some(Access::Read), both_sides);
-        let mail = known.map_or(MailAccess::None, |c| c.mail);
-        let specs = access.map_or_else(Vec::new, |a| tools::visible(tools::specs(), a, mail));
-        let tools: Vec<Tool> = specs
+        let (calendar, tasks, mail) = levels(client(&context).as_ref());
+        let tools: Vec<Tool> = tools::visible(tools::specs(), calendar, tasks, mail)
             .into_iter()
             .map(|t| {
                 let mut hints = ToolAnnotations::new();
@@ -110,15 +105,12 @@ impl ServerHandler for McpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let known = client(&context);
-        let access = known.as_ref().map_or(Some(Access::Read), both_sides);
-        let (name, mail) = known.map_or((String::new(), MailAccess::None), |c| (c.name, c.mail));
+        let (calendar, tasks, mail) = levels(known.as_ref());
+        let name = known.map_or(String::new(), |c| c.name);
         // A known tool the key may not use is refused without running it.
         let specs = tools::specs();
         let spec = specs.iter().find(|t| t.name == request.name);
-        let refused = spec.and_then(|t| match access {
-            Some(a) => tools::refusal(t, a, mail),
-            None => Some(ToolError::ReadOnlyKey),
-        });
+        let refused = spec.and_then(|t| tools::refusal(t, calendar, tasks, mail));
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
@@ -134,7 +126,12 @@ impl ServerHandler for McpHandler {
             ))
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
-            let caller = tools::Caller { name: &name, mail };
+            let caller = tools::Caller {
+                name: &name,
+                calendar,
+                tasks,
+                mail,
+            };
             let run = tools::call(&self.ctx, caller, &request.name, args);
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,

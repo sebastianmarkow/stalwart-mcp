@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::{Ctx, Hints, RESULT_BUDGET_CHARS, ToolSpec, fit, parse, schema};
-use crate::config::{Access, MailAccess};
+use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::ical;
 use crate::jmap::{Jmap, valid_id};
@@ -86,7 +86,7 @@ fn spec(
         title,
         description,
         input_schema,
-        access: Access::Read,
+        scope: super::Scope::Mail,
         mail: MailAccess::Read,
         send_key: matches!(name, "search_emails" | "get_email"),
         hints: MAIL_READ,

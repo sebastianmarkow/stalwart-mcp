@@ -9,7 +9,7 @@ use super::mail::{
     fetch_email, has_keyword, id_strings, list, off_the_runtime, structures,
 };
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
-use crate::config::{Access, MailAccess};
+use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
 use crate::text::{has_invisible, is_address, strip_invisible};
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 untrusted!()
             ),
             input_schema: schema::<CreateDraftArgs>(),
-            access: Access::Read,
+            scope: super::Scope::Mail,
             mail: MailAccess::Write,
             send_key: false,
             hints: CREATE_DRAFT,
@@ -99,7 +99,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 untrusted!()
             ),
             input_schema: schema::<IdArgs>(),
-            access: Access::Read,
+            scope: super::Scope::Mail,
             mail: MailAccess::Write,
             send_key: true,
             hints: DELETE_DRAFT,
@@ -121,7 +121,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 untrusted!()
             ),
             input_schema: schema::<UpdateEmailArgs>(),
-            access: Access::Read,
+            scope: super::Scope::Mail,
             mail: MailAccess::Write,
             send_key: false,
             hints: UPDATE_EMAIL,

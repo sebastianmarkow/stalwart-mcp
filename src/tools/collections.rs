@@ -17,7 +17,7 @@ pub fn spec() -> ToolSpec {
             collection_ids to the list tools), a name, a colour, and what it holds: \"events\", \
             \"tasks\" or both.",
         input_schema: schema::<Args>(),
-        access: crate::config::Access::Read,
+        scope: super::Scope::Either(crate::config::Level::Read),
         mail: crate::config::MailAccess::None,
         send_key: false,
         hints: super::Hints::READ,

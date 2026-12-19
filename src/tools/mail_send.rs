@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email, off_the_runtime};
 use super::mail_write::{MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
-use crate::config::{Access, MailAccess};
+use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::jmap::{loggable_type, method_results, valid_id};
 use crate::text::{has_invisible, is_address};
@@ -43,7 +43,7 @@ pub fn spec() -> ToolSpec {
             untrusted!()
         ),
         input_schema: schema::<SendDraftArgs>(),
-        access: Access::Read,
+        scope: super::Scope::Mail,
         mail: MailAccess::Send,
         send_key: true,
         hints: SEND,
