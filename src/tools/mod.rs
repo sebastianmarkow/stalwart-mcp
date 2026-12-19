@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
 use crate::caldav::{AuthLatch, CalDav};
-use crate::config::{Access, Config};
+use crate::config::{Access, Config, MailAccess};
 use crate::error::ToolError;
 
 /// Shared state of all tool calls: configuration and the CalDAV client,
@@ -47,7 +47,10 @@ pub struct ToolSpec {
     pub title: &'static str,
     pub description: &'static str,
     pub input_schema: Map<String, Value>,
+    /// Calendar access level the tool needs.
     pub access: Access,
+    /// Mail level the tool needs; `None` for tools that touch no mail.
+    pub mail: MailAccess,
     pub hints: Hints,
 }
 
@@ -57,6 +60,9 @@ pub struct Hints {
     pub read_only: bool,
     pub destructive: bool,
     pub idempotent: bool,
+    /// The result holds content from outside the user's own data (mail
+    /// written by third parties).
+    pub open_world: bool,
 }
 
 impl Hints {
@@ -64,14 +70,27 @@ impl Hints {
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
     };
 }
 
-/// The tools a key with `access` may see and call.
-pub fn visible(specs: Vec<ToolSpec>, access: Access) -> Vec<ToolSpec> {
+/// Why a key with these levels may not use the tool, if it may not: the
+/// mail level is checked first, then the calendar access level.
+pub fn refusal(spec: &ToolSpec, access: Access, mail: MailAccess) -> Option<ToolError> {
+    if mail < spec.mail {
+        Some(ToolError::MailNotEnabled)
+    } else if access != Access::Write && spec.access == Access::Write {
+        Some(ToolError::ReadOnlyKey)
+    } else {
+        None
+    }
+}
+
+/// The tools a key with these levels may see and call.
+pub fn visible(specs: Vec<ToolSpec>, access: Access, mail: MailAccess) -> Vec<ToolSpec> {
     specs
         .into_iter()
-        .filter(|s| access == Access::Write || s.access == Access::Read)
+        .filter(|s| refusal(s, access, mail).is_none())
         .collect()
 }
 
@@ -143,22 +162,91 @@ mod tests {
     use serde_json::json;
 
     fn spec(name: &'static str, access: Access) -> ToolSpec {
+        mail_spec(name, access, MailAccess::None)
+    }
+
+    fn mail_spec(name: &'static str, access: Access, mail: MailAccess) -> ToolSpec {
         ToolSpec {
             name,
             title: "",
             description: "",
             input_schema: Map::new(),
             access,
+            mail,
             hints: Hints::READ,
+        }
+    }
+
+    fn names(v: Vec<ToolSpec>) -> Vec<&'static str> {
+        v.into_iter().map(|s| s.name).collect()
+    }
+
+    fn mixed() -> Vec<ToolSpec> {
+        vec![
+            spec("r", Access::Read),
+            spec("w", Access::Write),
+            mail_spec("m", Access::Read, MailAccess::Read),
+        ]
+    }
+
+    #[test]
+    fn mail_tools_hidden_without_mail_level() {
+        assert_eq!(
+            names(visible(mixed(), Access::Read, MailAccess::None)),
+            ["r"]
+        );
+        assert_eq!(
+            names(visible(mixed(), Access::Write, MailAccess::None)),
+            ["r", "w"]
+        );
+    }
+
+    #[test]
+    fn calendar_tools_visible_with_mail_level() {
+        assert_eq!(
+            names(visible(mixed(), Access::Read, MailAccess::Read)),
+            ["r", "m"]
+        );
+        assert_eq!(
+            names(visible(mixed(), Access::Write, MailAccess::Read)),
+            ["r", "w", "m"]
+        );
+    }
+
+    #[test]
+    fn refusal_names_the_missing_level() {
+        let m = mail_spec("m", Access::Read, MailAccess::Read);
+        let w = spec("w", Access::Write);
+        assert_eq!(
+            refusal(&m, Access::Write, MailAccess::None),
+            Some(ToolError::MailNotEnabled)
+        );
+        assert_eq!(
+            refusal(&w, Access::Read, MailAccess::Read),
+            Some(ToolError::ReadOnlyKey)
+        );
+        assert_eq!(refusal(&m, Access::Read, MailAccess::Read), None);
+        assert_eq!(refusal(&w, Access::Write, MailAccess::None), None);
+    }
+
+    #[test]
+    fn only_mail_tools_are_open_world() {
+        for s in specs() {
+            assert_eq!(s.hints.open_world, s.mail > MailAccess::None, "{}", s.name);
         }
     }
 
     #[test]
     fn read_access_sees_only_read_tools() {
         let specs = || vec![spec("r", Access::Read), spec("w", Access::Write)];
-        let names = |v: Vec<ToolSpec>| v.into_iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names(visible(specs(), Access::Read)), ["r"]);
-        assert_eq!(names(visible(specs(), Access::Write)), ["r", "w"]);
+        assert_eq!(
+            names(visible(specs(), Access::Read, MailAccess::None)),
+            ["r"]
+        );
+        assert_eq!(
+            names(visible(specs(), Access::Write, MailAccess::None)),
+            ["r", "w"]
+        );
     }
 
     #[test]

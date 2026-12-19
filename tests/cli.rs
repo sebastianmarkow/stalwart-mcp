@@ -26,6 +26,57 @@ fn keygen_prints_key_and_matching_snippet() {
     assert!(text.contains("access = \"write\""), "{text}");
 }
 
+fn keygen(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .arg("keygen")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn keygen_prints_mail_level_when_given() {
+    let with = keygen(&["--name", "m", "--access", "read", "--mail", "read"]);
+    assert!(
+        with.contains("access = \"read\"\nmail = \"read\""),
+        "{with}"
+    );
+    let without = keygen(&["--name", "m", "--access", "read"]);
+    assert!(!without.contains("mail"), "{without}");
+    let none = keygen(&["--name", "m", "--access", "read", "--mail", "none"]);
+    assert!(none.contains("mail = \"none\""), "{none}");
+}
+
+#[test]
+fn keygen_snippet_with_mail_is_a_valid_key_entry() {
+    let text = keygen(&["--name", "m", "--access", "read", "--mail", "read"]);
+    let snippet = &text[text.find("[[keys]]").unwrap()..];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pw"), "x").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "default_timezone = \"UTC\"\n[stalwart]\nurl = \"https://mail.example.com\"\n\
+             username = \"a@example.com\"\npassword_file = \"pw\"\n{snippet}"
+        ),
+    )
+    .unwrap();
+    let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    assert_eq!(cfg.keys[0].mail, stalwart_mcp::config::MailAccess::Read);
+}
+
+#[test]
+fn example_config_shows_a_mail_key() {
+    let example = std::fs::read_to_string("examples/config.toml").unwrap();
+    assert!(example.contains("# mail = \"read\""), "{example}");
+}
+
 #[test]
 fn keygen_requires_access() {
     let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))

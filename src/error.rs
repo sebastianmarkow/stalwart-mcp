@@ -10,6 +10,8 @@ pub enum ToolError {
     Upstream,
     /// The client's key is read-only and the tool writes.
     ReadOnlyKey,
+    /// The client's key was not given mail access and the tool reads mail.
+    MailNotEnabled,
     /// Stalwart refused the change (HTTP 403 on a write).
     UpstreamForbidden,
     /// The item changed since the caller read it (etag mismatch, HTTP 412).
@@ -30,6 +32,7 @@ impl ToolError {
             ToolError::UpstreamAuth => "upstream_auth",
             ToolError::Upstream => "upstream_error",
             ToolError::ReadOnlyKey => "read_only_key",
+            ToolError::MailNotEnabled => "mail_not_enabled",
             ToolError::UpstreamForbidden => "upstream_forbidden",
             ToolError::Conflict => "conflict",
             ToolError::Refused { .. } => "refused",
@@ -46,6 +49,7 @@ impl ToolError {
             }
             ToolError::Upstream => "Stalwart could not be reached or answered with an error".into(),
             ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
+            ToolError::MailNotEnabled => "this key has no access to mail".into(),
             ToolError::UpstreamForbidden => "Stalwart refused this change".into(),
             ToolError::Conflict => {
                 "the item changed since you read it; read it again and retry with its new etag"
@@ -68,5 +72,17 @@ impl ToolError {
             reason,
             hint: hint.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_not_enabled_has_its_own_code() {
+        let v = ToolError::MailNotEnabled.to_json();
+        assert_eq!(v["error"], "mail_not_enabled");
+        assert_eq!(v["message"], "this key has no access to mail");
     }
 }

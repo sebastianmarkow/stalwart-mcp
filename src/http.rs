@@ -9,13 +9,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 
-use crate::config::{Access, Config, KeyConfig};
+use crate::config::{Access, Config, KeyConfig, MailAccess};
 
 /// The client whose key authenticated the request.
 #[derive(Clone, Debug)]
 pub struct Client {
     pub name: String,
     pub access: Access,
+    pub mail: MailAccess,
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
@@ -75,6 +76,7 @@ async fn authenticate(State(cfg): State<Arc<Config>>, mut req: Request, next: Ne
             req.extensions_mut().insert(Client {
                 name: key.name.clone(),
                 access: key.access,
+                mail: key.mail,
             });
             next.run(req).await
         }

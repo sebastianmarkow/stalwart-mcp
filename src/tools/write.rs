@@ -14,6 +14,7 @@ const CREATE: Hints = Hints {
     read_only: false,
     destructive: false,
     idempotent: false,
+    open_world: false,
 };
 /// Updates and deletes are conditional on the etag, so repeating one is
 /// harmless.
@@ -21,6 +22,7 @@ const CHANGE: Hints = Hints {
     read_only: false,
     destructive: true,
     idempotent: true,
+    open_world: false,
 };
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -158,6 +160,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 (too_large_to_return).",
             input_schema: schema::<DeleteArgs>(),
             access: Access::Write,
+            mail: crate::config::MailAccess::None,
             hints: CHANGE,
         },
         ToolSpec {
@@ -174,6 +177,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 Everything else stored in the event is kept as it is.",
             input_schema: schema::<UpdateEventArgs>(),
             access: Access::Write,
+            mail: crate::config::MailAccess::None,
             hints: CHANGE,
         },
         ToolSpec {
@@ -185,6 +189,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 and for completing a recurring task (recurring_task).",
             input_schema: schema::<UpdateTaskArgs>(),
             access: Access::Write,
+            mail: crate::config::MailAccess::None,
             hints: CHANGE,
         },
         ToolSpec {
@@ -197,6 +202,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 happened, e.g. on a retry).",
             input_schema: schema::<CreateEventArgs>(),
             access: Access::Write,
+            mail: crate::config::MailAccess::None,
             hints: CREATE,
         },
         ToolSpec {
@@ -207,6 +213,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 existing (true when an identical create had already happened).",
             input_schema: schema::<CreateTaskArgs>(),
             access: Access::Write,
+            mail: crate::config::MailAccess::None,
             hints: CREATE,
         },
     ]

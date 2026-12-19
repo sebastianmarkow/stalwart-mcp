@@ -18,6 +18,7 @@ pub fn spec() -> ToolSpec {
             \"tasks\" or both.",
         input_schema: schema::<Args>(),
         access: crate::config::Access::Read,
+        mail: crate::config::MailAccess::None,
         hints: super::Hints::READ,
     }
 }
