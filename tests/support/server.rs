@@ -54,8 +54,13 @@ pub async fn spawn(
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    let timeout = std::time::Duration::from_secs(cfg.limits.header_timeout_secs);
     let app = stalwart_mcp::http::router(Arc::new(cfg));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        stalwart_mcp::http::serve(listener, app, timeout, std::future::pending())
+            .await
+            .unwrap()
+    });
     TestServer {
         addr,
         key,

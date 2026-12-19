@@ -1017,3 +1017,21 @@ async fn dot_segment_with_space_is_invalid_id() {
         assert_eq!(out["error"], "invalid_id", "{rel:?}");
     }
 }
+
+#[tokio::test]
+async fn deletes_per_day_are_capped_per_key() {
+    let s = stalwart().await;
+    let (_srv, c) = connect_with("limits = { deletes_per_day = 1 }").await;
+    let (a, _) = stored(s, "cap-a.ics", &ics("cap-a", "A")).await;
+    let (b, _) = stored(s, "cap-b.ics", &ics("cap-b", "B")).await;
+    let ea = etag_of(&c, &a).await;
+    ok(&c, "delete_item", json!({"id": a, "etag": ea})).await;
+    let eb = etag_of(&c, &b).await;
+    let (err, out) = call(&c, "delete_item", json!({"id": b, "etag": eb})).await;
+    assert!(err);
+    assert_eq!(out["reason"], "delete_limit_reached");
+    assert!(
+        !call(&c, "get_item", json!({"id": b})).await.0,
+        "second item survives"
+    );
+}

@@ -109,6 +109,39 @@ pub struct Config {
     pub default_event_collection: Option<String>,
     /// Collection (display name or id) new tasks go to when none is given.
     pub default_task_collection: Option<String>,
+    pub limits: Limits,
+    /// When the Stalwart app password expires, if the operator recorded it.
+    pub password_expires: Option<chrono::NaiveDate>,
+    warnings: Vec<String>,
+}
+
+/// Per-key limits and server timeouts.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Tool requests per key per minute.
+    pub calls_per_minute: u32,
+    /// Deletions (delete_item, delete_draft) per key per UTC day.
+    pub deletes_per_day: u32,
+    /// Time a client has to send its request headers.
+    pub header_timeout_secs: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            calls_per_minute: 120,
+            deletes_per_day: 50,
+            header_timeout_secs: 10,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    calls_per_minute: Option<u32>,
+    deletes_per_day: Option<u32>,
+    header_timeout_secs: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -122,6 +155,8 @@ struct RawConfig {
     allowed_hosts: Vec<String>,
     default_event_collection: Option<String>,
     default_task_collection: Option<String>,
+    #[serde(default)]
+    limits: RawLimits,
     stalwart: RawStalwart,
     #[serde(default)]
     keys: Vec<RawKey>,
@@ -135,6 +170,8 @@ struct RawStalwart {
     password_file: std::path::PathBuf,
     #[serde(default)]
     allow_insecure_http: bool,
+    /// YYYY-MM-DD.
+    password_expires: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -191,6 +228,53 @@ impl Config {
             .parent()
             .unwrap_or(Path::new("."))
             .join(&raw.stalwart.password_file);
+        let mut warnings = Vec::new();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&password_path)
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                warnings.push(format!(
+                    "the app password file {} is readable by others (mode {:o}); chmod 600 it",
+                    password_path.display(),
+                    meta.permissions().mode() & 0o777
+                ));
+            }
+        }
+        let password_expires = raw
+            .stalwart
+            .password_expires
+            .as_deref()
+            .map(|d| {
+                chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| {
+                    invalid(format!("stalwart.password_expires {d:?} is not YYYY-MM-DD"))
+                })
+            })
+            .transpose()?;
+        let defaults = Limits::default();
+        let limits = Limits {
+            calls_per_minute: raw
+                .limits
+                .calls_per_minute
+                .unwrap_or(defaults.calls_per_minute),
+            deletes_per_day: raw
+                .limits
+                .deletes_per_day
+                .unwrap_or(defaults.deletes_per_day),
+            header_timeout_secs: raw
+                .limits
+                .header_timeout_secs
+                .unwrap_or(defaults.header_timeout_secs),
+        };
+        if limits.calls_per_minute == 0 || limits.calls_per_minute > 100_000 {
+            return Err(invalid("limits.calls_per_minute is 1 to 100000"));
+        }
+        if limits.deletes_per_day > 100_000 {
+            return Err(invalid("limits.deletes_per_day is 0 to 100000"));
+        }
+        if limits.header_timeout_secs == 0 || limits.header_timeout_secs > 300 {
+            return Err(invalid("limits.header_timeout_secs is 1 to 300"));
+        }
         let password = read(&password_path)?
             .trim_end_matches(['\r', '\n'])
             .to_string();
@@ -256,7 +340,34 @@ impl Config {
             default_timezone,
             default_event_collection: raw.default_event_collection,
             default_task_collection: raw.default_task_collection,
+            limits,
+            password_expires,
+            warnings,
         })
+    }
+}
+
+impl Config {
+    /// Problems found while loading that do not stop the server.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// A warning when the app password expires within 14 days or has expired.
+    pub fn expiry_warning(&self, today: chrono::NaiveDate) -> Option<String> {
+        let expires = self.password_expires?;
+        let days = (expires - today).num_days();
+        if days < 0 {
+            Some(format!(
+                "the Stalwart app password expired on {expires}; create a new one and restart"
+            ))
+        } else if days <= 14 {
+            Some(format!(
+                "the Stalwart app password expires on {expires} (in {days} days); rotate it"
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -462,5 +573,88 @@ mod tests {
                 "{level:?}"
             );
         }
+    }
+    #[test]
+    fn limits_have_defaults_and_can_be_set() {
+        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        assert_eq!(
+            (cfg.limits.calls_per_minute, cfg.limits.deletes_per_day),
+            (120, 50)
+        );
+        let toml = format!(
+            "limits = {{ calls_per_minute = 5, deletes_per_day = 2, header_timeout_secs = 3 }}\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        let cfg = load(&toml).unwrap();
+        assert_eq!(
+            (
+                cfg.limits.calls_per_minute,
+                cfg.limits.deletes_per_day,
+                cfg.limits.header_timeout_secs
+            ),
+            (5, 2, 3)
+        );
+        let zero = format!(
+            "limits = {{ calls_per_minute = 0 }}\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        assert!(load(&zero).is_err());
+    }
+
+    #[test]
+    fn password_expiry_warnings() {
+        let toml = base(
+            "https://mail.example.com",
+            "password_expires = \"2027-01-10\"",
+            &key("c"),
+            "UTC",
+        );
+        let cfg = load(&toml).unwrap();
+        let day = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert!(cfg.expiry_warning(day("2026-12-01")).is_none(), "far away");
+        assert!(
+            cfg.expiry_warning(day("2026-12-30"))
+                .unwrap()
+                .contains("expires on 2027-01-10")
+        );
+        assert!(
+            cfg.expiry_warning(day("2027-01-11"))
+                .unwrap()
+                .contains("expired")
+        );
+    }
+
+    #[test]
+    fn readable_password_file_is_flagged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            &base("https://mail.example.com", "", &key("c"), "UTC"),
+        );
+        std::fs::set_permissions(
+            dir.path().join("app-password"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            Config::load(&p)
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|w| w.contains("readable by others"))
+        );
+        std::fs::set_permissions(
+            dir.path().join("app-password"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(
+            Config::load(&p)
+                .unwrap()
+                .warnings()
+                .iter()
+                .all(|w| !w.contains("readable by others"))
+        );
     }
 }

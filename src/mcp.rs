@@ -18,6 +18,9 @@ use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
 
+/// Tools whose successful calls count toward `limits.deletes_per_day`.
+const DELETE_TOOLS: &[&str] = &["delete_item", "delete_draft"];
+
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -89,8 +92,14 @@ impl ServerHandler for McpHandler {
             .iter()
             .find(|t| t.name == request.name)
             .and_then(|t| tools::refusal(t, access, mail));
+        let deleting = DELETE_TOOLS.contains(&request.name.as_ref());
         let out: Result<Value, ToolError> = if let Some(e) = refused {
             Err(e)
+        } else if deleting && !self.ctx.delete_allowed(&name) {
+            Err(ToolError::refused(
+                "delete_limit_reached",
+                "this key reached its deletions for today (limits.deletes_per_day)",
+            ))
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
             match tokio::time::timeout(CALL_DEADLINE, tools::call(&self.ctx, &request.name, args))
@@ -103,6 +112,9 @@ impl ServerHandler for McpHandler {
                 }
             }
         };
+        if deleting && out.is_ok() {
+            self.ctx.count_delete(&name);
+        }
         tracing::info!(client = name, tool = %request.name, ok = out.is_ok(), "tool call");
         Ok(result(out))
     }

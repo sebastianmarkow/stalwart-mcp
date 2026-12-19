@@ -23,11 +23,16 @@ allowed_hosts = ["mcp.example.com"]
 # any other Origin are refused. Whether claude.ai sends one is not verified.
 allowed_origins = ["https://claude.ai"]
 
+# Per-key limits and server timeouts (defaults shown).
+# limits = { calls_per_minute = 120, deletes_per_day = 50, header_timeout_secs = 10 }
+
 [stalwart]
 url = "https://mail.example.com"
 username = "alice@example.com"
 # A Stalwart app password limited to calendar permissions (docs/stalwart-notes.md).
 password_file = "stalwart-app-password"
+# The app password's expiry date; the server warns 14 days ahead.
+# password_expires = "2027-06-30"
 
 # One entry per client. Generate with:
 #   stalwart-mcp keygen --name <name> --access <read|write>

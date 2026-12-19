@@ -156,3 +156,49 @@ fn serve_refuses_bad_config_without_printing_secrets() {
     assert!(err.contains("https"), "{err}");
     assert!(!err.contains("very-secret-pw"));
 }
+
+#[test]
+fn serve_stops_cleanly_on_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(dir.path().join("pw"), "x").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "listen = \"127.0.0.1:{port}\"\ndefault_timezone = \"UTC\"\n[stalwart]\n\
+             url = \"https://mail.example.com\"\nusername = \"a@example.com\"\npassword_file = \"pw\"\n\
+             [[keys]]\nname = \"c\"\nsha256 = \"{}\"\naccess = \"read\"\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["serve", "--config"])
+        .arg(dir.path().join("config.toml"))
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let mut status = None;
+    for _ in 0..50 {
+        if let Some(s) = child.try_wait().unwrap() {
+            status = Some(s);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let status = status.unwrap_or_else(|| {
+        let _ = child.kill();
+        panic!("did not stop on SIGTERM")
+    });
+    assert!(status.success(), "{status:?}");
+}

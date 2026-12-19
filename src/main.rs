@@ -52,10 +52,13 @@ fn main() -> ExitCode {
 }
 
 fn serve(path: PathBuf) -> ExitCode {
+    use std::io::IsTerminal;
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,rmcp=warn".into()),
         )
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
     let cfg = match stalwart_mcp::config::Config::load(&path) {
         Ok(cfg) => cfg,
@@ -73,15 +76,35 @@ fn serve(path: PathBuf) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        for w in cfg.warnings() {
+            tracing::warn!("{w}");
+        }
         tracing::info!(listen = %cfg.listen, keys = cfg.keys.len(), "stalwart-mcp listening");
-        let app = stalwart_mcp::http::router(Arc::new(cfg));
+        let cfg = Arc::new(cfg);
+        // Repeat the app password expiry warning once a day.
+        let expiry = cfg.clone();
+        tokio::spawn(async move {
+            let mut every_day = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+            loop {
+                every_day.tick().await;
+                if let Some(w) = expiry.expiry_warning(chrono::Utc::now().date_naive()) {
+                    tracing::warn!("{w}");
+                }
+            }
+        });
+        let timeout = std::time::Duration::from_secs(cfg.limits.header_timeout_secs);
+        let app = stalwart_mcp::http::router(cfg);
         let shutdown = async {
-            let _ = tokio::signal::ctrl_c().await;
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            tracing::info!("shutting down");
         };
-        match axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await
-        {
+        match stalwart_mcp::http::serve(listener, app, timeout, shutdown).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("stalwart-mcp: {e}");

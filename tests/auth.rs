@@ -164,3 +164,57 @@ async fn other_authorization_does_not_hide_x_api_key() {
     .await;
     assert_eq!(r.status(), 200);
 }
+
+#[tokio::test]
+async fn healthz_needs_no_key() {
+    let s = server().await;
+    let r = reqwest::get(format!("http://{}/healthz", s.addr))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn calls_over_the_per_key_rate_are_429() {
+    let s = spawn(
+        CLOSED,
+        "alice@example.com",
+        "unused",
+        "limits = { calls_per_minute = 3 }",
+    )
+    .await;
+    let auth = format!("Bearer {}", s.key);
+    let mut statuses = Vec::new();
+    for _ in 0..4 {
+        statuses.push(
+            post(&s, &s.url(), &[("Authorization", &auth)])
+                .await
+                .status()
+                .as_u16(),
+        );
+    }
+    assert_eq!(statuses, [200, 200, 200, 429]);
+}
+
+#[tokio::test]
+async fn slow_headers_are_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = spawn(
+        CLOSED,
+        "alice@example.com",
+        "unused",
+        "limits = { header_timeout_secs = 1 }",
+    )
+    .await;
+    let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    tcp.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), tcp.read(&mut buf)).await;
+    assert!(
+        closed.is_ok(),
+        "the server must not keep a half-sent request open"
+    );
+}
