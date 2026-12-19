@@ -1019,3 +1019,37 @@ async fn logs_hold_no_mail_content() {
         assert!(!logs.contains(secret), "the log contains {secret:?}");
     }
 }
+
+// ---- concurrency ----------------------------------------------------------------
+
+/// Stalwart allows an account 4 concurrent requests across all protocols.
+/// The four mail tools and the calendar tools, called in parallel from one
+/// client, must all succeed: JMAP uses one slot, CalDAV at most two, and a
+/// request Stalwart still refuses is retried.
+#[tokio::test]
+async fn mail_and_calendar_calls_stay_within_limit() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let plain = &mail.emails["plain"];
+    let huge = &mail.emails["huge"];
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        calls.push(call(&c, "list_mailboxes", json!({})));
+        calls.push(call(&c, "search_emails", json!({"text": "zeppelin"})));
+        calls.push(call(
+            &c,
+            "get_email",
+            json!({"id": huge.id, "max_body_chars": 80_000}),
+        ));
+        calls.push(call(&c, "get_thread", json!({"id": plain.thread_id})));
+        calls.push(call(&c, "list_collections", json!({})));
+        calls.push(call(
+            &c,
+            "list_events",
+            json!({"from": "2026-04-01", "to": "2026-05-10"}),
+        ));
+    }
+    for (err, out) in futures::future::join_all(calls).await {
+        assert!(!err, "{out}");
+    }
+}
