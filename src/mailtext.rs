@@ -136,19 +136,31 @@ fn parse_tag(html: &str, at: usize) -> Result<Tag<'_>, usize> {
     }
 }
 
+/// Bytes of a style value that are read.
+const STYLE_BYTES: usize = 8192;
+
 /// Whether an inline style makes its element invisible: `display:none`,
 /// `visibility:hidden`, or a `font-size`, `max-height` or `opacity` of zero.
 /// Entities and CSS comments are read through, as a browser does. Text made
 /// invisible by other means (a style sheet, colours, position) is not
 /// detected.
 fn style_hides(style: &str) -> bool {
-    let mut css: String = html_to_text(style).to_lowercase();
-    while let Some(open) = css.find("/*") {
-        let end = css[open + 2..]
-            .find("*/")
-            .map_or(css.len(), |p| open + 2 + p + 2);
-        css.replace_range(open..end, "");
+    // A value too long to read is taken as hiding: reading only its start
+    // would let padding carry `display:none` past the check.
+    if style.len() > STYLE_BYTES {
+        return true;
     }
+    let decoded = html_to_text(style).to_lowercase();
+    // Without comments and white space, in one pass.
+    let mut css = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    while let Some(open) = rest.find("/*") {
+        css.push_str(&rest[..open]);
+        rest = rest[open + 2..]
+            .find("*/")
+            .map_or("", |p| &rest[open + 2 + p + 2..]);
+    }
+    css.push_str(rest);
     css.retain(|c| !c.is_whitespace());
     let zero = |value: &str| {
         let number: String = value
@@ -632,6 +644,43 @@ mod tests {
                 assert_eq!(b.source, "html");
             }
         }
+    }
+
+    /// One megabyte of CSS comments in one style attribute took seconds:
+    /// every comment moved the rest of the string.
+    #[test]
+    fn css_comments_are_removed_in_one_pass() {
+        for unit in ["a/**/", "/**/", "/*", "*/", "/*/"] {
+            let page = format!("<p style=\"{}\">x</p>", unit.repeat(1_000_000 / unit.len()));
+            let started = std::time::Instant::now();
+            let b = body(&[html(&page)], 1000);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_millis(1500),
+                "{unit:?} took {took:?}"
+            );
+            assert_eq!(b.source, "html");
+        }
+        // Many small style attributes are no slower.
+        let page = "<p style=\"/**/a\">".repeat(1_000_000 / 18);
+        let started = std::time::Instant::now();
+        body(&[html(&page)], 1000);
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+    }
+
+    /// Only the start of a style value is read. A longer one cannot be
+    /// judged, and padding must not be a way around the check.
+    #[test]
+    fn a_style_too_long_to_read_hides_its_element() {
+        let padding = "color:red;".repeat(STYLE_BYTES / 10 + 1);
+        let padded = format!("<p>shown</p><div style=\"{padding}display:none\">HIDDEN</div>");
+        assert_eq!(text_of(&padded), "shown");
+        // Up to the limit a style is read in full.
+        let fits = "color:red;".repeat(STYLE_BYTES / 10 - 2);
+        let page = format!("<div style=\"{fits}\">shown</div>");
+        assert_eq!(text_of(&page), "shown");
+        let hidden_at_end = format!("<p>shown</p><div style=\"{fits}display:none\">HIDDEN</div>");
+        assert_eq!(text_of(&hidden_at_end), "shown");
     }
 
     #[test]
