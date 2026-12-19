@@ -32,6 +32,10 @@ pub fn spec() -> ToolSpec {
              when its operator allowed every recipient (else refused: send_not_configured or \
              recipient_not_allowed), from the account's own address (unknown_sender), to at \
              most 50 recipients, and up to a number of messages per day (send_limit_reached). \
+             It sends nothing get_email could not show you in full: a draft with invisible \
+             characters (hidden_characters) or with text, subject or recipients too long to \
+             be shown whole (too_large_to_review) is refused; read the draft with \
+             max_body_chars 80000 when body_truncated is true. \
              After sending, the message is in the Sent mailbox and no draft any more. Returns \
              the id, the submission_id, the number of recipients and moved_to_sent. ",
             untrusted!()

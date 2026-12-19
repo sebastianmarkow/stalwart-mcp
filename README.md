@@ -55,6 +55,12 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   exactly the recipients it checked. Each send writes one audit log line
   (client, draft id, submission id, number of recipients) and each refusal
   for the allowlist or the cap a warning; neither holds addresses or subjects.
+- **What is sent is what could be reviewed:** `send_draft` refuses a draft
+  that `get_email` could not show in full (text, subject or recipients cut)
+  or that holds characters a reader cannot see (zero-width and bidirectional
+  controls, variation selectors, tag characters), whoever wrote the draft.
+  `create_draft` accepts neither: a body has at most 30,000 characters, a
+  name 64, and every result says how many recipients a message has.
 - **Drafts stay drafts:** `create_draft` writes into the Drafts mailbox only,
   `delete_draft` destroys nothing but drafts, and `update_email` neither
   changes drafts nor moves anything into Drafts.

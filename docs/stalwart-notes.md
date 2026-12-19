@@ -427,6 +427,12 @@ On top of the read set [T]:
   `serverUnavailable` while other requests wrote to the same account [O];
   cause not established. The tests create their app passwords before any
   other traffic.
+- **`ifInState` on `Email/set`** [T]: `delete_draft` destroys with the
+  `state` of the `Email/get` that showed it a draft; Stalwart accepts that
+  and destroys. The refusal (`stateMismatch`, a method error) is tested
+  against a stand-in only. The state is the account's, so any other mail
+  change in between refuses the destroy; stalwart-mcp checks and tries
+  three times.
 - `update_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
   leaves other keywords alone; replacing `mailboxIds` moves a message, also
   into a mailbox created a moment ago and into and out of Trash.
