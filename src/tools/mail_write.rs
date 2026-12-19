@@ -42,6 +42,14 @@ const DELETE_DRAFT: Hints = Hints {
     open_world: true,
 };
 
+/// Repeating an update leaves the message as the first one did.
+const UPDATE_EMAIL: Hints = Hints {
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    open_world: true,
+};
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -82,6 +90,19 @@ pub fn specs() -> Vec<ToolSpec> {
             send_key: true,
             hints: DELETE_DRAFT,
         },
+        ToolSpec {
+            name: "update_email",
+            title: "Organise a message",
+            description: concat!(
+                "Change a message's state by its id: mark it read or unread (unread), flag or                  unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id                  from list_mailboxes) or to the trash (move_to_trash). A move takes the                  message out of every mailbox it was in; nothing is deleted, and a message in                  the trash can be moved back. Give at least one change. Drafts are not changed                  here (is_draft; use delete_draft), and nothing is moved into the Drafts                  mailbox (drafts_mailbox). Returns the message's id, mailbox_ids, unread and                  flagged after the change. ",
+                untrusted!()
+            ),
+            input_schema: schema::<UpdateEmailArgs>(),
+            access: Access::Read,
+            mail: MailAccess::Write,
+            send_key: false,
+            hints: UPDATE_EMAIL,
+        },
     ]
 }
 
@@ -121,6 +142,21 @@ struct CreateDraftArgs {
 struct IdArgs {
     /// Id of the draft, from create_draft, search_emails or get_email.
     id: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateEmailArgs {
+    /// Id of the message, from search_emails, get_email or get_thread.
+    id: String,
+    /// true: mark as unread; false: mark as read.
+    unread: Option<bool>,
+    /// true: flag the message; false: remove the flag.
+    flagged: Option<bool>,
+    /// Move the message to this mailbox (an id from list_mailboxes).
+    move_to_mailbox_id: Option<String>,
+    /// true: move the message to the trash.
+    move_to_trash: Option<bool>,
 }
 
 fn invalid(message: impl Into<String>) -> ToolError {
@@ -495,6 +531,118 @@ pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         });
     }
     Ok(json!({"id": id, "deleted": true}))
+}
+
+pub async fn update_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let a: UpdateEmailArgs = parse(args)?;
+    let id = valid_id(&a.id)?;
+    let to_trash = a.move_to_trash == Some(true);
+    let to_mailbox = a.move_to_mailbox_id.as_deref().map(valid_id).transpose()?;
+    if to_trash && to_mailbox.is_some() {
+        return Err(invalid(
+            "give move_to_mailbox_id or move_to_trash, not both",
+        ));
+    }
+    if a.unread.is_none() && a.flagged.is_none() && !to_trash && to_mailbox.is_none() {
+        return Err(invalid(
+            "nothing to change: give unread, flagged, move_to_mailbox_id or move_to_trash",
+        ));
+    }
+    let jmap = ctx.jmap().await?;
+    let boxes = Mailboxes::of(ctx).await?;
+
+    // The message, and the destination as Stalwart has it now (the roles
+    // kept for a minute may not know a new mailbox yet).
+    let mut calls = vec![(
+        "Email/get",
+        json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+    )];
+    if let Some(mailbox) = to_mailbox {
+        calls.push((
+            "Mailbox/get",
+            json!({"ids": [mailbox], "properties": ["role"]}),
+        ));
+    }
+    let responses = jmap.call(calls).await?;
+    let email = list(&responses[0], "list")?
+        .first()
+        .ok_or(ToolError::NotFound)?;
+    if boxes.draft_like(email) {
+        return Err(ToolError::refused(
+            "is_draft",
+            "drafts are not changed with update_email; use delete_draft to remove one",
+        ));
+    }
+    let destination = match to_mailbox {
+        Some(mailbox) => {
+            let found = list(&responses[1], "list")?
+                .first()
+                .ok_or(ToolError::NotFound)?;
+            if found["role"] == "drafts" || boxes.with_role("drafts") == Some(mailbox) {
+                return Err(ToolError::refused(
+                    "drafts_mailbox",
+                    "messages are not moved into the Drafts mailbox: it would sit among the \
+                     drafts without being one",
+                ));
+            }
+            Some(mailbox)
+        }
+        None if to_trash => Some(mailbox_with_role(&boxes, "trash")?),
+        None => None,
+    };
+
+    let mut patch = serde_json::Map::new();
+    let keyword = |on: bool| if on { json!(true) } else { Value::Null };
+    if let Some(unread) = a.unread {
+        patch.insert("keywords/$seen".into(), keyword(!unread));
+    }
+    if let Some(flagged) = a.flagged {
+        patch.insert("keywords/$flagged".into(), keyword(flagged));
+    }
+    if let Some(mailbox) = destination {
+        patch.insert("mailboxIds".into(), json!({mailbox: true}));
+    }
+    let responses = jmap
+        .call(vec![
+            ("Email/set", json!({"update": {id: patch}})),
+            (
+                "Email/get",
+                json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+            ),
+        ])
+        .await?;
+    if responses[0]["updated"].get(id).is_none() {
+        let kind = responses[0]["notUpdated"][id]["type"]
+            .as_str()
+            .unwrap_or_default();
+        return Err(if kind == "notFound" {
+            ToolError::NotFound
+        } else {
+            tracing::warn!(
+                error_type = loggable_type(kind),
+                "Stalwart did not update the message"
+            );
+            ToolError::Upstream
+        });
+    }
+    let after = list(&responses[1], "list")?
+        .first()
+        .ok_or(ToolError::NotFound)?;
+    let mailbox_ids: Vec<&String> = after["mailboxIds"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| **v == true)
+                .map(|(k, _)| k)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "id": id,
+        "mailbox_ids": mailbox_ids,
+        "unread": !has_keyword(after, "$seen"),
+        "flagged": has_keyword(after, "$flagged"),
+    }))
 }
 
 #[cfg(test)]

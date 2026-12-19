@@ -80,7 +80,7 @@ async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     (server, c)
 }
 
-const WRITE_TOOLS: &[&str] = &["create_draft", "delete_draft"];
+const WRITE_TOOLS: &[&str] = &["create_draft", "delete_draft", "update_email"];
 
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
@@ -155,6 +155,10 @@ async fn keys_below_write_neither_list_nor_call_the_write_tools() {
         for (tool, args) in [
             ("create_draft", json!({"to": bob(), "body": "x"})),
             ("delete_draft", json!({"id": mail.plain.id})),
+            (
+                "update_email",
+                json!({"id": mail.plain.id, "flagged": true}),
+            ),
         ] {
             assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
             let out = fails(&c, tool, args).await;
@@ -181,6 +185,9 @@ async fn write_tools_are_annotated() {
     assert_eq!(create.destructive_hint, Some(false));
     let delete = hints("delete_draft");
     assert_eq!(delete.destructive_hint, Some(true));
+    let update = hints("update_email");
+    assert_eq!(update.destructive_hint, Some(true));
+    assert_eq!(update.idempotent_hint, Some(true));
 }
 
 // ---- create_draft -----------------------------------------------------------
@@ -592,4 +599,229 @@ async fn delete_draft_counts_toward_the_daily_deletions() {
         refused(&c, "delete_draft", json!({"id": ids[1]})).await,
         "delete_limit_reached"
     );
+}
+
+// ---- update_email -----------------------------------------------------------
+
+/// A message of the test's own in the inbox, unread and not flagged.
+async fn inbox_message(s: &TestStalwart) -> String {
+    s.import_email(PLAIN, "inbox", &[], "2026-11-04T09:00:00Z")
+        .await
+        .id
+}
+
+#[tokio::test]
+async fn marks_read_and_unread() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    let out = ok(&c, "update_email", json!({"id": id, "unread": false})).await;
+    assert_eq!(
+        out,
+        json!({"id": id, "mailbox_ids": [mail.inbox], "unread": false, "flagged": false})
+    );
+    assert_eq!(s.email(&id, &["keywords"]).await["keywords"]["$seen"], true);
+    let out = ok(&c, "update_email", json!({"id": id, "unread": true})).await;
+    assert_eq!(out["unread"], true);
+    let stored = s.email(&id, &["keywords", "mailboxIds"]).await;
+    assert!(stored["keywords"].get("$seen").is_none(), "{stored}");
+    assert_eq!(
+        stored["mailboxIds"],
+        json!({&mail.inbox: true}),
+        "not moved"
+    );
+}
+
+#[tokio::test]
+async fn flags_and_unflags_without_touching_other_keywords() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = s
+        .import_email(
+            PLAIN,
+            "inbox",
+            &["$seen", "$answered"],
+            "2026-11-04T10:00:00Z",
+        )
+        .await
+        .id;
+    let out = ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    assert_eq!(out["flagged"], true);
+    assert_eq!(out["unread"], false);
+    let stored = s.email(&id, &["keywords"]).await;
+    for keyword in ["$flagged", "$seen", "$answered"] {
+        assert_eq!(stored["keywords"][keyword], true, "{keyword}");
+    }
+    ok(&c, "update_email", json!({"id": id, "flagged": false})).await;
+    let stored = s.email(&id, &["keywords"]).await;
+    assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
+    assert_eq!(stored["keywords"]["$answered"], true);
+}
+
+#[tokio::test]
+async fn moves_to_a_mailbox_and_changes_keywords_in_one_call() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    let out = ok(
+        &c,
+        "update_email",
+        json!({"id": id, "move_to_mailbox_id": mail.archive, "unread": false, "flagged": true}),
+    )
+    .await;
+    assert_eq!(
+        out,
+        json!({"id": id, "mailbox_ids": [mail.archive], "unread": false, "flagged": true})
+    );
+    let stored = s.email(&id, &["mailboxIds"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.archive: true}));
+}
+
+#[tokio::test]
+async fn move_to_trash_keeps_the_message() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    let out = ok(&c, "update_email", json!({"id": id, "move_to_trash": true})).await;
+    assert_eq!(out["mailbox_ids"], json!([mail.trash]));
+    let stored = s.email(&id, &["mailboxIds", "subject"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.trash: true}));
+    assert_eq!(
+        stored["subject"], "Airship schedule",
+        "nothing is destroyed"
+    );
+    // And back out of the trash again.
+    let back = ok(
+        &c,
+        "update_email",
+        json!({"id": id, "move_to_mailbox_id": mail.inbox}),
+    )
+    .await;
+    assert_eq!(back["mailbox_ids"], json!([mail.inbox]));
+}
+
+#[tokio::test]
+async fn unknown_and_malformed_ids_change_nothing() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    let code = |args: Value| {
+        let c = &c;
+        async move { fails(c, "update_email", args).await["error"].clone() }
+    };
+    assert_eq!(
+        code(json!({"id": id, "move_to_mailbox_id": "zzzzzzzzzz", "flagged": true})).await,
+        "not_found"
+    );
+    assert_eq!(
+        code(json!({"id": id, "move_to_mailbox_id": "../x", "flagged": true})).await,
+        "invalid_id"
+    );
+    assert_eq!(
+        code(json!({"id": "zzzzzzzzzz", "flagged": true})).await,
+        "not_found"
+    );
+    assert_eq!(
+        code(json!({"id": "a/b", "flagged": true})).await,
+        "invalid_id"
+    );
+    let stored = s.email(&id, &["keywords", "mailboxIds"]).await;
+    assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
+    assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
+}
+
+#[tokio::test]
+async fn update_needs_one_change_and_one_destination() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    for args in [
+        json!({"id": id}),
+        json!({"id": id, "move_to_trash": false}),
+        json!({"id": id, "move_to_trash": true, "move_to_mailbox_id": mail.archive}),
+        json!({"id": id, "keywords": {"$draft": true}}),
+        json!({"flagged": true}),
+    ] {
+        let out = fails(&c, "update_email", args.clone()).await;
+        assert_eq!(out["error"], "invalid_argument", "{args}");
+    }
+    let stored = s.email(&id, &["mailboxIds"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
+}
+
+#[tokio::test]
+async fn drafts_are_not_updated() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Stay a draft", "body": "x"}),
+    )
+    .await;
+    let id = draft["id"].as_str().unwrap();
+    // Anything draft-like is left alone: the keyword or the mailbox is enough.
+    let unmarked = s
+        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-04T11:00:00Z")
+        .await;
+    let misplaced = s
+        .import_email(PLAIN, "inbox", &["$draft"], "2026-11-04T12:00:00Z")
+        .await;
+    for id in [id, &unmarked.id, &misplaced.id] {
+        for args in [
+            json!({"id": id, "move_to_mailbox_id": mail.inbox}),
+            json!({"id": id, "move_to_trash": true}),
+            json!({"id": id, "flagged": true}),
+        ] {
+            assert_eq!(refused(&c, "update_email", args).await, "is_draft");
+        }
+    }
+    let stored = s.email(id, &["mailboxIds", "keywords"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.drafts: true}));
+    assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
+}
+
+#[tokio::test]
+async fn nothing_is_moved_into_the_drafts_mailbox() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": id, "move_to_mailbox_id": mail.drafts, "flagged": true})
+        )
+        .await,
+        "drafts_mailbox"
+    );
+    let stored = s.email(&id, &["mailboxIds", "keywords"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
+    assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
+}
+
+/// A mailbox made after the server last read the mailbox list is known.
+#[tokio::test]
+async fn moves_into_a_mailbox_created_a_moment_ago() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    let created = s
+        .jmap_calls(
+            Creds::Account,
+            &[(
+                "Mailbox/set",
+                json!({"create": {"n": {"name": "Just made"}}}),
+            )],
+        )
+        .await;
+    let fresh = created[0]["created"]["n"]["id"].as_str().expect("mailbox");
+    let out = ok(
+        &c,
+        "update_email",
+        json!({"id": id, "move_to_mailbox_id": fresh}),
+    )
+    .await;
+    assert_eq!(out["mailbox_ids"], json!([fresh]));
 }

@@ -233,6 +233,7 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "get_thread" => mail::get_thread(ctx, args).await,
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
+        "update_email" => mail_write::update_email(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

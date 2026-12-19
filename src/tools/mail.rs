@@ -305,6 +305,16 @@ impl Mailboxes {
             })
     }
 
+    /// Whether an `Email/get` object could pass for a draft: it has the
+    /// `$draft` keyword or sits in a mailbox with the role `drafts`. The
+    /// tools that organise mail leave such messages alone.
+    pub(super) fn draft_like(&self, email: &Value) -> bool {
+        has_keyword(email, "$draft")
+            || self.roles.iter().any(|(id, role)| {
+                role.as_deref() == Some("drafts") && email["mailboxIds"][id.as_str()] == true
+            })
+    }
+
     /// Ids of the mailboxes with the role `junk`.
     fn junk_ids(&self) -> Vec<String> {
         self.roles
