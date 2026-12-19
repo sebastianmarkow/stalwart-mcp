@@ -1,5 +1,6 @@
-//! The read-only mail tools (JMAP). Nothing here changes mail, and no tool
-//! logs its arguments or anything a message contains.
+//! The read-only mail tools (JMAP). Nothing here changes mail (that is
+//! `mail_write`), and no tool logs its arguments or anything a message
+//! contains.
 
 use serde_json::{Value, json};
 
@@ -26,7 +27,7 @@ pub const MAX_BODY_CHARS: u32 = 80_000;
 
 /// Bytes of one body part asked of Stalwart. An HTML part has to be
 /// converted before it can be cut, so the cut to characters happens here.
-const MAX_BODY_VALUE_BYTES: u32 = 1_000_000;
+pub(super) const MAX_BODY_VALUE_BYTES: u32 = 1_000_000;
 
 /// Entries of one address list, and attachments, shown by get_email.
 const ADDRESS_MAX: usize = 50;
@@ -171,7 +172,7 @@ fn list_mailboxes_spec() -> ToolSpec {
 struct NoArgs {}
 
 /// The array at `key` of a JMAP response, or an upstream error.
-fn list<'a>(response: &'a Value, key: &str) -> Result<&'a Vec<Value>, ToolError> {
+pub(super) fn list<'a>(response: &'a Value, key: &str) -> Result<&'a Vec<Value>, ToolError> {
     response[key].as_array().ok_or(ToolError::Upstream)
 }
 
@@ -267,7 +268,7 @@ impl Mailboxes {
         }
     }
 
-    async fn of(ctx: &Ctx) -> Result<Mailboxes, ToolError> {
+    pub(super) async fn of(ctx: &Ctx) -> Result<Mailboxes, ToolError> {
         Ok(Mailboxes {
             roles: ctx.jmap().await?.mailbox_roles().await?,
             authserv_id: ctx.cfg.mail.authserv_id.clone(),
@@ -284,6 +285,24 @@ impl Mailboxes {
             .iter()
             .filter(|(id, _)| email["mailboxIds"][id.as_str()] == true)
             .find_map(|(_, role)| role.as_deref())
+    }
+
+    /// The id of the first mailbox with this role.
+    pub(super) fn with_role(&self, role: &str) -> Option<&str> {
+        self.roles
+            .iter()
+            .find(|(_, r)| r.as_deref() == Some(role))
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Whether an `Email/get` object is a draft: it has the `$draft`
+    /// keyword and sits in a mailbox with the role `drafts`. Both, so that
+    /// neither a message filed into Drafts nor a stray keyword makes one.
+    pub(super) fn is_draft(&self, email: &Value) -> bool {
+        has_keyword(email, "$draft")
+            && self.roles.iter().any(|(id, role)| {
+                role.as_deref() == Some("drafts") && email["mailboxIds"][id.as_str()] == true
+            })
     }
 
     /// Ids of the mailboxes with the role `junk`.
@@ -470,7 +489,7 @@ fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
     }
 }
 
-fn has_keyword(email: &Value, keyword: &str) -> bool {
+pub(super) fn has_keyword(email: &Value, keyword: &str) -> bool {
     email["keywords"][keyword] == true
 }
 
@@ -662,7 +681,7 @@ fn sender_authentication(headers: &Value, authserv_id: &str) -> Value {
 /// Arguments of the `Email/get` that reads whole messages; `ids_key` is
 /// `ids` for a list of ids. Stalwart cuts each body value at
 /// `max_body_value_bytes`.
-fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) -> Value {
+pub(super) fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) -> Value {
     json!({
         ids_key: ids,
         "properties": [
@@ -874,27 +893,43 @@ fn email_within_budget(e: &Value, max_body_chars: usize, boxes: &Mailboxes) -> V
     )
 }
 
-pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
-    let args: GetEmailArgs = parse(args)?;
-    let id = valid_id(&args.id)?;
-    let max_body_chars = body_limit(args.max_body_chars)?;
-    let jmap = ctx.jmap().await?;
-    let responses = jmap
+/// The whole message `id` as `Email/get` returns it.
+pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Value, ToolError> {
+    let responses = ctx
+        .jmap()
+        .await?
         .call(vec![(
             "Email/get",
             email_get("ids", json!([id]), MAX_BODY_VALUE_BYTES),
         )])
         .await?;
-    let email = list(&responses[0], "list")?
+    list(&responses[0], "list")?
         .first()
-        .ok_or(ToolError::NotFound)?;
+        .cloned()
+        .ok_or(ToolError::NotFound)
+}
+
+/// A fetched message as get_email returns it.
+pub(super) fn email_result(
+    email: &Value,
+    max_body_chars: usize,
+    boxes: &Mailboxes,
+) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     out.insert("content_warning".into(), json!(CONTENT_WARNING));
-    let boxes = Mailboxes::of(ctx).await?;
-    if let Value::Object(fields) = email_within_budget(email, max_body_chars, &boxes) {
+    if let Value::Object(fields) = email_within_budget(email, max_body_chars, boxes) {
         out.extend(fields);
     }
-    Ok(Value::Object(out))
+    out
+}
+
+pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let args: GetEmailArgs = parse(args)?;
+    let id = valid_id(&args.id)?;
+    let max_body_chars = body_limit(args.max_body_chars)?;
+    let email = fetch_email(ctx, id).await?;
+    let boxes = Mailboxes::of(ctx).await?;
+    Ok(Value::Object(email_result(&email, max_body_chars, &boxes)))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

@@ -240,14 +240,15 @@ impl TestStalwart {
         &self.account_id
     }
 
-    /// One JMAP request for the second account (`bob@example.com`) with
-    /// its password; `accountId` is added to each call. Returns each
-    /// call's response arguments.
-    pub async fn other_jmap(&self, calls: &[(&str, Value)]) -> Vec<Value> {
-        let session = self.session(Creds::Other).await;
+    /// One JMAP request with the password of the account (`Creds::Account`)
+    /// or of the second one (`Creds::Other`); `accountId` is added to each
+    /// call. Returns each call's response arguments (of a call with
+    /// implicit responses, the first).
+    pub async fn jmap_calls(&self, creds: Creds, calls: &[(&str, Value)]) -> Vec<Value> {
+        let session = self.session(creds).await;
         let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
             .as_str()
-            .expect("mail account of the second user")
+            .expect("mail account in the session")
             .to_string();
         let method_calls: Vec<Value> = calls
             .iter()
@@ -260,21 +261,46 @@ impl TestStalwart {
             .collect();
         let (status, resp) = self
             .jmap(
-                Creds::Other,
+                creds,
                 json!({
-                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                    "using": [
+                        "urn:ietf:params:jmap:core",
+                        "urn:ietf:params:jmap:mail",
+                        "urn:ietf:params:jmap:submission"
+                    ],
                     "methodCalls": method_calls
                 }),
             )
             .await;
-        assert_eq!(status, 200, "JMAP request of the second account");
+        assert_eq!(status, 200, "JMAP request as {creds:?}");
         (0..calls.len())
             .map(|i| {
-                let r = &resp["methodResponses"][i];
+                let id = i.to_string();
+                let r = resp["methodResponses"]
+                    .as_array()
+                    .and_then(|rs| rs.iter().find(|r| r[2] == id.as_str()))
+                    .unwrap_or_else(|| panic!("no response to call {i}"));
                 assert_ne!(r[0], "error", "{}", redact(r));
                 r[1].clone()
             })
             .collect()
+    }
+
+    /// As `jmap_calls`, for the second account (`bob@example.com`).
+    pub async fn other_jmap(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        self.jmap_calls(Creds::Other, calls).await
+    }
+
+    /// The account's message `id` with these properties, read with the
+    /// account password; `Null` when there is none.
+    pub async fn email(&self, id: &str, properties: &[&str]) -> Value {
+        let out = self
+            .jmap_calls(
+                Creds::Account,
+                &[("Email/get", json!({"ids": [id], "properties": properties}))],
+            )
+            .await;
+        out[0]["list"][0].clone()
     }
 
     /// The second account's messages whose subject is exactly `subject`,

@@ -18,6 +18,10 @@ pub struct TestServer {
     pub read_key: String,
     /// A key limited to the read tools that may also read mail.
     pub mail_key: String,
+    /// A key limited to the read tools with the mail level `write`.
+    pub mail_write_key: String,
+    /// A key limited to the read tools with the mail level `send`.
+    pub mail_send_key: String,
     _dir: tempfile::TempDir,
 }
 
@@ -41,6 +45,8 @@ pub async fn spawn(
     let (key, hash) = stalwart_mcp::keys::generate();
     let (read_key, read_hash) = stalwart_mcp::keys::generate();
     let (mail_key, mail_hash) = stalwart_mcp::keys::generate();
+    let (mail_write_key, write_hash) = stalwart_mcp::keys::generate();
+    let (mail_send_key, send_hash) = stalwart_mcp::keys::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let toml = format!(
@@ -50,7 +56,11 @@ pub async fn spawn(
          [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\naccess = \"write\"\n\
          [[keys]]\nname = \"test-reader\"\nsha256 = \"{read_hash}\"\naccess = \"read\"\n\
          [[keys]]\nname = \"test-mail-reader\"\nsha256 = \"{mail_hash}\"\naccess = \"read\"\n\
-         mail = \"read\"\n"
+         mail = \"read\"\n\
+         [[keys]]\nname = \"test-mail-writer\"\nsha256 = \"{write_hash}\"\naccess = \"read\"\n\
+         mail = \"write\"\n\
+         [[keys]]\nname = \"test-mail-sender\"\nsha256 = \"{send_hash}\"\naccess = \"read\"\n\
+         mail = \"send\"\n"
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
@@ -66,6 +76,8 @@ pub async fn spawn(
         key,
         read_key,
         mail_key,
+        mail_write_key,
+        mail_send_key,
         _dir: dir,
     }
 }

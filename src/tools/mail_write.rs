@@ -1,0 +1,595 @@
+//! The mail tools that change mail (JMAP): drafts and organising. No tool
+//! logs its arguments or anything a message contains.
+
+use serde_json::{Value, json};
+use sha2::Digest;
+
+use super::mail::{DEFAULT_BODY_CHARS, Mailboxes, email_result, fetch_email, has_keyword, list};
+use super::{Ctx, Hints, ToolSpec, parse, schema};
+use crate::config::{Access, MailAccess};
+use crate::error::ToolError;
+use crate::jmap::{Jmap, loggable_type, valid_id};
+use crate::text::is_address;
+
+/// Recipients of one message: `to`, `cc` and `bcc` together.
+pub(super) const MAX_RECIPIENTS: usize = 50;
+const MAX_SUBJECT_CHARS: usize = 1000;
+const MAX_DRAFT_BODY_CHARS: usize = 100_000;
+/// Characters of a recipient's display name.
+const MAX_NAME_CHARS: usize = 256;
+/// Characters of an idempotency key.
+const MAX_KEY_CHARS: usize = 200;
+/// Characters of a message id taken over from the message replied to.
+const MAX_MESSAGE_ID_CHARS: usize = 256;
+/// Message ids a reply's `References` holds: the first and the newest.
+const MAX_REFERENCES: usize = 20;
+/// Drafts looked through for an earlier one of the same request: the
+/// newest.
+const DRAFTS_SEARCHED: usize = 500;
+
+/// A draft is created once per request; repeating the call returns it.
+const CREATE_DRAFT: Hints = Hints {
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    open_world: true,
+};
+
+const DELETE_DRAFT: Hints = Hints {
+    read_only: false,
+    destructive: true,
+    idempotent: false,
+    open_world: true,
+};
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "create_draft",
+            title: "Write a draft",
+            description: concat!(
+                "Write a new message, or a reply, as a draft in the account's Drafts mailbox. \
+                 Nothing is sent: a draft leaves the account only when the user sends it (or \
+                 send_draft does, with a key that may). The body is plain text; the sender is \
+                 the account's own address. Recipients are lists of {email, name}; to, cc and \
+                 bcc together hold at most 50. The subject has at most 1,000 characters, the \
+                 body at most 100,000. With reply_to_email_id the draft answers that message: \
+                 it joins its conversation, and without a subject gets \"Re: \" and the \
+                 original's; it quotes nothing and addresses nobody by itself, so name the \
+                 recipients. Repeating the same call returns the draft made the first time \
+                 (existing: true) instead of a second one. Returns the draft as get_email \
+                 does, plus existing. ",
+                untrusted!()
+            ),
+            input_schema: schema::<CreateDraftArgs>(),
+            access: Access::Read,
+            mail: MailAccess::Write,
+            send_key: false,
+            hints: CREATE_DRAFT,
+        },
+        ToolSpec {
+            name: "delete_draft",
+            title: "Delete a draft",
+            description: concat!(
+                "Delete a draft for good, by its id. Only drafts can be deleted: any other \
+                 message is refused (not_a_draft). There is no undo. Counts toward the key's \
+                 deletions per day. ",
+                untrusted!()
+            ),
+            input_schema: schema::<IdArgs>(),
+            access: Access::Read,
+            mail: MailAccess::Write,
+            send_key: true,
+            hints: DELETE_DRAFT,
+        },
+    ]
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Recipient {
+    /// The address, e.g. bob@example.com.
+    email: String,
+    /// The display name, if any.
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateDraftArgs {
+    /// Recipients (To): at least one.
+    to: Vec<Recipient>,
+    /// Recipients in copy (Cc).
+    cc: Option<Vec<Recipient>>,
+    /// Recipients in blind copy (Bcc).
+    bcc: Option<Vec<Recipient>>,
+    /// Subject, at most 1,000 characters, on one line.
+    subject: Option<String>,
+    /// The text of the message: plain text, lines ended by a line feed, at
+    /// most 100,000 characters.
+    body: String,
+    /// Id of the message this draft answers (from search_emails or
+    /// get_email).
+    reply_to_email_id: Option<String>,
+    /// Any string unique to this request; repeating a create with the same
+    /// key returns the draft created the first time.
+    idempotency_key: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    /// Id of the draft, from create_draft, search_emails or get_email.
+    id: String,
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::InvalidArgument(message.into())
+}
+
+/// Checks a draft's input against the bounds. The messages name the field
+/// and the rule, never the value.
+fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
+    let lists = [
+        ("to", Some(&a.to)),
+        ("cc", a.cc.as_ref()),
+        ("bcc", a.bcc.as_ref()),
+    ];
+    if a.to.is_empty() {
+        return Err(invalid("to needs at least one recipient"));
+    }
+    let count: usize = lists.iter().map(|(_, l)| l.map_or(0, Vec::len)).sum();
+    if count > MAX_RECIPIENTS {
+        return Err(invalid(format!(
+            "to, cc and bcc together hold at most {MAX_RECIPIENTS} recipients"
+        )));
+    }
+    for (field, list) in lists {
+        for r in list.into_iter().flatten() {
+            if !is_address(&r.email) {
+                return Err(invalid(format!(
+                    "{field}: an address needs exactly one @, no white space and at most 254 \
+                     characters"
+                )));
+            }
+            if let Some(name) = &r.name
+                && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control))
+            {
+                return Err(invalid(format!(
+                    "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
+                     characters or line breaks"
+                )));
+            }
+        }
+    }
+    if let Some(subject) = &a.subject
+        && (subject.chars().count() > MAX_SUBJECT_CHARS || subject.chars().any(char::is_control))
+    {
+        return Err(invalid(format!(
+            "subject has at most {MAX_SUBJECT_CHARS} characters and no control characters or \
+             line breaks"
+        )));
+    }
+    if a.body.chars().count() > MAX_DRAFT_BODY_CHARS {
+        return Err(invalid(format!(
+            "body has at most {MAX_DRAFT_BODY_CHARS} characters"
+        )));
+    }
+    if a.body
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(invalid(
+            "body may hold no control characters but line feeds and tabs (end lines with a \
+             line feed only)",
+        ));
+    }
+    if let Some(key) = &a.idempotency_key
+        && !(1..=MAX_KEY_CHARS).contains(&key.chars().count())
+    {
+        return Err(invalid(format!(
+            "idempotency_key has 1 to {MAX_KEY_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// A recipient list as JMAP takes it.
+fn jmap_addresses(list: Option<&Vec<Recipient>>) -> Value {
+    match list {
+        Some(l) if !l.is_empty() => l
+            .iter()
+            .map(|r| {
+                let name = r.name.as_deref().filter(|n| !n.trim().is_empty());
+                json!({"name": name, "email": r.email})
+            })
+            .collect(),
+        _ => Value::Null,
+    }
+}
+
+/// The `Message-ID` (without angle brackets) of the draft a request makes:
+/// the same for a retry of the request, so the draft itself is the marker
+/// and no header has to be added that would go out with the mail. `raw` is
+/// the request as it came in; an `idempotency_key` in it decides alone.
+fn draft_message_id(raw: &Value, from: &str) -> String {
+    let request = match raw.get("idempotency_key").and_then(Value::as_str) {
+        Some(key) => format!("key\n{key}"),
+        None => {
+            // Keys sorted, nulls dropped: how a request is written does
+            // not change which draft it means.
+            let canonical: std::collections::BTreeMap<&String, &Value> = match raw {
+                Value::Object(map) => map.iter().filter(|(_, v)| !v.is_null()).collect(),
+                _ => Default::default(),
+            };
+            format!(
+                "request\n{}",
+                serde_json::to_string(&canonical).unwrap_or_default()
+            )
+        }
+    };
+    let digest = sha2::Sha256::digest(format!("draft\n{from}\n{request}").as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let domain = from.rsplit('@').next().unwrap_or_default();
+    format!("{hex}@{domain}")
+}
+
+/// The message ids of a JMAP header value (`messageId`, `references`) that
+/// are safe to write into a new message: the message replied to was written
+/// by someone else.
+fn message_ids(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .filter(|id| {
+                    (1..=MAX_MESSAGE_ID_CHARS).contains(&id.chars().count())
+                        && !id
+                            .chars()
+                            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>'))
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `In-Reply-To` and `References` of a reply to `original` (an `Email/get`
+/// object), as RFC 5322 section 3.6.4 has it: the original's references,
+/// then its own id. Of more than `MAX_REFERENCES`, the first and the newest
+/// stay.
+fn reply_headers(original: &Value) -> (Vec<String>, Vec<String>) {
+    let in_reply_to = message_ids(&original["messageId"]);
+    let mut references: Vec<String> = Vec::new();
+    for id in message_ids(&original["references"])
+        .into_iter()
+        .chain(in_reply_to.iter().cloned())
+    {
+        if !references.contains(&id) {
+            references.push(id);
+        }
+    }
+    if references.len() > MAX_REFERENCES {
+        let newest = references.split_off(references.len() - (MAX_REFERENCES - 1));
+        references.truncate(1);
+        references.extend(newest);
+    }
+    (in_reply_to, references)
+}
+
+/// The subject of a reply to a message with this subject: `Re: ` before
+/// it, unless it has one. On one line and within the subject's bound,
+/// whatever the original holds.
+fn reply_subject(original: Option<&str>) -> String {
+    let line: String = original
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = line.trim();
+    let subject = if line.is_empty() {
+        "Re:".to_string()
+    } else if line.to_lowercase().starts_with("re:") {
+        line.to_string()
+    } else {
+        format!("Re: {line}")
+    };
+    subject.chars().take(MAX_SUBJECT_CHARS).collect()
+}
+
+/// The identity new mail is written from: the account's first one with a
+/// usable address. `(id, name, address)`.
+pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<(String, String, String)>, ToolError> {
+    let responses = jmap
+        .call(vec![(
+            "Identity/get",
+            json!({"ids": null, "properties": ["name", "email"]}),
+        )])
+        .await?;
+    Ok(list(&responses[0], "list")?
+        .iter()
+        .filter_map(|i| {
+            let id = valid_id(i["id"].as_str()?).ok()?;
+            let email = i["email"].as_str().filter(|e| is_address(e))?;
+            let name = i["name"].as_str().unwrap_or_default();
+            Some((id.to_string(), name.to_string(), email.to_string()))
+        })
+        .collect())
+}
+
+/// The id of the draft with this `Message-ID` among the newest drafts.
+async fn find_draft(
+    jmap: &Jmap,
+    drafts: &str,
+    message_id: &str,
+) -> Result<Option<String>, ToolError> {
+    // Read and compared here: a search by header goes through Stalwart's
+    // text index, which lags behind a message just stored.
+    let responses = jmap
+        .call(vec![
+            (
+                "Email/query",
+                json!({
+                    "filter": {"inMailbox": drafts},
+                    "sort": [{"property": "receivedAt", "isAscending": false}],
+                    "limit": DRAFTS_SEARCHED
+                }),
+            ),
+            (
+                "Email/get",
+                json!({
+                    "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                    "properties": ["messageId", "keywords"]
+                }),
+            ),
+        ])
+        .await?;
+    Ok(list(&responses[1], "list")?
+        .iter()
+        .find(|e| {
+            has_keyword(e, "$draft")
+                && e["messageId"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == message_id))
+        })
+        .and_then(|e| e["id"].as_str())
+        .map(str::to_string))
+}
+
+/// The id of the mailbox with this role, which every account has.
+fn mailbox_with_role<'a>(boxes: &'a Mailboxes, role: &str) -> Result<&'a str, ToolError> {
+    boxes.with_role(role).ok_or_else(|| {
+        tracing::warn!(role, "the account has no mailbox with this role");
+        ToolError::Upstream
+    })
+}
+
+pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let raw = args.clone();
+    let a: CreateDraftArgs = parse(args)?;
+    check_input(&a)?;
+    let reply_to = a.reply_to_email_id.as_deref().map(valid_id).transpose()?;
+    let jmap = ctx.jmap().await?;
+    let boxes = Mailboxes::of(ctx).await?;
+    let drafts = mailbox_with_role(&boxes, "drafts")?;
+    let (_, name, from) =
+        identities(jmap).await?.into_iter().next().ok_or_else(|| {
+            ToolError::refused("no_identity", "the account has no sender identity")
+        })?;
+
+    let mut email = json!({
+        "mailboxIds": {drafts: true},
+        "keywords": {"$draft": true, "$seen": true},
+        "from": [{"name": Some(name).filter(|n| !n.trim().is_empty()), "email": from}],
+        "to": jmap_addresses(Some(&a.to)),
+        "messageId": [draft_message_id(&raw, &from)],
+        "textBody": [{"partId": "body", "type": "text/plain"}],
+        "bodyValues": {"body": {"value": a.body}}
+    });
+    // Stalwart refuses a property that is null (`invalidProperties`).
+    for (property, list) in [("cc", a.cc.as_ref()), ("bcc", a.bcc.as_ref())] {
+        let addresses = jmap_addresses(list);
+        if !addresses.is_null() {
+            email[property] = addresses;
+        }
+    }
+    if let Some(subject) = &a.subject {
+        email["subject"] = json!(subject);
+    }
+    if let Some(id) = reply_to {
+        let responses = jmap
+            .call(vec![(
+                "Email/get",
+                json!({"ids": [id], "properties": ["messageId", "references", "subject"]}),
+            )])
+            .await?;
+        let original = list(&responses[0], "list")?
+            .first()
+            .ok_or(ToolError::NotFound)?;
+        let (in_reply_to, references) = reply_headers(original);
+        if !in_reply_to.is_empty() {
+            email["inReplyTo"] = json!(in_reply_to);
+            email["references"] = json!(references);
+        }
+        if a.subject.is_none() {
+            email["subject"] = json!(reply_subject(original["subject"].as_str()));
+        }
+    }
+
+    let message_id = email["messageId"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (id, existing) = {
+        let _one_at_a_time = ctx.draft_creation.lock().await;
+        match find_draft(jmap, drafts, &message_id).await? {
+            Some(id) => (id, true),
+            None => {
+                let responses = jmap
+                    .call(vec![("Email/set", json!({"create": {"d": email}}))])
+                    .await?;
+                match responses[0]["created"]["d"]["id"].as_str() {
+                    Some(id) => (id.to_string(), false),
+                    None => {
+                        let kind = responses[0]["notCreated"]["d"]["type"]
+                            .as_str()
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            error_type = loggable_type(kind),
+                            "Stalwart did not store the draft"
+                        );
+                        return Err(if kind == "invalidProperties" {
+                            invalid("Stalwart did not accept the draft as written")
+                        } else {
+                            ToolError::Upstream
+                        });
+                    }
+                }
+            }
+        }
+    };
+    let stored = fetch_email(ctx, valid_id(&id).map_err(|_| ToolError::Upstream)?).await?;
+    let mut out = email_result(&stored, DEFAULT_BODY_CHARS as usize, &boxes);
+    out.insert("existing".into(), json!(existing));
+    Ok(Value::Object(out))
+}
+
+pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let a: IdArgs = parse(args)?;
+    let id = valid_id(&a.id)?;
+    let jmap = ctx.jmap().await?;
+    let boxes = Mailboxes::of(ctx).await?;
+    let responses = jmap
+        .call(vec![(
+            "Email/get",
+            json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+        )])
+        .await?;
+    let email = list(&responses[0], "list")?
+        .first()
+        .ok_or(ToolError::NotFound)?;
+    if !boxes.is_draft(email) {
+        return Err(ToolError::refused(
+            "not_a_draft",
+            "only drafts can be deleted; this message is none",
+        ));
+    }
+    let responses = jmap
+        .call(vec![("Email/set", json!({"destroy": [id]}))])
+        .await?;
+    let destroyed = responses[0]["destroyed"]
+        .as_array()
+        .is_some_and(|d| d.iter().any(|d| d == id));
+    if !destroyed {
+        let kind = responses[0]["notDestroyed"][id]["type"]
+            .as_str()
+            .unwrap_or_default();
+        return Err(if kind == "notFound" {
+            ToolError::NotFound
+        } else {
+            tracing::warn!(
+                error_type = loggable_type(kind),
+                "Stalwart did not destroy the draft"
+            );
+            ToolError::Upstream
+        });
+    }
+    Ok(json!({"id": id, "deleted": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_subject_gets_one_re() {
+        assert_eq!(
+            reply_subject(Some("Airship schedule")),
+            "Re: Airship schedule"
+        );
+        for already in ["Re: Airship schedule", "RE: Airship schedule", "re:Airship"] {
+            assert_eq!(reply_subject(Some(already)), already);
+        }
+        assert_eq!(reply_subject(None), "Re:");
+        assert_eq!(reply_subject(Some("  ")), "Re:");
+    }
+
+    /// The original's subject is someone else's text: no line breaks or
+    /// control characters, and no more than a subject may hold.
+    #[test]
+    fn reply_subject_is_one_bounded_line() {
+        assert_eq!(
+            reply_subject(Some("Hello\r\nBcc: eve@example.org\u{0}")),
+            "Re: Hello  Bcc: eve@example.org"
+        );
+        let long = reply_subject(Some(&"s".repeat(5000)));
+        assert_eq!(long.chars().count(), MAX_SUBJECT_CHARS);
+        assert!(long.starts_with("Re: sss"));
+    }
+
+    #[test]
+    fn reply_headers_follow_rfc_5322() {
+        let original = json!({
+            "messageId": ["c@example.net"],
+            "references": ["a@example.net", "b@example.com"]
+        });
+        assert_eq!(
+            reply_headers(&original),
+            (
+                vec!["c@example.net".to_string()],
+                vec![
+                    "a@example.net".to_string(),
+                    "b@example.com".to_string(),
+                    "c@example.net".to_string()
+                ]
+            )
+        );
+        // No references: the original's id alone. No id: nothing.
+        let first = json!({"messageId": ["a@example.net"], "references": null});
+        assert_eq!(reply_headers(&first).1, ["a@example.net"]);
+        assert_eq!(reply_headers(&json!({})), (vec![], vec![]));
+    }
+
+    #[test]
+    fn long_reference_chains_keep_the_first_and_the_newest() {
+        let chain: Vec<String> = (0..100).map(|i| format!("m{i}@example.net")).collect();
+        let original = json!({"messageId": ["last@example.net"], "references": chain});
+        let (_, references) = reply_headers(&original);
+        assert_eq!(references.len(), MAX_REFERENCES);
+        assert_eq!(references[0], "m0@example.net");
+        assert_eq!(references[1], "m82@example.net");
+        assert_eq!(references[MAX_REFERENCES - 1], "last@example.net");
+    }
+
+    #[test]
+    fn message_ids_that_could_break_a_header_are_left_out() {
+        let ids = json!([
+            "ok@example.net",
+            "a b@example.net",
+            "x@example.net\r\nBcc: eve@example.org",
+            "<angle@example.net>",
+            "",
+            "y".repeat(MAX_MESSAGE_ID_CHARS + 1),
+            7
+        ]);
+        assert_eq!(message_ids(&ids), ["ok@example.net"]);
+    }
+
+    #[test]
+    fn message_id_is_stable_per_request_and_sender() {
+        let a = json!({"to": [{"email": "bob@example.com"}], "body": "x", "subject": null});
+        let same = json!({"body": "x", "to": [{"email": "bob@example.com"}]});
+        let other = json!({"to": [{"email": "bob@example.com"}], "body": "y"});
+        let id = draft_message_id(&a, "alice@example.com");
+        assert_eq!(id, draft_message_id(&same, "alice@example.com"));
+        assert_ne!(id, draft_message_id(&other, "alice@example.com"));
+        assert_ne!(id, draft_message_id(&a, "alice@example.org"));
+        assert!(id.ends_with("@example.com") && id.len() == 32 + "@example.com".len());
+        // A key decides alone, and is not the same as a body of that text.
+        let keyed = |body: &str| json!({"body": body, "idempotency_key": "k"});
+        assert_eq!(
+            draft_message_id(&keyed("x"), "alice@example.com"),
+            draft_message_id(&keyed("y"), "alice@example.com")
+        );
+    }
+}

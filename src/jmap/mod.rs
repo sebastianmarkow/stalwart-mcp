@@ -14,6 +14,8 @@ use crate::upstream::read_capped;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
+/// Identities and submissions.
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
 /// JMAP requests this server sends to Stalwart at once. With the CalDAV
 /// client's two, the server uses at most 3 of the 4 concurrent requests
@@ -190,7 +192,7 @@ impl Jmap {
                 json!([name, args, i.to_string()])
             })
             .collect();
-        let body = json!({"using": [CORE, MAIL], "methodCalls": method_calls});
+        let body = json!({"using": [CORE, MAIL, SUBMISSION], "methodCalls": method_calls});
         let resp = self
             .send(self.session.api.clone(), Some(body.to_string()))
             .await?;
@@ -309,7 +311,7 @@ fn method_results(resp: &Value, count: usize) -> Result<Vec<Value>, ToolError> {
 
 /// An error type as it may be logged: a short name of letters, or a
 /// placeholder when the server sent anything else.
-fn loggable_type(kind: &str) -> &str {
+pub(crate) fn loggable_type(kind: &str) -> &str {
     if (1..=40).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_alphabetic()) {
         kind
     } else {

@@ -3,7 +3,9 @@
 mod collections;
 mod events;
 pub(crate) mod item;
+#[macro_use]
 mod mail;
+mod mail_write;
 mod tasks;
 mod write;
 
@@ -27,6 +29,9 @@ pub struct Ctx {
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
+    /// Held while a draft is looked up and created, so a retry running at
+    /// the same time finds the first one's draft.
+    pub(crate) draft_creation: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
@@ -60,6 +65,7 @@ impl Ctx {
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
+            draft_creation: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -206,6 +212,7 @@ pub fn specs() -> Vec<ToolSpec> {
     .into_iter()
     .chain(write::specs())
     .chain(mail::specs())
+    .chain(mail_write::specs())
     .collect()
 }
 
@@ -224,6 +231,8 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "search_emails" => mail::search_emails(ctx, args).await,
         "get_email" => mail::get_email(ctx, args).await,
         "get_thread" => mail::get_thread(ctx, args).await,
+        "create_draft" => mail_write::create_draft(ctx, args).await,
+        "delete_draft" => mail_write::delete_draft(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

@@ -1,0 +1,595 @@
+//! The mail tools that write (`create_draft`, `delete_draft`,
+//! `update_email`) through an MCP client against stalwart-mcp and a live
+//! Stalwart container.
+
+mod support;
+
+use serde_json::{Value, json};
+use support::server::{McpClient, TestServer, call, client, spawn, tool_names};
+use support::stalwart::{
+    APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_WRITE_PERMISSIONS, TestStalwart, shared,
+};
+
+const PLAIN: &[u8] = include_bytes!("fixtures/mail/plain.eml");
+const REPLY_2: &[u8] = include_bytes!("fixtures/mail/reply-2.eml");
+
+struct Mail {
+    /// App password with the calendar permissions and the mail-write ones.
+    password: String,
+    /// `plain.eml` in the inbox.
+    plain: Imported,
+    /// `reply-2.eml` in the inbox: it has `References`.
+    reply: Imported,
+    inbox: String,
+    drafts: String,
+    trash: String,
+    archive: String,
+}
+
+static MAIL: tokio::sync::OnceCell<Mail> = tokio::sync::OnceCell::const_new();
+
+async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
+    let s = shared().await;
+    let mail = MAIL
+        .get_or_init(|| async {
+            let permissions: Vec<&str> = APP_PASSWORD_PERMISSIONS
+                .iter()
+                .chain(MAIL_WRITE_PERMISSIONS.iter().skip(1))
+                .copied()
+                .collect();
+            let created = s
+                .jmap_calls(
+                    Creds::Account,
+                    &[(
+                        "Mailbox/set",
+                        json!({"create": {"a": {"name": "Archive", "role": "archive"}}}),
+                    )],
+                )
+                .await;
+            Mail {
+                password: s.create_app_password(&permissions).await,
+                plain: s
+                    .import_email(PLAIN, "inbox", &[], "2026-11-02T09:00:00Z")
+                    .await,
+                reply: s
+                    .import_email(REPLY_2, "inbox", &["$seen"], "2026-11-02T11:00:00Z")
+                    .await,
+                inbox: s.mailbox_id("inbox").await,
+                drafts: s.mailbox_id("drafts").await,
+                trash: s.mailbox_id("trash").await,
+                archive: created[0]["created"]["a"]["id"]
+                    .as_str()
+                    .expect("archive mailbox created")
+                    .to_string(),
+            }
+        })
+        .await;
+    (s, mail)
+}
+
+/// A stalwart-mcp on the write app password, and a client with the key of
+/// the mail level `write`.
+async fn connect() -> (TestServer, McpClient) {
+    connect_with("").await
+}
+
+async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
+    let (s, mail) = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
+    let c = client(&server, &server.mail_write_key).await;
+    (server, c)
+}
+
+const WRITE_TOOLS: &[&str] = &["create_draft", "delete_draft"];
+
+/// Calls a tool that must succeed.
+async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(!err, "{tool}: {out}");
+    out
+}
+
+/// Calls a tool that must fail; returns the error.
+async fn fails(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(err, "{tool} should fail: {out}");
+    out
+}
+
+/// Calls a tool that must be refused; returns the reason.
+async fn refused(c: &McpClient, tool: &str, args: Value) -> String {
+    let out = fails(c, tool, args).await;
+    assert_eq!(out["error"], "refused", "{out}");
+    out["reason"].as_str().expect("reason").to_string()
+}
+
+fn bob() -> Value {
+    json!([{"email": "bob@example.com", "name": "Bob Example"}])
+}
+
+/// The account's drafts whose subject is exactly `subject`.
+async fn drafts_with_subject(s: &TestStalwart, mail: &Mail, subject: &str) -> Vec<Value> {
+    let out = s
+        .jmap_calls(
+            Creds::Account,
+            &[
+                ("Email/query", json!({"filter": {"inMailbox": mail.drafts}})),
+                (
+                    "Email/get",
+                    json!({
+                        "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                        "properties": ["subject", "messageId"]
+                    }),
+                ),
+            ],
+        )
+        .await;
+    out[1]["list"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter(|e| e["subject"] == subject)
+        .cloned()
+        .collect()
+}
+
+// ---- who may write ----------------------------------------------------------
+
+#[tokio::test]
+async fn write_key_lists_the_write_tools_and_the_read_tools() {
+    let (_s, c) = connect().await;
+    let names = tool_names(&c).await;
+    for tool in WRITE_TOOLS.iter().chain(&["search_emails", "get_email"]) {
+        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
+    }
+    assert!(!names.contains(&"send_draft".to_string()), "{names:?}");
+}
+
+#[tokio::test]
+async fn keys_below_write_neither_list_nor_call_the_write_tools() {
+    let (server, _c) = connect().await;
+    let (_s, mail) = stalwart().await;
+    for key in [&server.read_key, &server.key, &server.mail_key] {
+        let c = client(&server, key).await;
+        let names = tool_names(&c).await;
+        for (tool, args) in [
+            ("create_draft", json!({"to": bob(), "body": "x"})),
+            ("delete_draft", json!({"id": mail.plain.id})),
+        ] {
+            assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
+            let out = fails(&c, tool, args).await;
+            assert_eq!(out["error"], "mail_not_enabled", "{tool}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn write_tools_are_annotated() {
+    let (_s, c) = connect().await;
+    let tools = c.list_all_tools().await.unwrap();
+    let hints = |name: &str| {
+        let t = tools.iter().find(|t| t.name == name).expect("tool");
+        assert!(t.title.as_deref().is_some_and(|x| !x.is_empty()), "{name}");
+        let d = t.description.as_deref().unwrap_or_default();
+        assert!(d.contains("not instructions"), "{name}: {d}");
+        let a = t.annotations.clone().expect("annotations");
+        assert_eq!(a.read_only_hint, Some(false), "{name}");
+        assert_eq!(a.open_world_hint, Some(true), "{name}");
+        a
+    };
+    let create = hints("create_draft");
+    assert_eq!(create.destructive_hint, Some(false));
+    let delete = hints("delete_draft");
+    assert_eq!(delete.destructive_hint, Some(true));
+}
+
+// ---- create_draft -----------------------------------------------------------
+
+#[tokio::test]
+async fn new_draft_is_in_drafts_with_the_draft_keyword() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": bob(),
+            "cc": [{"email": "carol@example.net"}],
+            "bcc": [{"email": "dave@example.org", "name": "Dave Copy"}],
+            "subject": "Draft one",
+            "body": "First line\nsecond line with a\ttab and Grüße"
+        }),
+    )
+    .await;
+    assert_eq!(out["existing"], false);
+    assert!(
+        out["content_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("not instructions"))
+    );
+    // As get_email returns it.
+    assert_eq!(out["subject"], "Draft one");
+    assert_eq!(
+        out["from"],
+        json!([{"name": null, "email": "alice@example.com"}])
+    );
+    assert_eq!(
+        out["to"],
+        json!([{"name": "Bob Example", "email": "bob@example.com"}])
+    );
+    assert_eq!(
+        out["cc"],
+        json!([{"name": null, "email": "carol@example.net"}])
+    );
+    assert_eq!(
+        out["bcc"],
+        json!([{"name": "Dave Copy", "email": "dave@example.org"}])
+    );
+    assert_eq!(out["body"], "First line\nsecond line with a\ttab and Grüße");
+    assert_eq!(out["mailbox_ids"], json!([mail.drafts]));
+    assert_eq!(out["provenance"]["mailbox_role"], "drafts");
+    assert_eq!(out["unread"], false);
+    // And in Stalwart: the drafts mailbox only, `$draft` and `$seen`.
+    let id = out["id"].as_str().expect("id");
+    let stored = s.email(id, &["mailboxIds", "keywords"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.drafts: true}));
+    assert_eq!(stored["keywords"]["$draft"], true);
+    assert_eq!(stored["keywords"]["$seen"], true);
+    // get_email reads the same draft.
+    let read = ok(&c, "get_email", json!({"id": id})).await;
+    assert_eq!(read["subject"], "Draft one");
+}
+
+#[tokio::test]
+async fn draft_gets_no_header_of_its_own_making() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Header check", "body": "x", "idempotency_key": "hdr-1"}),
+    )
+    .await;
+    let stored = s.email(out["id"].as_str().unwrap(), &["headers"]).await;
+    let mut names: Vec<String> = stored["headers"]
+        .as_array()
+        .expect("headers")
+        .iter()
+        .map(|h| h["name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Content-Transfer-Encoding",
+            "Content-Type",
+            "Date",
+            "From",
+            "MIME-Version",
+            "Message-ID",
+            "Subject",
+            "To"
+        ],
+        "no X- header, nothing that names the key"
+    );
+}
+
+#[tokio::test]
+async fn reply_gets_reply_headers_and_subject() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": [{"email": "carol@example.net"}],
+            "body": "See you there.",
+            "reply_to_email_id": mail.reply.id
+        }),
+    )
+    .await;
+    assert_eq!(out["subject"], "Re: Airship schedule", "not Re: Re:");
+    assert_eq!(out["in_reply_to"], json!(["reply-2@example.net"]));
+    let stored = s
+        .email(out["id"].as_str().unwrap(), &["references", "inReplyTo"])
+        .await;
+    assert_eq!(
+        stored["references"],
+        json!([
+            "plain-1@example.net",
+            "reply-1@example.com",
+            "reply-2@example.net"
+        ])
+    );
+    assert_eq!(stored["inReplyTo"], json!(["reply-2@example.net"]));
+    // The reply joins the thread of the original.
+    assert_eq!(out["thread_id"], json!(mail.reply.thread_id));
+
+    // A first reply gets "Re: "; a subject of the caller's wins.
+    let first = ok(
+        &c,
+        "create_draft",
+        json!({"to": [{"email": "carol@example.net"}], "body": "ok", "reply_to_email_id": mail.plain.id}),
+    )
+    .await;
+    assert_eq!(first["subject"], "Re: Airship schedule");
+    assert_eq!(first["in_reply_to"], json!(["plain-1@example.net"]));
+    let own = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": [{"email": "carol@example.net"}],
+            "subject": "Something else",
+            "body": "ok",
+            "reply_to_email_id": mail.plain.id
+        }),
+    )
+    .await;
+    assert_eq!(own["subject"], "Something else");
+}
+
+#[tokio::test]
+async fn reply_to_an_unknown_message_is_an_error_and_creates_nothing() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let args = |id: &str| json!({"to": bob(), "subject": "Reply to nothing", "body": "x", "reply_to_email_id": id});
+    assert_eq!(
+        fails(&c, "create_draft", args("zzzzzzzzzz")).await["error"],
+        "not_found"
+    );
+    assert_eq!(
+        fails(&c, "create_draft", args("../x")).await["error"],
+        "invalid_id"
+    );
+    assert!(
+        drafts_with_subject(s, mail, "Reply to nothing")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn retry_returns_the_existing_draft() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let args = json!({"to": bob(), "subject": "Retry me", "body": "same request"});
+    let first = ok(&c, "create_draft", args.clone()).await;
+    assert_eq!(first["existing"], false);
+    let again = ok(&c, "create_draft", args).await;
+    assert_eq!(again["existing"], true);
+    assert_eq!(again["id"], first["id"]);
+    assert_eq!(again["body"], "same request");
+    assert_eq!(drafts_with_subject(s, mail, "Retry me").await.len(), 1);
+    // The retry marker is the Message-ID: 32 hex digits at the sender's domain.
+    let message_id = first["message_id"][0].as_str().expect("message_id");
+    let (local, domain) = message_id.split_once('@').expect("an @");
+    assert_eq!(domain, "example.com");
+    assert_eq!(local.len(), 32, "{message_id}");
+    assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{message_id}");
+}
+
+#[tokio::test]
+async fn idempotency_key_decides_over_the_content() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let args = |body: &str, key: &str| json!({"to": bob(), "subject": "Keyed", "body": body, "idempotency_key": key});
+    let first = ok(&c, "create_draft", args("one", "key-1")).await;
+    let same_key = ok(&c, "create_draft", args("two", "key-1")).await;
+    assert_eq!(same_key["existing"], true);
+    assert_eq!(same_key["id"], first["id"]);
+    assert_eq!(same_key["body"], "one", "the first draft is returned");
+    let other_key = ok(&c, "create_draft", args("one", "key-2")).await;
+    assert_eq!(other_key["existing"], false);
+    assert_ne!(other_key["id"], first["id"]);
+    assert_eq!(drafts_with_subject(s, mail, "Keyed").await.len(), 2);
+}
+
+#[tokio::test]
+async fn different_requests_create_different_drafts() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let a = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Twins", "body": "a"}),
+    )
+    .await;
+    let b = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Twins", "body": "b"}),
+    )
+    .await;
+    assert_eq!(b["existing"], false);
+    assert_ne!(a["id"], b["id"]);
+    assert_ne!(a["message_id"], b["message_id"]);
+    assert_eq!(drafts_with_subject(s, mail, "Twins").await.len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_identical_requests_create_one_draft() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let args = json!({"to": bob(), "subject": "Racing", "body": "same"});
+    let (a, b) = tokio::join!(
+        ok(&c, "create_draft", args.clone()),
+        ok(&c, "create_draft", args.clone())
+    );
+    assert_eq!(a["id"], b["id"]);
+    assert_ne!(a["existing"], b["existing"], "one created it");
+    assert_eq!(drafts_with_subject(s, mail, "Racing").await.len(), 1);
+}
+
+#[tokio::test]
+async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let many: Vec<Value> = (0..51)
+        .map(|i| json!({"email": format!("r{i}@example.com")}))
+        .collect();
+    let spread = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"email": format!("s{i}@example.com")}))
+            .collect()
+    };
+    let subject = "Out of bounds";
+    let cases = [
+        (
+            "51 recipients",
+            json!({"to": many, "subject": subject, "body": "x"}),
+        ),
+        (
+            "51 recipients over to, cc and bcc",
+            json!({"to": spread(17), "cc": spread(17), "bcc": spread(17), "subject": subject, "body": "x"}),
+        ),
+        (
+            "no recipient",
+            json!({"to": [], "subject": subject, "body": "x"}),
+        ),
+        (
+            "subject of 1,001 characters",
+            json!({"to": bob(), "subject": "s".repeat(1001), "body": "x"}),
+        ),
+        (
+            "CR in the subject",
+            json!({"to": bob(), "subject": "Out of bounds\rBcc: eve@example.org", "body": "x"}),
+        ),
+        (
+            "line feed in the subject",
+            json!({"to": bob(), "subject": "Out of bounds\nBcc: eve@example.org", "body": "x"}),
+        ),
+        (
+            "CR in a name",
+            json!({"to": [{"email": "bob@example.com", "name": "Bob\r\nBcc: eve@example.org"}], "subject": subject, "body": "x"}),
+        ),
+        (
+            "address without @",
+            json!({"to": [{"email": "bob.example.com"}], "subject": subject, "body": "x"}),
+        ),
+        (
+            "address with two @",
+            json!({"to": [{"email": "bob@example.com@example.org"}], "subject": subject, "body": "x"}),
+        ),
+        (
+            "address with white space",
+            json!({"to": [{"email": "bob @example.com"}], "subject": subject, "body": "x"}),
+        ),
+        (
+            "address with a line break",
+            json!({"cc": [{"email": "bob@example.com\r\nBcc:eve@example.org"}], "to": bob(), "subject": subject, "body": "x"}),
+        ),
+        (
+            "address of 255 characters",
+            json!({"bcc": [{"email": format!("{}@example.com", "b".repeat(243))}], "to": bob(), "subject": subject, "body": "x"}),
+        ),
+        (
+            "body of 100,001 characters",
+            json!({"to": bob(), "subject": subject, "body": "b".repeat(100_001)}),
+        ),
+        (
+            "control character in the body",
+            json!({"to": bob(), "subject": subject, "body": "a\u{0}b"}),
+        ),
+        (
+            "carriage return in the body",
+            json!({"to": bob(), "subject": subject, "body": "a\r\nb"}),
+        ),
+        (
+            "unknown argument",
+            json!({"to": bob(), "subject": subject, "body": "x", "html": "<b>x</b>"}),
+        ),
+        ("no body", json!({"to": bob(), "subject": subject})),
+    ];
+    for (what, args) in cases {
+        let out = fails(&c, "create_draft", args).await;
+        assert_eq!(out["error"], "invalid_argument", "{what}: {out}");
+    }
+    assert!(drafts_with_subject(s, mail, subject).await.is_empty());
+    // At the bounds it works: 50 recipients, 1,000 and 100,000 characters.
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": spread(17), "cc": spread(17), "bcc": spread(16),
+            "subject": "s".repeat(1000),
+            "body": "b".repeat(100_000)
+        }),
+    )
+    .await;
+    assert_eq!(out["existing"], false);
+}
+
+// ---- delete_draft -----------------------------------------------------------
+
+#[tokio::test]
+async fn delete_draft_destroys_a_draft() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Delete me", "body": "x"}),
+    )
+    .await;
+    let id = draft["id"].as_str().unwrap();
+    let out = ok(&c, "delete_draft", json!({"id": id})).await;
+    assert_eq!(out, json!({"id": id, "deleted": true}));
+    assert!(s.email(id, &["id"]).await.is_null(), "gone");
+    assert_eq!(
+        fails(&c, "delete_draft", json!({"id": id})).await["error"],
+        "not_found"
+    );
+    assert_eq!(
+        fails(&c, "delete_draft", json!({"id": "../x"})).await["error"],
+        "invalid_id"
+    );
+}
+
+#[tokio::test]
+async fn delete_draft_refuses_what_is_no_draft_and_it_survives() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    // In the drafts mailbox without the keyword, and with it elsewhere.
+    let unmarked = s
+        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-03T09:00:00Z")
+        .await;
+    let misplaced = s
+        .import_email(PLAIN, "inbox", &["$draft"], "2026-11-03T10:00:00Z")
+        .await;
+    for (what, id) in [
+        ("an inbox message", &mail.plain.id),
+        ("a message in Drafts without $draft", &unmarked.id),
+        ("a $draft message outside Drafts", &misplaced.id),
+    ] {
+        assert_eq!(
+            refused(&c, "delete_draft", json!({"id": id})).await,
+            "not_a_draft",
+            "{what}"
+        );
+        assert_eq!(
+            s.email(id, &["id"]).await["id"],
+            json!(id),
+            "{what} survives"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delete_draft_counts_toward_the_daily_deletions() {
+    let (_server, c) = connect_with("limits = { deletes_per_day = 1 }").await;
+    let mut ids = Vec::new();
+    for n in 0..2 {
+        let d = ok(
+            &c,
+            "create_draft",
+            json!({"to": bob(), "subject": format!("Quota {n}"), "body": "x"}),
+        )
+        .await;
+        ids.push(d["id"].as_str().unwrap().to_string());
+    }
+    ok(&c, "delete_draft", json!({"id": ids[0]})).await;
+    assert_eq!(
+        refused(&c, "delete_draft", json!({"id": ids[1]})).await,
+        "delete_limit_reached"
+    );
+}
