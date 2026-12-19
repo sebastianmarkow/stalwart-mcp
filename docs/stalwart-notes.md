@@ -100,12 +100,12 @@ everything outside CalDAV calendars.
   gives 403 [R]. **Every failed authentication counts toward Stalwart's ban:
   `authBanRate` 100 per day, ban period unset (until an administrator lifts
   it), for every client from that address** [R]. stalwart-mcp therefore stops
-  calling Stalwart for 15 minutes after a 401 or 403, for CalDAV and JMAP
+  calling Stalwart for 30 minutes after a 401 or 403, for CalDAV and JMAP
   alike. After the pause exactly one request is sent to find out; the others
   are refused until it has been accepted, and a rejected one starts the pause
   again [T: `tests/auth_latch.rs`]. A wrong password thus costs at most 3
   failed logins when it is first met (the requests in flight) and then one
-  per pause, 96 a day. That is under the ban rate only as long as little else
+  per pause, 48 a day. That is under the ban rate only as long as little else
   fails from the same address: each restart of stalwart-mcp forgets the pause
   and can add 3 more.
 - Stalwart's blob endpoints (`/jmap/download/…`, `/jmap/upload/…`) ignore the

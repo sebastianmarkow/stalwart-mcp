@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use crate::error::ToolError;
 
 /// How long the server stops calling Stalwart after it rejected the app
-/// password: repeated failures make Stalwart ban the server's address.
-pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(15 * 60);
+/// password: repeated failures make Stalwart ban the server's address (at
+/// 100 a day). With one probe per pause this is 48 failed logins a day.
+pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(30 * 60);
 
 /// Remembers a rejected app password, shared by the CalDAV and JMAP
 /// clients. While the pause lasts no request is sent. After it, exactly one
@@ -150,6 +151,15 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> Result<String, T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stalwart bans an address after 100 failed logins in a day. One
+    /// probe per pause, plus the three a wrong password costs when first
+    /// met, must stay at about half of that.
+    #[test]
+    fn failed_logins_per_day_stay_far_below_the_ban() {
+        let probes_per_day = 24 * 3600 / AUTH_FAILURE_PAUSE.as_secs();
+        assert_eq!(probes_per_day, 48);
+    }
 
     #[tokio::test]
     async fn response_bodies_are_capped() {

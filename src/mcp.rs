@@ -109,10 +109,12 @@ impl ServerHandler for McpHandler {
                 (c.name, c.access, c.mail)
             });
         // A known tool the key may not use is refused without running it.
-        let refused = tools::specs()
-            .iter()
-            .find(|t| t.name == request.name)
-            .and_then(|t| tools::refusal(t, access, mail));
+        let specs = tools::specs();
+        let spec = specs.iter().find(|t| t.name == request.name);
+        let refused = spec.and_then(|t| tools::refusal(t, access, mail));
+        // The name as it may be logged: the client chooses what it sends
+        // as a name, so only the name of a tool that exists is written.
+        let tool = spec.map_or("unknown", |t| t.name);
         let deleting = counts_as_delete(&request.name, request.arguments.as_ref());
         // The deletion is taken before the call and given back if it fails.
         let reserved = refused.is_none() && deleting && self.ctx.reserve_delete(&name);
@@ -130,7 +132,7 @@ impl ServerHandler for McpHandler {
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
                 Err(_) => {
-                    tracing::warn!(tool = %request.name, "tool call timed out");
+                    tracing::warn!(tool, "tool call timed out");
                     Err(ToolError::Upstream)
                 }
             }
@@ -138,7 +140,7 @@ impl ServerHandler for McpHandler {
         if reserved && out.is_err() {
             self.ctx.refund_delete(&name);
         }
-        tracing::info!(client = name, tool = %request.name, ok = out.is_ok(), "tool call");
+        tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");
         Ok(result(out))
     }
 }

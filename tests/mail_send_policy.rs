@@ -437,3 +437,20 @@ async fn lookalike_address_is_not_the_allowed_one() {
     assert_eq!(out["reason"], "unknown_sender");
     assert!(state.lock().unwrap().submissions.is_empty());
 }
+
+/// Sec2 8: a tool name is the client's text; only the names of real tools
+/// are logged.
+#[tokio::test]
+async fn unknown_tool_names_are_not_logged() {
+    let (_state, c, _server) = connect("").await;
+    let forged = "nope\n2026-12-19T00:00:00Z  INFO stalwart_mcp::mcp: forged-line \u{1b}[31mred";
+    let (err, out) = call(&c, forged, json!({})).await;
+    assert!(err, "{out}");
+    let (err, _) = call(&c, "list_events_typo", json!({})).await;
+    assert!(err);
+    let logs = captured_logs();
+    assert!(!logs.contains("forged-line"), "the name reached the log");
+    assert!(!logs.contains("list_events_typo"));
+    assert!(!logs.contains('\u{1b}'));
+    assert!(logs.contains("tool=\"unknown\""), "logged as unknown");
+}

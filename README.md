@@ -209,7 +209,7 @@ is what each key can do:
 - **Failed logins get you banned:** Stalwart bans an address after 100 failed
   logins a day, for every client behind it, until an administrator lifts it.
   After Stalwart rejects the app password (wrong or expired), stalwart-mcp
-  stops calling it for 15 minutes; fix the password and restart.
+  stops calling it for 30 minutes; fix the password and restart.
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.
