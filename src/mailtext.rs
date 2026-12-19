@@ -293,7 +293,8 @@ impl<'a> Reader<'a> {
 /// The HTML as a reader sees it, in the plain form described above: without
 /// elements that are hidden (the `hidden` attribute, an inline style that
 /// hides, see `style_hides`) or never rendered, and without comments. A
-/// hidden element that is never closed hides the rest, as in a browser.
+/// hidden element that is never closed hides the rest, as in a browser, and
+/// a hidden `body` or `html` hides everything.
 ///
 /// Not detected: text hidden by a style sheet or class, by colour, position
 /// or clipping, or by a size that is small but not zero.
@@ -326,6 +327,12 @@ fn visible_html(html: &str) -> String {
             }
             Token::Start(tag) => {
                 let name = tag.name;
+                // A browser adds the attributes of any `<body>` or `<html>`
+                // tag to the one real element, wherever the tag stands: a
+                // hidden one hides the whole document.
+                if tag.hidden && one_of(&["body", "html"], name) {
+                    return String::new();
+                }
                 if one_of(&RAW_NEVER_SHOWN, name) {
                     reader.raw(name);
                 } else if one_of(&RAW_SHOWN, name) {
@@ -1174,6 +1181,22 @@ mod tests {
             let t = text_of(page);
             assert!(!t.contains("SECRET"), "{case}: {t:?}");
             assert!(t.contains("ok"), "{case}: {t:?}");
+        }
+    }
+
+    /// A hidden `body` or `html` hides the document, wherever the tag stands:
+    /// a browser adds the attributes of a late `<body>` to the real one.
+    #[test]
+    fn a_hidden_body_hides_the_document() {
+        for page in [
+            "<body hidden>a</body>SECRET",
+            "<p>SECRET</p><body style=\"display:none\">",
+            "<p>SECRET</p><div><BODY HIDDEN></div>after",
+            "<html style=\"visibility:hidden\"><p>SECRET</p>",
+            "<p>SECRET</p><div hidden><body hidden></div>",
+            "<p>SECRET</p><table><body style=\"opacity:0\">",
+        ] {
+            assert_eq!(text_of(page), "", "{page}");
         }
     }
 
