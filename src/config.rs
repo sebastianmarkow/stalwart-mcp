@@ -64,11 +64,10 @@ impl Access {
     }
 }
 
-/// What a client's key may do with mail. Ordered: a higher level includes
-/// the lower ones.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
-)]
+/// What a client's key may do with mail. The levels are not a ladder:
+/// `Write` includes `Read`, but `Send` is limited to drafts and includes
+/// neither (`tools::refusal` decides per tool).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum MailAccess {
     /// No mail tools.
@@ -76,6 +75,10 @@ pub enum MailAccess {
     None,
     /// The read-only mail tools.
     Read,
+    /// The read tools, plus drafts and organising mail.
+    Write,
+    /// Drafts only: read, delete and send them.
+    Send,
 }
 
 impl MailAccess {
@@ -83,6 +86,8 @@ impl MailAccess {
         match self {
             MailAccess::None => "none",
             MailAccess::Read => "read",
+            MailAccess::Write => "write",
+            MailAccess::Send => "send",
         }
     }
 }
@@ -123,12 +128,56 @@ pub struct MailConfig {
     /// adds (its authserv-id, RFC 8601). Only headers with this name are
     /// believed. Default: the host of `stalwart.url`.
     pub authserv_id: String,
+    /// Who `send_draft` may send to. `None`: not configured, nothing is
+    /// sent.
+    pub send_allowed_recipients: Option<Vec<AllowedRecipient>>,
+    /// Messages `send_draft` sends per UTC day, all keys together.
+    pub send_limit_per_day: u32,
 }
+
+/// One entry of `mail.send_allowed_recipients`, in lower case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedRecipient {
+    /// `"*"`: any address.
+    Anyone,
+    /// `"*@domain"`: any address at exactly this domain.
+    Domain(String),
+    /// One address.
+    Address(String),
+}
+
+impl AllowedRecipient {
+    /// Reads an entry: `*`, `*@domain` or an address.
+    fn parse(entry: &str) -> Option<AllowedRecipient> {
+        let entry = entry.to_lowercase();
+        if entry == "*" {
+            return Some(AllowedRecipient::Anyone);
+        }
+        // Checked as an address with a stand-in for the star.
+        let (address, domain_only) = match entry.strip_prefix("*@") {
+            Some(domain) => (format!("x@{domain}"), true),
+            None => (entry.clone(), false),
+        };
+        if address.contains('*') || !crate::text::is_address(&address) {
+            return None;
+        }
+        Some(if domain_only {
+            AllowedRecipient::Domain(entry[2..].to_string())
+        } else {
+            AllowedRecipient::Address(entry)
+        })
+    }
+}
+
+pub const DEFAULT_SEND_LIMIT_PER_DAY: u32 = 20;
+pub const MAX_SEND_LIMIT_PER_DAY: u32 = 1000;
 
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawMail {
     authserv_id: Option<String>,
+    send_allowed_recipients: Option<Vec<String>>,
+    send_limit_per_day: Option<u32>,
 }
 
 /// Per-key limits and server timeouts.
@@ -362,6 +411,39 @@ impl Config {
             None => url.host_str().unwrap_or_default().to_string(),
         };
 
+        let send_allowed_recipients = raw
+            .mail
+            .send_allowed_recipients
+            .map(|entries| {
+                if entries.is_empty() {
+                    return Err(invalid(
+                        "mail.send_allowed_recipients is empty: list who may be sent to, or \
+                         leave it out to keep sending off",
+                    ));
+                }
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| {
+                        AllowedRecipient::parse(entry).ok_or_else(|| {
+                            invalid(format!(
+                                "mail.send_allowed_recipients entry {} is not an address, \
+                                 \"*@domain\" or \"*\"",
+                                i + 1
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let send_limit_per_day = raw
+            .mail
+            .send_limit_per_day
+            .unwrap_or(DEFAULT_SEND_LIMIT_PER_DAY);
+        if !(1..=MAX_SEND_LIMIT_PER_DAY).contains(&send_limit_per_day) {
+            return Err(invalid("mail.send_limit_per_day is 1 to 1000"));
+        }
+
         Ok(Config {
             listen,
             stalwart: StalwartConfig {
@@ -376,7 +458,11 @@ impl Config {
             default_event_collection: raw.default_event_collection,
             default_task_collection: raw.default_task_collection,
             limits,
-            mail: MailConfig { authserv_id },
+            mail: MailConfig {
+                authserv_id,
+                send_allowed_recipients,
+                send_limit_per_day,
+            },
             password_expires,
             warnings,
         })
@@ -631,12 +717,98 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(none.keys[0].mail, MailAccess::None);
-        assert!(MailAccess::None < MailAccess::Read);
+    }
+
+    #[test]
+    fn parses_mail_write_and_send() {
+        for (level, expected) in [("write", MailAccess::Write), ("send", MailAccess::Send)] {
+            let keys = key_with(&format!("mail = \"{level}\""));
+            let cfg = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap();
+            assert_eq!(cfg.keys[0].mail, expected);
+            assert_eq!(expected.as_str(), level);
+        }
+    }
+
+    fn with_mail(table: &str) -> Result<Config, ConfigError> {
+        load(&format!(
+            "{}\n[mail]\n{table}\n",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        ))
+    }
+
+    #[test]
+    fn sending_is_not_configured_by_default() {
+        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        assert_eq!(cfg.mail.send_allowed_recipients, None);
+        assert_eq!(cfg.mail.send_limit_per_day, 20);
+        // The [mail] table alone configures no recipients either.
+        let cfg = with_mail("authserv_id = \"mx.example.com\"").unwrap();
+        assert_eq!(cfg.mail.send_allowed_recipients, None);
+    }
+
+    #[test]
+    fn parses_send_allowed_recipients() {
+        let cfg = with_mail(
+            "send_allowed_recipients = [\"*@Example.com\", \"Friend@Example.ORG\", \"*\"]\n\
+             send_limit_per_day = 3",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.mail.send_allowed_recipients,
+            Some(vec![
+                AllowedRecipient::Domain("example.com".into()),
+                AllowedRecipient::Address("friend@example.org".into()),
+                AllowedRecipient::Anyone,
+            ])
+        );
+        assert_eq!(cfg.mail.send_limit_per_day, 3);
+    }
+
+    #[test]
+    fn rejects_malformed_allowed_recipients() {
+        for bad in [
+            "",
+            "example.com",
+            "*@",
+            "@example.com",
+            "a@",
+            "a@b@example.com",
+            "a b@example.com",
+            "*@*.example.com",
+            "a*@example.com",
+            "*@exa mple.com",
+            "**",
+            "*@example.com,bob@example.com",
+        ] {
+            let err = with_mail(&format!("send_allowed_recipients = [\"{bad}\"]"));
+            assert!(err.is_err(), "{bad:?}");
+        }
+        // An empty list would read as "configured" and allow nobody.
+        let err = with_mail("send_allowed_recipients = []").unwrap_err();
+        assert!(err.to_string().contains("send_allowed_recipients"), "{err}");
+        // The error names no entry of the list beyond the faulty one's position.
+        let err =
+            with_mail("send_allowed_recipients = [\"ok@example.com\", \"nope\"]").unwrap_err();
+        assert!(err.to_string().contains("entry 2"), "{err}");
+    }
+
+    #[test]
+    fn send_limit_per_day_is_1_to_1000() {
+        for bad in ["0", "1001"] {
+            assert!(
+                with_mail(&format!("send_limit_per_day = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        for (ok, n) in [("1", 1), ("1000", 1000)] {
+            let cfg = with_mail(&format!("send_limit_per_day = {ok}")).unwrap();
+            assert_eq!(cfg.mail.send_limit_per_day, n);
+        }
     }
 
     #[test]
     fn rejects_unknown_mail_level() {
-        for level in ["send", "write", "Read", ""] {
+        for level in ["admin", "Read", "SEND", ""] {
             let keys = key_with(&format!("mail = \"{level}\""));
             assert!(
                 load(&base("https://mail.example.com", "", &keys, "UTC")).is_err(),

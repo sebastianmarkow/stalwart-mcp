@@ -27,7 +27,8 @@ enum Command {
         /// What the key may do: read (read tools only) or write (all tools).
         #[arg(long, value_enum)]
         access: stalwart_mcp::config::Access,
-        /// What the key may do with mail: none or read. Default: none.
+        /// What the key may do with mail: none, read, write (read, drafts,
+        /// organise) or send (drafts only: read, delete, send). Default: none.
         #[arg(long, value_enum)]
         mail: Option<stalwart_mcp::config::MailAccess>,
     },

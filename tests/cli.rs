@@ -54,6 +54,21 @@ fn keygen_prints_mail_level_when_given() {
 }
 
 #[test]
+fn keygen_accepts_every_mail_level() {
+    for level in ["none", "read", "write", "send"] {
+        let text = keygen(&["--name", "m", "--access", "read", "--mail", level]);
+        assert!(text.contains(&format!("mail = \"{level}\"")), "{text}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args([
+            "keygen", "--name", "m", "--access", "read", "--mail", "admin",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "an unknown level is refused");
+}
+
+#[test]
 fn keygen_snippet_with_mail_is_a_valid_key_entry() {
     let text = keygen(&["--name", "m", "--access", "read", "--mail", "read"]);
     let snippet = &text[text.find("[[keys]]").unwrap()..];

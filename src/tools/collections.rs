@@ -19,6 +19,7 @@ pub fn spec() -> ToolSpec {
         input_schema: schema::<Args>(),
         access: crate::config::Access::Read,
         mail: crate::config::MailAccess::None,
+        send_key: false,
         hints: super::Hints::READ,
     }
 }

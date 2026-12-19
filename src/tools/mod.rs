@@ -89,8 +89,11 @@ pub struct ToolSpec {
     pub input_schema: Map<String, Value>,
     /// Calendar access level the tool needs.
     pub access: Access,
-    /// Mail level the tool needs; `None` for tools that touch no mail.
+    /// Mail level the tool belongs to; `None` for tools that touch no mail.
     pub mail: MailAccess,
+    /// Whether a key with the mail level `send` may use the tool (it is
+    /// limited to drafts then).
+    pub send_key: bool,
     pub hints: Hints,
 }
 
@@ -114,10 +117,26 @@ impl Hints {
     };
 }
 
+/// Whether a key with the mail level `mail` may use the tool. `write`
+/// includes `read`. `send` does not: such a key gets the tools marked for
+/// it and no other mail tool, so the key that can send cannot read the
+/// inbox.
+fn mail_allows(spec: &ToolSpec, mail: MailAccess) -> bool {
+    match (spec.mail, mail) {
+        (MailAccess::None, _) => true,
+        (_, MailAccess::None) => false,
+        (_, MailAccess::Send) => spec.send_key,
+        (MailAccess::Send, _) => false,
+        (MailAccess::Read, MailAccess::Read | MailAccess::Write) => true,
+        (MailAccess::Write, MailAccess::Write) => true,
+        (MailAccess::Write, MailAccess::Read) => false,
+    }
+}
+
 /// Why a key with these levels may not use the tool, if it may not: the
 /// mail level is checked first, then the calendar access level.
 pub fn refusal(spec: &ToolSpec, access: Access, mail: MailAccess) -> Option<ToolError> {
-    if mail < spec.mail {
+    if !mail_allows(spec, mail) {
         Some(ToolError::MailNotEnabled)
     } else if access != Access::Write && spec.access == Access::Write {
         Some(ToolError::ReadOnlyKey)
@@ -228,7 +247,87 @@ mod tests {
             input_schema: Map::new(),
             access,
             mail,
+            send_key: false,
             hints: Hints::READ,
+        }
+    }
+
+    /// A mail tool a `send` key may use too.
+    fn drafts_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
+        ToolSpec {
+            send_key: true,
+            ..mail_spec(name, Access::Read, mail)
+        }
+    }
+
+    /// One tool of each kind: calendar read and write, mail read and write
+    /// (each once for drafts too), and send.
+    fn levels() -> Vec<ToolSpec> {
+        vec![
+            spec("cal_r", Access::Read),
+            spec("cal_w", Access::Write),
+            mail_spec("read", Access::Read, MailAccess::Read),
+            drafts_spec("read_drafts", MailAccess::Read),
+            mail_spec("write", Access::Read, MailAccess::Write),
+            drafts_spec("write_drafts", MailAccess::Write),
+            drafts_spec("send", MailAccess::Send),
+        ]
+    }
+
+    #[test]
+    fn each_mail_level_sees_its_tools() {
+        let see = |mail| names(visible(levels(), Access::Read, mail));
+        assert_eq!(see(MailAccess::None), ["cal_r"]);
+        assert_eq!(see(MailAccess::Read), ["cal_r", "read", "read_drafts"]);
+        assert_eq!(
+            see(MailAccess::Write),
+            ["cal_r", "read", "read_drafts", "write", "write_drafts"]
+        );
+    }
+
+    /// A `send` key is not a `write` key with more: it sees the tools marked
+    /// for it and no other mail tool.
+    #[test]
+    fn send_level_sees_only_the_drafts_tools() {
+        assert_eq!(
+            names(visible(levels(), Access::Read, MailAccess::Send)),
+            ["cal_r", "read_drafts", "write_drafts", "send"]
+        );
+        let read = mail_spec("read", Access::Read, MailAccess::Read);
+        let write = mail_spec("write", Access::Read, MailAccess::Write);
+        for tool in [&read, &write] {
+            assert_eq!(
+                refusal(tool, Access::Write, MailAccess::Send),
+                Some(ToolError::MailNotEnabled),
+                "{}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_send_key_may_send() {
+        let send = drafts_spec("send", MailAccess::Send);
+        for mail in [MailAccess::None, MailAccess::Read, MailAccess::Write] {
+            assert_eq!(
+                refusal(&send, Access::Write, mail),
+                Some(ToolError::MailNotEnabled),
+                "{mail:?}"
+            );
+        }
+        assert_eq!(refusal(&send, Access::Read, MailAccess::Send), None);
+    }
+
+    /// The calendar level still counts for a key with any mail level.
+    #[test]
+    fn calendar_level_is_independent_of_the_mail_level() {
+        for mail in [MailAccess::Write, MailAccess::Send] {
+            let seen = names(visible(levels(), Access::Write, mail));
+            assert!(seen.contains(&"cal_w"), "{mail:?}: {seen:?}");
+            assert_eq!(
+                refusal(&spec("cal_w", Access::Write), Access::Read, mail),
+                Some(ToolError::ReadOnlyKey)
+            );
         }
     }
 
@@ -287,7 +386,7 @@ mod tests {
     #[test]
     fn only_mail_tools_are_open_world() {
         for s in specs() {
-            assert_eq!(s.hints.open_world, s.mail > MailAccess::None, "{}", s.name);
+            assert_eq!(s.hints.open_world, s.mail != MailAccess::None, "{}", s.name);
         }
     }
 

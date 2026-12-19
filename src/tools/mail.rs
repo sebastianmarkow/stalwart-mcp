@@ -87,6 +87,7 @@ fn spec(
         input_schema,
         access: Access::Read,
         mail: MailAccess::Read,
+        send_key: false,
         hints: MAIL_READ,
     }
 }

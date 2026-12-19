@@ -161,6 +161,7 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema::<DeleteArgs>(),
             access: Access::Write,
             mail: crate::config::MailAccess::None,
+            send_key: false,
             hints: CHANGE,
         },
         ToolSpec {
@@ -178,6 +179,7 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema::<UpdateEventArgs>(),
             access: Access::Write,
             mail: crate::config::MailAccess::None,
+            send_key: false,
             hints: CHANGE,
         },
         ToolSpec {
@@ -190,6 +192,7 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema::<UpdateTaskArgs>(),
             access: Access::Write,
             mail: crate::config::MailAccess::None,
+            send_key: false,
             hints: CHANGE,
         },
         ToolSpec {
@@ -203,6 +206,7 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema::<CreateEventArgs>(),
             access: Access::Write,
             mail: crate::config::MailAccess::None,
+            send_key: false,
             hints: CREATE,
         },
         ToolSpec {
@@ -214,6 +218,7 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema::<CreateTaskArgs>(),
             access: Access::Write,
             mail: crate::config::MailAccess::None,
+            send_key: false,
             hints: CREATE,
         },
     ]
