@@ -130,6 +130,7 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "create_task" => write::create_task(ctx, args).await,
         "update_event" => write::update_event(ctx, args).await,
         "update_task" => write::update_task(ctx, args).await,
+        "delete_item" => write::delete_item(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

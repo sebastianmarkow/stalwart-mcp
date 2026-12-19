@@ -54,6 +54,19 @@ struct UpdateEventArgs {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct DeleteArgs {
+    /// Id of an event or task.
+    id: String,
+    /// The etag from the read the deletion is based on.
+    etag: String,
+    /// Required to delete a recurring event or task: it removes every
+    /// occurrence.
+    #[serde(default)]
+    whole_series: bool,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct UpdateTaskArgs {
     /// Id from list_tasks or get_item.
     id: String,
@@ -133,6 +146,19 @@ struct CreateTaskArgs {
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
+        ToolSpec {
+            name: "delete_item",
+            title: "Delete an event or task",
+            description: "Delete an event (a recurring one with all its occurrences) or a task. \
+                This is permanent: Stalwart keeps no copy, so the result returns the deleted \
+                iCalendar text as the only way to restore it. Pass the etag from your read; a \
+                conflict means it changed since. Refused for items with attendees \
+                (has_attendees) and for recurring items without whole_series: true \
+                (recurring_series).",
+            input_schema: schema::<DeleteArgs>(),
+            access: Access::Write,
+            hints: CHANGE,
+        },
         ToolSpec {
             name: "update_event",
             title: "Change an event",
@@ -416,4 +442,42 @@ pub async fn update_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         ical_write::patch_task(text, &input, default_tz, chrono::Utc::now())
     })
     .await
+}
+
+pub async fn delete_item(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let a: DeleteArgs = parse(args)?;
+    let dav = ctx.dav().await?;
+    let href = ids::decode(dav.home(), &a.id)?;
+    if href.ends_with('/') {
+        return Err(ToolError::InvalidId);
+    }
+    let current = dav.get(&href).await?;
+    if normalised_etag(&current.etag) != normalised_etag(&a.etag) {
+        return Err(ToolError::Conflict);
+    }
+    let cal = ical::parse(&current.ical).ok_or(ToolError::Upstream)?;
+    if cal.components.iter().any(ical::has_attendees) {
+        return Err(ToolError::refused(
+            "has_attendees",
+            "this item has attendees; delete it in a calendar app so they are told about it",
+        ));
+    }
+    let recurring = cal
+        .components
+        .iter()
+        .any(|c| c.has_property(&calcard::icalendar::ICalendarProperty::Rrule));
+    if recurring && !a.whole_series {
+        return Err(ToolError::refused(
+            "recurring_series",
+            "this is a recurring item: deleting it removes every occurrence; set whole_series: true to do that",
+        ));
+    }
+    dav.delete(&href, &normalised_etag(&current.etag)).await?;
+    tracing::info!(item = %a.id, "deleted");
+    let (ical_text, warning) = super::item::raw_field(current.ical);
+    let mut out = serde_json::json!({"deleted": a.id, "ical": ical_text});
+    if let Some(w) = warning {
+        out["warnings"] = serde_json::json!([w]);
+    }
+    Ok(out)
 }

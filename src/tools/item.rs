@@ -42,7 +42,7 @@ const ITEM_DESCRIPTION_CHARS: usize = 20_000;
 
 /// The stored iCalendar text, or a warning when it would not fit in a tool
 /// result (large inline attachments).
-fn raw_field(text: String) -> (Option<String>, Option<String>) {
+pub(crate) fn raw_field(text: String) -> (Option<String>, Option<String>) {
     if text.len() > super::RESULT_BUDGET_CHARS {
         let warning = format!(
             "raw iCalendar is {} characters, too large to return",

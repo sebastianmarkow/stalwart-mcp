@@ -719,3 +719,84 @@ async fn update_task_with_event_id_is_invalid_argument() {
     assert!(err);
     assert_eq!(out["error"], "invalid_argument");
 }
+
+// ---- deletes ---------------------------------------------------------------
+
+#[tokio::test]
+async fn delete_event_returns_its_text() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, before) = stored(s, "del-one.ics", &ics("del-one", "Bye")).await;
+    let etag = etag_of(&c, &id).await;
+    let out = ok(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert_eq!(out["deleted"], id);
+    assert_eq!(
+        out["ical"].as_str().unwrap(),
+        before,
+        "the deleted text is the only undo"
+    );
+    let (err, gone) = call(&c, "get_item", json!({"id": id})).await;
+    assert!(err);
+    assert_eq!(gone["error"], "not_found");
+}
+
+#[tokio::test]
+async fn delete_with_stale_etag_is_conflict() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(s, "del-stale.ics", &ics("del-stale-tool", "v1")).await;
+    let etag = etag_of(&c, &id).await;
+    stored(s, "del-stale.ics", &ics("del-stale-tool", "v2")).await;
+    let (err, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert!(err);
+    assert_eq!(out["error"], "conflict");
+}
+
+#[tokio::test]
+async fn delete_invitation_refused() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let invite = include_str!("fixtures/event-invite.ics")
+        .replace("event-invite@example.com", "del-invite@example.com");
+    let (id, _) = stored(s, "del-invite.ics", &invite).await;
+    let etag = etag_of(&c, &id).await;
+    let (_, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert_eq!(out["reason"], "has_attendees");
+}
+
+#[tokio::test]
+async fn delete_recurring_needs_whole_series() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let series = ics("del-series", "Weekly")
+        .replace("SUMMARY:Weekly", "SUMMARY:Weekly\r\nRRULE:FREQ=WEEKLY");
+    let (id, _) = stored(s, "del-series.ics", &series).await;
+    let etag = etag_of(&c, &id).await;
+    let (_, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert_eq!(out["reason"], "recurring_series");
+    ok(
+        &c,
+        "delete_item",
+        json!({"id": id, "etag": etag, "whole_series": true}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn read_key_calling_delete_is_read_only_key() {
+    let s = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let reader = client(&server, &server.read_key).await;
+    let (err, out) = call(&reader, "delete_item", json!({"id": "x", "etag": "y"})).await;
+    assert!(err);
+    assert_eq!(out["error"], "read_only_key");
+}
+
+#[tokio::test]
+async fn delete_collection_id_is_invalid_id() {
+    let (_srv, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let (err, out) = call(&c, "delete_item", json!({"id": work, "etag": "\"1\""})).await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_id");
+}
