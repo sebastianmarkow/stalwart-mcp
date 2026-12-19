@@ -125,8 +125,20 @@ impl CalDav {
         cfg: &StalwartConfig,
         latch: std::sync::Arc<AuthLatch>,
     ) -> Result<CalDav, ToolError> {
+        // Follow redirects only within Stalwart's own origin: a redirect
+        // elsewhere would carry request bodies (calendar data) with it.
+        let origin = cfg.url.origin();
+        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || attempt.url().origin() != origin {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(redirects)
+            .https_only(cfg.url.scheme() == "https")
             .build()
             .map_err(|_| ToolError::Upstream)?;
         let mut dav = CalDav {
@@ -415,6 +427,13 @@ impl CalDav {
             return Err(ToolError::UpstreamAuth);
         }
         let url = self.base.join(path).map_err(|_| ToolError::InvalidId)?;
+        // The joined URL must be exactly the path asked for, on Stalwart's
+        // origin: no dot segments resolved, no trimmed characters, no host
+        // taken from a path.
+        if url.origin() != self.base.origin() || (path.starts_with('/') && url.path() != path) {
+            tracing::warn!("refused a request path that the URL parser would rewrite");
+            return Err(ToolError::InvalidId);
+        }
         let mut backoff = LIMIT_BACKOFF_MS.iter();
         loop {
             let (status, text, etag, retry_after) = {
@@ -449,7 +468,7 @@ impl CalDav {
                 let etag = header(reqwest::header::ETAG);
                 let retry_after =
                     header(reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
-                let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
+                let text = read_capped(resp).await?;
                 (status, text, etag, retry_after)
             };
             let wait = if is_concurrency_limit(status, &text) {
@@ -489,7 +508,10 @@ impl CalDav {
                     }
                 }
                 StatusCode::FORBIDDEN => {
-                    tracing::warn!(%status, "Stalwart refused the app password");
+                    // Counts toward Stalwart's ban like a 401 (e.g. an
+                    // allowedIps mismatch): pause too.
+                    tracing::warn!(%status, "Stalwart refused the app password; pausing calls to it");
+                    self.latch.trip();
                     Err(ToolError::UpstreamAuth)
                 }
                 StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(ToolError::NotFound),
@@ -508,6 +530,21 @@ impl CalDav {
     }
 }
 
+/// Largest response body read from Stalwart.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_capped(mut resp: reqwest::Response) -> Result<String, ToolError> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| ToolError::Upstream)? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            tracing::warn!("Stalwart response larger than the limit; refused");
+            return Err(ToolError::Upstream);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| ToolError::Upstream)
+}
+
 /// Stalwart's answer to a request over the account's concurrency limit:
 /// 400 (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
 fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
@@ -518,6 +555,14 @@ fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_bodies_are_capped() {
+        let big = reqwest::Response::from(http::Response::new("x".repeat(MAX_RESPONSE_BYTES + 1)));
+        assert_eq!(read_capped(big).await, Err(ToolError::Upstream));
+        let small = reqwest::Response::from(http::Response::new("ok".to_string()));
+        assert_eq!(read_capped(small).await.as_deref(), Ok("ok"));
+    }
 
     #[test]
     fn recognises_stalwart_concurrency_limit() {

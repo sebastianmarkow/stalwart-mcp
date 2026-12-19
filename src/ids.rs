@@ -46,8 +46,13 @@ fn check_relative(rel: &str) -> Result<(), ToolError> {
     }
 }
 
+/// A path segment as Stalwart writes hrefs: printable ASCII from the URI
+/// path set (anything else arrives percent-encoded), and not a dot segment.
+/// Whitespace is refused: the URL parser trims it, which turned `". "` into
+/// a dot segment.
 fn valid_segment(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.chars().any(char::is_control)
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "-._~%@+=,!$&'()*;:".contains(c);
+    !s.is_empty() && s.chars().all(allowed) && !s.trim_end_matches('.').is_empty()
 }
 
 #[cfg(test)]
@@ -129,5 +134,24 @@ mod tests {
             ),
             Err(ToolError::InvalidId)
         );
+    }
+    #[test]
+    fn rejects_whitespace_and_dot_tricks() {
+        for rel in [
+            "default/. ",
+            "default/.. ",
+            " default/x.ics",
+            "default/x .ics",
+            "default/x.ics ",
+            "default/\u{a0}x",
+            "default /x.ics",
+            "default/x\tics",
+        ] {
+            assert_eq!(
+                decode(HOME, &raw_id(rel)),
+                Err(ToolError::InvalidId),
+                "{rel:?}"
+            );
+        }
     }
 }

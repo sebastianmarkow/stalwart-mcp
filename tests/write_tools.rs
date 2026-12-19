@@ -901,3 +901,119 @@ async fn empty_etag_is_invalid_argument() {
         assert_eq!(out["error"], "invalid_argument", "{tool}: {out}");
     }
 }
+
+// ---- security review fixes -------------------------------------------------
+
+/// A stand-in for Stalwart: answers every request with `respond` and counts hits.
+async fn stub(
+    respond: impl Fn() -> axum::response::Response + Clone + Send + Sync + 'static,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counter = counter.clone();
+        let respond = respond.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            respond()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, hits)
+}
+
+#[tokio::test]
+async fn read_403_also_pauses_calls() {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::Ordering;
+    let (addr, hits) = stub(|| axum::http::StatusCode::FORBIDDEN.into_response()).await;
+    let server = spawn(&format!("http://{addr}"), "alice@example.com", "x", "").await;
+    let c = client(&server, &server.key).await;
+    for _ in 0..3 {
+        let (err, _) = call(&c, "list_collections", json!({})).await;
+        assert!(err);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cross_host_redirect_is_not_followed() {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::Ordering;
+    let (other, other_hits) = stub(|| axum::http::StatusCode::MULTI_STATUS.into_response()).await;
+    // Another port is another origin.
+    let target = format!("http://127.0.0.1:{}/dav/cal/", other.port());
+    let (addr, _) = stub(move || {
+        (
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            [(axum::http::header::LOCATION, target.clone())],
+        )
+            .into_response()
+    })
+    .await;
+    let server = spawn(&format!("http://{addr}"), "alice@example.com", "x", "").await;
+    let c = client(&server, &server.key).await;
+    let (err, _) = call(&c, "list_collections", json!({})).await;
+    assert!(err);
+    assert_eq!(
+        other_hits.load(Ordering::SeqCst),
+        0,
+        "redirect to another host not followed"
+    );
+}
+
+/// Weak on its own (an unreadable body fails either way); `read_capped` has
+/// the unit test that proves the limit.
+#[tokio::test]
+async fn oversized_upstream_response_is_refused() {
+    use axum::response::IntoResponse;
+    let (addr, _) = stub(|| {
+        (
+            axum::http::StatusCode::MULTI_STATUS,
+            "x".repeat(40 * 1024 * 1024),
+        )
+            .into_response()
+    })
+    .await;
+    let server = spawn(&format!("http://{addr}"), "alice@example.com", "x", "").await;
+    let c = client(&server, &server.key).await;
+    let (err, out) = call(&c, "list_collections", json!({})).await;
+    assert!(err);
+    assert_eq!(out["error"], "upstream_error");
+}
+
+#[tokio::test]
+async fn absurd_duration_event_does_not_break_list_events() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let bad = ics("absurd", "Absurd")
+        .replace("DTEND:20270401T100000Z", "DURATION:P999999999W")
+        .replace("SUMMARY:Absurd", "SUMMARY:Absurd\r\nRRULE:FREQ=DAILY");
+    stored(s, "absurd.ics", &bad).await;
+    let work = collection_id(&c, "Work").await;
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "2027-08-01", "to": "2027-08-02", "collection_ids": [work]}),
+    )
+    .await;
+    assert!(!err, "{out}");
+}
+
+#[tokio::test]
+async fn dot_segment_with_space_is_invalid_id() {
+    use base64::Engine;
+    let (_srv, c) = connect().await;
+    for rel in ["work/. ", "work/.. "] {
+        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rel);
+        let (err, out) = call(&c, "get_item", json!({"id": id})).await;
+        assert!(err);
+        assert_eq!(out["error"], "invalid_id", "{rel:?}");
+    }
+}
