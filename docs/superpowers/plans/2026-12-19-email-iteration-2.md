@@ -29,7 +29,7 @@
 
 ### Task 1: Mail levels `write` and `send`; config `[mail]`
 
-- `MailAccess { None, Read, Write, Send }` (ordered); keygen `--mail` accepts all four.
+- `MailAccess { None, Read, Write, Send }`; keygen `--mail` accepts all four. `Send` is **not** above `Write`: a `send` key sees `search_emails` and `get_email` limited to drafts, `delete_draft` and `send_draft`, and nothing else of mail (spec: trifecta split). `tools::refusal` encodes this per tool.
 - Config `[mail] send_allowed_recipients: Option<Vec<String>>` (validated: exact address or `*@domain` or `*`), `send_limit_per_day: u32` (default 20, 1..=1000).
 - Tests: config parsing and validation; visibility per level with synthetic specs; keygen.
 
@@ -54,7 +54,7 @@
 
 - Checks in the spec's order; then `EmailSubmission/set` with `onSuccessUpdateEmail` (drafts → sent, `$draft` removed).
 - In-memory counter per UTC day in `Ctx`.
-- Tests: send to bob (allowlist `*@example.com`) → bob's inbox has it within 5 s and the draft moved to sent; recipient outside allowlist (in `to`, in `bcc`) refused and bob gets nothing; no allowlist → `send_not_configured`; cap 1 → second send `send_limit_reached`; non-draft refused; `mail = "write"` key → `mail_not_enabled`.
+- Tests: a `send` key does not list `list_mailboxes`, `get_thread`, `create_draft`, `update_email`; its `search_emails` returns only drafts; its `get_email` on an inbox message is `refused` (`not_a_draft`); send to bob (allowlist `*@example.com`) → bob's inbox has it within 5 s and the draft moved to sent; recipient outside allowlist (in `to`, in `bcc`) refused and bob gets nothing; no allowlist → `send_not_configured`; cap 1 → second send `send_limit_reached`; non-draft refused; `mail = "write"` key → `mail_not_enabled`.
 
 ### Task 6: Log check, notes, iteration check
 

@@ -14,13 +14,23 @@ the server.
 
 ## Mail levels per key
 
-`mail = "none" | "read" | "write" | "send"` (ordered; default `none`).
+`mail = "none" | "read" | "write" | "send"` (default `none`).
 
-| Level | Tools added |
+| Level | Tools |
 | --- | --- |
-| `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` (read path) |
-| `write` | `create_draft`, `delete_draft`, `update_email` |
-| `send` | `send_draft` |
+| `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
+| `write` | the `read` tools, plus `create_draft`, `delete_draft`, `update_email` |
+| `send` | **drafts only:** `search_emails` and `get_email` restricted to the drafts mailbox, `delete_draft`, `send_draft` |
+
+**`send` does not include reading the inbox** (decided 2026-12-19 after the
+prompt-injection research: the "lethal trifecta" of private data, untrusted
+content and an outbound channel in one agent is the attack every source names;
+the only reliable control is not combining them). The workflow is two keys:
+an agent with a `write` key reads mail and prepares drafts; the user, or an
+agent in a separate session with a `send` key, reviews drafts and sends them.
+In claude.ai that means two connectors, used in different chats. A `send` key
+asking for a non-draft gets `refused` (`not_a_draft`); its `search_emails`
+always searches the drafts mailbox.
 
 ## Tools
 
@@ -54,7 +64,8 @@ the server.
      `From`; on success the email moves to the sent mailbox and loses
      `$draft`.
   7. One audit log line: client, draft id, submission id, recipient count.
-     No addresses or subjects.
+     No addresses or subjects. Refusals for the allowlist or the daily cap log
+     a WARN line (client, reason, count) so an operator sees attempts.
   - Annotations: destructive, not idempotent, open world. The description
     tells the agent to show the user the draft and get an explicit yes first.
     The README tells users to set this tool to "ask every time" in their
