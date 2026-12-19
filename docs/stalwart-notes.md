@@ -253,8 +253,9 @@ without `Email/import` or `Email/set`.
   `htmlBody` (and every plain part in `textBody`) [T]; a mail client shows
   the last alternative it can (RFC 2046), so stalwart-mcp reads the
   `bodyStructure` and keeps, within one `multipart/alternative`, only the
-  last branch of the kind in use. Parts outside an alternative are all read. Before a draft is sent, both sides are checked for invisible
-  characters, though only the HTML side can be reviewed [T]. Stalwart turns HTML
+  last branch of the kind in use. Parts outside an alternative are all read. A draft
+  that is not one plain text part (a second version, HTML, an attachment)
+  is not sent at all (`not_plain_text`) [T]. Stalwart turns HTML
   into text only for `preview` (at most 256 characters), and that preview
   includes text hidden with CSS (`display:none`) [O]. stalwart-mcp therefore
   does not pass that preview on: `search_emails` fetches the first 32,768

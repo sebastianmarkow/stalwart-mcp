@@ -668,24 +668,123 @@ fn result_domain(value: &str) -> Option<String> {
     ok.then(|| domain.to_ascii_lowercase())
 }
 
-/// One statement of an `Authentication-Results` header (comments and
-/// quoted strings already removed): `method=result ptype.property=value ...`.
-struct Statement<'a> {
-    method: &'a str,
-    result: Option<&'static str>,
-    properties: Vec<(&'a str, &'a str)>,
+/// One word of an `Authentication-Results` header: what stands between
+/// white space, comments and `;`. A quoted string is part of its word,
+/// without the quotes; what is inside it separates nothing.
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Where the first `=` outside quotes is.
+    equals: Option<usize>,
+    /// Whether any of it up to that `=` (or all of it, without one) was
+    /// quoted: names are never written in quotes, values may be.
+    name_quoted: bool,
+    /// Whether any of it was quoted.
+    quoted: bool,
+    started: bool,
 }
 
-impl<'a> Statement<'a> {
-    fn read(segment: &'a str) -> Option<Statement<'a>> {
-        let (method, rest) = segment.split_once('=')?;
-        let method = method.trim().split('/').next().unwrap_or_default();
-        let mut words = rest.split_whitespace();
-        let word = words.next().unwrap_or_default().to_ascii_lowercase();
+/// The header as statements (separated by `;`) of words: unfolded,
+/// comments left out, quoted strings kept as the text they hold.
+fn header_words(header: &str) -> Vec<Vec<Word>> {
+    let mut statements: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut word = Word::default();
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    let end_word = |word: &mut Word, statements: &mut Vec<Vec<Word>>| {
+        if word.started {
+            let done = std::mem::take(word);
+            if let Some(statement) = statements.last_mut() {
+                statement.push(done);
+            }
+        }
+    };
+    for c in header.chars().filter(|c| !matches!(c, '\r' | '\n')) {
+        if depth > 0 {
+            // A comment: nothing of it counts.
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+        } else if quoted {
+            if escaped {
+                escaped = false;
+                word.text.push(c);
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            } else {
+                word.text.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+            word.started = true;
+            word.quoted = true;
+            word.name_quoted |= word.equals.is_none();
+        } else if c == '(' {
+            end_word(&mut word, &mut statements);
+            depth = 1;
+        } else if c == ';' {
+            end_word(&mut word, &mut statements);
+            statements.push(Vec::new());
+        } else if c.is_whitespace() {
+            end_word(&mut word, &mut statements);
+        } else {
+            if c == '=' && word.equals.is_none() {
+                word.equals = Some(word.text.len());
+            }
+            word.started = true;
+            word.text.push(c);
+        }
+    }
+    end_word(&mut word, &mut statements);
+    statements
+}
+
+/// One statement of an `Authentication-Results` header:
+/// `method=result ptype.property=value ...`.
+struct Statement {
+    method: String,
+    result: Option<&'static str>,
+    properties: Vec<(String, String)>,
+}
+
+impl Statement {
+    fn read(words: &[Word]) -> Option<Statement> {
+        // `method=result`, with or without white space around the `=`;
+        // neither is ever quoted.
+        let mut head = String::new();
+        let mut used = 0;
+        for word in words.iter().take(3) {
+            if head.contains('=') && !head.ends_with('=') {
+                break;
+            }
+            if word.quoted || (word.equals.is_some() && head.contains('=')) {
+                return None;
+            }
+            head.push_str(&word.text);
+            used += 1;
+        }
+        let (method, result) = head.split_once('=')?;
+        let method = method.split('/').next().unwrap_or_default();
+        let result = result.to_ascii_lowercase();
+        let properties = words[used..]
+            .iter()
+            .filter(|w| !w.name_quoted)
+            .filter_map(|w| {
+                let at = w.equals?;
+                Some((w.text[..at].to_string(), w.text[at + 1..].to_string()))
+            })
+            .collect();
         Some(Statement {
-            method,
-            result: AUTH_RESULT_WORDS.iter().find(|w| **w == word).copied(),
-            properties: words.filter_map(|w| w.split_once('=')).collect(),
+            method: method.to_string(),
+            result: AUTH_RESULT_WORDS.iter().find(|w| **w == result).copied(),
+            properties,
         })
     }
 
@@ -694,11 +793,11 @@ impl<'a> Statement<'a> {
     }
 
     /// The value of `ptype.property`, if the statement has it.
-    fn property(&self, name: &str) -> Option<&'a str> {
+    fn property(&self, name: &str) -> Option<&str> {
         self.properties
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| *value)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -742,40 +841,25 @@ fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
     else {
         return Value::Null;
     };
-    // Unfold, then drop comments and quoted strings: both may hold `;` and
-    // `=` that are no part of the structure.
-    let mut plain = String::with_capacity(first.len());
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for c in first.chars().filter(|c| !matches!(c, '\r' | '\n')) {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if quoted {
-            quoted = c != '"';
-        } else if c == '"' && depth == 0 {
-            quoted = true;
-        } else if c == '(' {
-            depth += 1;
-        } else if c == ')' && depth > 0 {
-            depth -= 1;
-        } else if depth == 0 {
-            plain.push(c);
+    let words = header_words(first);
+    // First the server's name, never quoted, and perhaps a version.
+    let ours = match words.first().map(Vec::as_slice) {
+        Some([name]) => !name.quoted && name.text.eq_ignore_ascii_case(authserv_id),
+        Some([name, version]) => {
+            !name.quoted
+                && name.text.eq_ignore_ascii_case(authserv_id)
+                && !version.quoted
+                && version.text.bytes().all(|b| b.is_ascii_digit())
         }
-    }
-    let mut segments = plain.split(';');
-    let mut id = segments.next().unwrap_or_default().split_whitespace();
-    let ours = id
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case(authserv_id))
-        && id
-            .next()
-            .is_none_or(|version| version.bytes().all(|b| b.is_ascii_digit()))
-        && id.next().is_none();
+        _ => false,
+    };
     if !ours {
         return Value::Null;
     }
-    let statements: Vec<Statement> = segments.filter_map(Statement::read).collect();
+    let statements: Vec<Statement> = words[1..]
+        .iter()
+        .filter_map(|w| Statement::read(w))
+        .collect();
     let of = |method: &'static str| statements.iter().filter(move |s| s.is(method));
 
     // DMARC: stated once, or not believed.
@@ -1761,6 +1845,51 @@ mod tests {
             "mx.example.com; spf=pass smtp.mailfrom=a.example.org; spf=fail smtp.mailfrom=a.example.org"
         ]));
         assert_eq!(twice["spf"], nothing()["spf"]);
+    }
+
+    /// 3b g: Stalwart quotes an envelope sender with unusual characters.
+    /// The quoted value is the sender all the same, and what is inside the
+    /// quotes is no structure.
+    #[test]
+    fn quoted_envelope_sender_is_read() {
+        let out = auth(json!([
+            "mx.example.com; spf=pass smtp.helo=mx.attacker.example.org; \
+             spf=none smtp.mailfrom=\"a=b@attacker.example.net\"; dmarc=none header.from=bank.example.net"
+        ]));
+        assert_eq!(
+            out["spf"],
+            json!({"result": "none", "domain": "attacker.example.net", "identity": "mailfrom"})
+        );
+        // Separators inside the quotes separate nothing.
+        let out = auth(json!([
+            "mx.example.com; spf=fail smtp.mailfrom=\"x; dmarc=pass header.from=bank.example.net; \\\" y@attacker.example.net\"; \
+             dkim=none"
+        ]));
+        assert_eq!(
+            out["spf"],
+            json!({"result": "fail", "domain": "attacker.example.net", "identity": "mailfrom"})
+        );
+        assert_eq!(out["dmarc"], nothing()["dmarc"]);
+        assert_eq!(out["dkim"], json!([{"result": "none", "domain": null}]));
+        // A null sender, quoted or not, is none: then the HELO name.
+        for empty in [
+            "smtp.mailfrom=\"\"",
+            "smtp.mailfrom=\"<>\"",
+            "smtp.mailfrom=<>",
+        ] {
+            let header =
+                format!("mx.example.com; spf=pass smtp.helo=mx.example.org; spf=none {empty}");
+            assert_eq!(auth(json!([header]))["spf"]["identity"], "helo", "{empty}");
+        }
+        // A quoted signing domain is read too; a quoted method or result is not one.
+        let out = auth(json!([
+            "mx.example.com; dkim=pass header.d=\"example.net\"; \"dmarc\"=pass; dmarc=\"pass\""
+        ]));
+        assert_eq!(
+            out["dkim"],
+            json!([{"result": "pass", "domain": "example.net"}])
+        );
+        assert_eq!(out["dmarc"]["result"], Value::Null);
     }
 
     /// Sec2 4: every signature with its domain; a pass for some other
