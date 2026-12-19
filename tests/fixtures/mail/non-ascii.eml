@@ -1,0 +1,10 @@
+From: =?UTF-8?Q?J=C3=B6rg_M=C3=BCller?= <joerg@example.net>
+To: Alice Example <alice@example.com>
+Subject: =?UTF-8?B?R3LDvMOfZSBhdXMgWsO8cmljaA==?=
+Date: Mon, 02 Nov 2026 15:00:00 +0000
+Message-ID: <non-ascii-1@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Übermorgen fliegt der Flamingo über die Brücke. 日本語も。
