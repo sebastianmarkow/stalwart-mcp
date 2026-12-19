@@ -167,6 +167,7 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "delete_item" => write::delete_item(ctx, args).await,
         "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
         "search_emails" => mail::search_emails(ctx, args).await,
+        "get_email" => mail::get_email(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),

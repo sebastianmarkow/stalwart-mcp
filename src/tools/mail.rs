@@ -3,11 +3,12 @@
 
 use serde_json::{Value, json};
 
-use super::{Ctx, Hints, ToolSpec, fit, parse, schema};
+use super::{Ctx, Hints, RESULT_BUDGET_CHARS, ToolSpec, fit, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::ical;
 use crate::jmap::valid_id;
+use crate::mailtext;
 
 /// Sits next to mail content in every result that carries any.
 pub(crate) const CONTENT_WARNING: &str = "Subjects, bodies, previews, names, addresses and \
@@ -20,6 +21,25 @@ pub const MAX_SEARCH_LIMIT: u32 = 100;
 
 /// Recipients shown per message in a search result.
 const SEARCH_TO_MAX: usize = 10;
+
+pub const DEFAULT_BODY_CHARS: u32 = 20_000;
+pub const MAX_BODY_CHARS: u32 = 80_000;
+
+/// Bytes of one body part asked of Stalwart. An HTML part has to be
+/// converted before it can be cut, so the cut to characters happens here.
+const MAX_BODY_VALUE_BYTES: u32 = 1_000_000;
+
+/// Entries of one address list, and attachments, shown by get_email.
+const ADDRESS_MAX: usize = 50;
+/// Message ids shown per header (`message_id`, `in_reply_to`).
+const MESSAGE_ID_MAX: usize = 10;
+/// Characters of a name, address, message id or attachment name.
+const HEADER_CHARS: usize = 256;
+/// Characters of a subject.
+const SUBJECT_CHARS: usize = 1000;
+/// Kept free of the result budget for the fields a tool adds around a
+/// rendered message.
+const BUDGET_RESERVE: usize = 1000;
 
 /// Part of every mail tool's description.
 macro_rules! untrusted {
@@ -71,6 +91,22 @@ pub fn specs() -> Vec<ToolSpec> {
                 untrusted!()
             ),
             schema::<SearchArgs>(),
+        ),
+        spec(
+            "get_email",
+            "Read a message",
+            concat!(
+                "Read one message by its id (from search_emails or get_thread): sender, \
+                 recipients (each list shows at most 50), subject, dates, unread and flagged, \
+                 the body as plain text, and the name, type and size of each attachment \
+                 (attachment content cannot be read). body_source says where the text comes \
+                 from: \"plain\" (the message's own text part), \"html\" (an HTML-only message \
+                 reduced to text: no markup, link targets are lost, and text a mail program \
+                 would hide is included) or \"none\". When body_truncated is true the body was \
+                 longer than max_body_chars. ",
+                untrusted!()
+            ),
+            schema::<GetEmailArgs>(),
         ),
     ]
 }
@@ -240,7 +276,29 @@ fn addresses(list: &Value, max: usize) -> Value {
         .map(|l| {
             l.iter()
                 .take(max)
-                .map(|a| json!({"name": a["name"], "email": a["email"]}))
+                .map(|a| json!({"name": capped(&a["name"], HEADER_CHARS), "email": capped(&a["email"], HEADER_CHARS)}))
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(out)
+}
+
+/// A string value cut to `max` characters; anything else as it is.
+fn capped(v: &Value, max: usize) -> Value {
+    match v.as_str() {
+        Some(text) => Value::String(ical::cut(text, max)),
+        None => v.clone(),
+    }
+}
+
+/// A list of strings (message ids), cut in number and length.
+fn capped_list(v: &Value, max_entries: usize, max_chars: usize) -> Value {
+    let out: Vec<Value> = v
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .take(max_entries)
+                .map(|x| capped(x, max_chars))
                 .collect()
         })
         .unwrap_or_default();
@@ -341,6 +399,145 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         "truncated": truncated,
         "content_warning": CONTENT_WARNING,
     }))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetEmailArgs {
+    /// Id of the message, from search_emails or get_thread.
+    id: String,
+    /// Most characters of body text to return (default 20000, at most 80000).
+    max_body_chars: Option<u32>,
+}
+
+fn body_limit(arg: Option<u32>) -> Result<usize, ToolError> {
+    let limit = arg.unwrap_or(DEFAULT_BODY_CHARS);
+    if limit > MAX_BODY_CHARS {
+        return Err(ToolError::InvalidArgument(format!(
+            "max_body_chars must be at most {MAX_BODY_CHARS}"
+        )));
+    }
+    Ok(limit as usize)
+}
+
+/// Arguments of the `Email/get` that reads whole messages; `ids` is a list
+/// of ids, or a back-reference under the key `#ids`.
+fn email_get(ids_key: &str, ids: Value) -> Value {
+    json!({
+        ids_key: ids,
+        "properties": [
+            "id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "from", "to",
+            "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody",
+            "bodyValues", "attachments"
+        ],
+        "bodyProperties": ["partId", "type", "name", "size"],
+        "fetchTextBodyValues": true,
+        "maxBodyValueBytes": MAX_BODY_VALUE_BYTES
+    })
+}
+
+/// One message as the tools return it, from an `Email/get` object. The body
+/// is cut to `max_body_chars` characters, the address lists and attachments
+/// to `list_max` entries. Blob ids are not passed on.
+fn email_json_with(e: &Value, max_body_chars: usize, list_max: usize) -> Value {
+    let parts: Vec<mailtext::Part> = e["textBody"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| {
+                    let value = &e["bodyValues"][p["partId"].as_str()?];
+                    Some(mailtext::Part {
+                        content_type: p["type"].as_str().unwrap_or("text/plain"),
+                        value: value["value"].as_str()?,
+                        truncated: value["isTruncated"] == true,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = mailtext::body(&parts, max_body_chars);
+    let attachments: Vec<Value> = e["attachments"]
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .take(list_max)
+                .map(|a| {
+                    json!({
+                        "name": capped(&a["name"], HEADER_CHARS),
+                        "type": capped(&a["type"], HEADER_CHARS),
+                        "size": a["size"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "id": e["id"],
+        "thread_id": e["threadId"],
+        "mailbox_ids": mailbox_ids(e),
+        "message_id": capped_list(&e["messageId"], MESSAGE_ID_MAX, HEADER_CHARS),
+        "in_reply_to": capped_list(&e["inReplyTo"], MESSAGE_ID_MAX, HEADER_CHARS),
+        "from": addresses(&e["from"], list_max),
+        "to": addresses(&e["to"], list_max),
+        "cc": addresses(&e["cc"], list_max),
+        "bcc": addresses(&e["bcc"], list_max),
+        "reply_to": addresses(&e["replyTo"], list_max),
+        "subject": capped(&e["subject"], SUBJECT_CHARS),
+        "sent_at": e["sentAt"],
+        "received_at": e["receivedAt"],
+        "unread": !has_keyword(e, "$seen"),
+        "flagged": has_keyword(e, "$flagged"),
+        "size": e["size"],
+        "body": body.text,
+        "body_source": body.source,
+        "body_truncated": body.truncated,
+        "attachments": attachments,
+    })
+}
+
+/// As `email_json`, but never larger than the result budget once written
+/// as JSON (quotes, line breaks and control characters take more than one
+/// character there): the body is cut further first, then the lists.
+fn email_within_budget(e: &Value, max_body_chars: usize) -> Value {
+    let budget = RESULT_BUDGET_CHARS - BUDGET_RESERVE;
+    let mut body_chars = max_body_chars;
+    let mut list_max = ADDRESS_MAX;
+    loop {
+        let out = email_json_with(e, body_chars, list_max);
+        let size = out.to_string().chars().count();
+        if size <= budget {
+            return out;
+        }
+        let kept = out["body"].as_str().map_or(0, |b| b.chars().count());
+        if kept > 0 {
+            // Shrink the body in proportion to the room it has; where its
+            // escapes sit unevenly, another round follows.
+            let body_size = out["body"].to_string().chars().count();
+            let room = budget.saturating_sub(size - body_size);
+            body_chars = (kept * room / body_size).min(kept - 1);
+        } else if list_max > 1 {
+            list_max = if list_max > 10 { 10 } else { 1 };
+        } else {
+            return out;
+        }
+    }
+}
+
+pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let args: GetEmailArgs = parse(args)?;
+    let id = valid_id(&args.id)?;
+    let max_body_chars = body_limit(args.max_body_chars)?;
+    let jmap = ctx.jmap().await?;
+    let responses = jmap
+        .call(vec![("Email/get", email_get("ids", json!([id])))])
+        .await?;
+    let email = list(&responses[0], "list")?
+        .first()
+        .ok_or(ToolError::NotFound)?;
+    let mut out = email_within_budget(email, max_body_chars);
+    out["content_warning"] = json!(CONTENT_WARNING);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -455,6 +652,176 @@ mod tests {
             ])
         );
         assert_eq!(addresses(&Value::Null, 10), json!([]));
+    }
+
+    fn email_json(e: &Value, max_body_chars: usize) -> Value {
+        email_json_with(e, max_body_chars, ADDRESS_MAX)
+    }
+
+    /// An `Email/get` object as Stalwart returns it for `get_email`.
+    fn jmap_email(body: &str) -> Value {
+        json!({
+            "id": "e1",
+            "threadId": "t1",
+            "mailboxIds": {"a": true},
+            "keywords": {"$seen": true},
+            "messageId": ["m1@example.net"],
+            "inReplyTo": null,
+            "from": [{"name": "Carol", "email": "carol@example.net"}],
+            "to": [{"name": null, "email": "alice@example.com"}],
+            "cc": null,
+            "bcc": null,
+            "replyTo": null,
+            "subject": "Hello",
+            "sentAt": "2026-11-02T10:00:00+01:00",
+            "receivedAt": "2026-11-02T09:00:05Z",
+            "size": 1234,
+            "textBody": [{"partId": "1", "type": "text/plain", "name": null, "size": 5}],
+            "bodyValues": {"1": {"value": body, "isTruncated": false}},
+            "attachments": [
+                {"partId": "2", "blobId": "blob-secret", "type": "application/pdf",
+                 "name": "report.pdf", "size": 77}
+            ]
+        })
+    }
+
+    #[test]
+    fn email_is_rendered_with_the_documented_fields() {
+        let out = email_json(&jmap_email("Hi there"), 100);
+        assert_eq!(
+            out,
+            json!({
+                "id": "e1",
+                "thread_id": "t1",
+                "mailbox_ids": ["a"],
+                "message_id": ["m1@example.net"],
+                "in_reply_to": [],
+                "from": [{"name": "Carol", "email": "carol@example.net"}],
+                "to": [{"name": null, "email": "alice@example.com"}],
+                "cc": [],
+                "bcc": [],
+                "reply_to": [],
+                "subject": "Hello",
+                "sent_at": "2026-11-02T10:00:00+01:00",
+                "received_at": "2026-11-02T09:00:05Z",
+                "unread": false,
+                "flagged": false,
+                "size": 1234,
+                "body": "Hi there",
+                "body_source": "plain",
+                "body_truncated": false,
+                "attachments": [{"name": "report.pdf", "type": "application/pdf", "size": 77}]
+            })
+        );
+        assert!(!out.to_string().contains("blob"));
+    }
+
+    #[test]
+    fn body_is_cut_and_stalwarts_own_cut_counts() {
+        let cut = email_json(&jmap_email("abcdef"), 3);
+        assert_eq!(cut["body"], "abc");
+        assert_eq!(cut["body_truncated"], true);
+        let mut arrived_cut = jmap_email("abc");
+        arrived_cut["bodyValues"]["1"]["isTruncated"] = json!(true);
+        assert_eq!(email_json(&arrived_cut, 100)["body_truncated"], true);
+    }
+
+    #[test]
+    fn html_part_is_converted_and_parts_without_value_are_skipped() {
+        let mut e = jmap_email("<p>Hello <b>there</b></p><script>x()</script>");
+        e["textBody"] = json!([
+            {"partId": "1", "type": "text/html"},
+            {"partId": "9", "type": "image/png"}
+        ]);
+        let out = email_json(&e, 100);
+        assert_eq!(out["body"], "Hello there");
+        assert_eq!(out["body_source"], "html");
+        let mut none = jmap_email("");
+        none["textBody"] = json!([]);
+        none["bodyValues"] = json!({});
+        let out = email_json(&none, 100);
+        assert_eq!(out["body"], "");
+        assert_eq!(out["body_source"], "none");
+        assert_eq!(out["body_truncated"], false);
+    }
+
+    #[test]
+    fn long_lists_and_header_strings_are_cut() {
+        let mut e = jmap_email("x");
+        let many: Vec<Value> = (0..80)
+            .map(|i| json!({"name": "n", "email": format!("u{i}@example.org")}))
+            .collect();
+        for field in ["from", "to", "cc", "bcc", "replyTo"] {
+            e[field] = json!(many);
+        }
+        e["attachments"] = (0..80)
+            .map(|i| json!({"name": format!("f{i}.txt"), "type": "text/plain", "size": i}))
+            .collect();
+        e["subject"] = json!("s".repeat(5000));
+        e["to"][0]["name"] = json!("n".repeat(5000));
+        e["messageId"] = json!(vec!["m".repeat(5000); 30]);
+        let out = email_json(&e, 100);
+        for field in ["from", "to", "cc", "bcc", "reply_to", "attachments"] {
+            assert_eq!(out[field].as_array().unwrap().len(), 50, "{field}");
+        }
+        assert!(out["subject"].as_str().unwrap().chars().count() <= 1001);
+        assert!(out["to"][0]["name"].as_str().unwrap().chars().count() <= 257);
+        let ids = out["message_id"].as_array().unwrap();
+        assert_eq!(ids.len(), 10);
+        assert!(ids[0].as_str().unwrap().chars().count() <= 257);
+    }
+
+    fn chars(v: &Value) -> usize {
+        v.to_string().chars().count()
+    }
+
+    #[test]
+    fn result_stays_within_budget_when_the_body_needs_escaping() {
+        // 80,000 quotes are 160,000 characters once written as JSON.
+        let e = jmap_email(&"\"".repeat(80_000));
+        let out = email_within_budget(&e, 80_000);
+        assert!(
+            chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
+            "{}",
+            chars(&out)
+        );
+        assert_eq!(out["body_truncated"], true);
+        let kept = out["body"].as_str().unwrap().len();
+        assert!(kept > 40_000 && kept < 50_000, "{kept}");
+        // A body that fits is left alone.
+        let fits = email_within_budget(&jmap_email(&"a".repeat(80_000)), 80_000);
+        assert_eq!(fits["body"].as_str().unwrap().len(), 80_000);
+        assert_eq!(fits["body_truncated"], false);
+    }
+
+    #[test]
+    fn result_stays_within_budget_with_oversized_headers() {
+        let mut e = jmap_email(&"a".repeat(80_000));
+        let many: Vec<Value> = (0..50)
+            .map(|_| json!({"name": "\"".repeat(256), "email": "\\".repeat(256)}))
+            .collect();
+        for field in ["from", "to", "cc", "bcc", "replyTo"] {
+            e[field] = json!(many);
+        }
+        let out = email_within_budget(&e, 80_000);
+        assert!(
+            chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
+            "{}",
+            chars(&out)
+        );
+        assert_eq!(out["body_truncated"], true);
+    }
+
+    #[test]
+    fn body_limit_bounds() {
+        let limit = |v: Value| body_limit(v.as_u64().map(|n| n as u32));
+        assert_eq!(limit(Value::Null), Ok(20_000));
+        assert_eq!(limit(json!(0)), Ok(0));
+        assert_eq!(limit(json!(80_000)), Ok(80_000));
+        assert!(matches!(
+            limit(json!(80_001)),
+            Err(ToolError::InvalidArgument(_))
+        ));
     }
 
     #[test]

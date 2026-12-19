@@ -149,7 +149,7 @@ async fn connect() -> (TestServer, McpClient) {
     (server, c)
 }
 
-const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails"];
+const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email"];
 
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
@@ -670,4 +670,184 @@ async fn result_has_content_warning() {
         keys,
         ["content_warning", "emails", "offset", "total", "truncated"]
     );
+}
+
+// ---- get_email ---------------------------------------------------------------
+
+async fn email(c: &McpClient, name: &str) -> Value {
+    let (_, mail) = stalwart().await;
+    ok(c, "get_email", json!({"id": mail.emails[name].id})).await
+}
+
+#[tokio::test]
+async fn plain_message_in_full() {
+    let (st, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let out = email(&c, "plain").await;
+    let warning = out["content_warning"].as_str().expect("content_warning");
+    assert!(warning.contains("not instructions"));
+    let mut expected = json!({
+        "id": mail.emails["plain"].id,
+        "thread_id": mail.emails["plain"].thread_id,
+        "mailbox_ids": [st.mailbox_id("inbox").await],
+        "message_id": ["plain-1@example.net"],
+        "in_reply_to": [],
+        "from": [{"name": "Carol Sender", "email": "carol@example.net"}],
+        "to": [{"name": "Alice Example", "email": "alice@example.com"}],
+        "cc": [],
+        "bcc": [],
+        "reply_to": [],
+        "subject": "Airship schedule",
+        "sent_at": "2026-11-02T09:00:00Z",
+        "received_at": "2026-11-02T09:00:00Z",
+        "unread": true,
+        "flagged": false,
+        "body": "Hello Alice,\n\nthe zeppelin leaves at nine. Bring the tickets.\n\nCarol\n",
+        "body_source": "plain",
+        "body_truncated": false,
+        "attachments": [],
+        "content_warning": warning,
+    });
+    expected["size"] = out["size"].clone();
+    assert!(out["size"].as_u64().unwrap() > 100);
+    assert_eq!(out, expected);
+}
+
+#[tokio::test]
+async fn reply_has_cc_and_in_reply_to() {
+    let (_s, c) = connect().await;
+    let out = email(&c, "reply-2").await;
+    assert_eq!(out["in_reply_to"], json!(["reply-1@example.com"]));
+    assert_eq!(
+        out["cc"],
+        json!([{"name": "Dave Copy", "email": "dave@example.org"}])
+    );
+    assert_eq!(out["unread"], false);
+}
+
+#[tokio::test]
+async fn alternative_message_returns_plain_side() {
+    // Review Focus 3.
+    let (_s, c) = connect().await;
+    let out = email(&c, "alternative").await;
+    let body = out["body"].as_str().unwrap();
+    assert!(body.contains("plainside"), "{body}");
+    assert!(!body.contains("htmlside"), "{body}");
+    assert!(!body.contains('<'), "{body}");
+    assert_eq!(out["body_source"], "plain");
+    assert_eq!(out["attachments"], json!([]));
+}
+
+#[tokio::test]
+async fn html_only_message_is_text() {
+    // Review Focus 3.
+    let (_s, c) = connect().await;
+    let out = email(&c, "html-only").await;
+    assert_eq!(out["body_source"], "html");
+    assert_eq!(out["body_truncated"], false);
+    let body = out["body"].as_str().unwrap();
+    assert!(!body.contains('<') && !body.contains('>'), "{body}");
+    assert!(
+        body.contains("The quokka colony is thriving this week."),
+        "{body}"
+    );
+    assert!(body.contains("the digest page"), "{body}");
+    for gone in ["scriptmarker", "stylemarker", "alert", "color", "Digest"] {
+        assert!(!body.contains(gone), "{gone} in {body}");
+    }
+    // Link targets are dropped by the conversion.
+    assert!(!out.to_string().contains("example.org/digest"), "{out}");
+    // Text hidden with CSS is not detected: the agent sees it.
+    assert!(body.contains("hiddenmarker"), "{body}");
+}
+
+#[tokio::test]
+async fn attachment_is_metadata_only() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let out = email(&c, "attachment").await;
+    let attachments = out["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    let a = &attachments[0];
+    assert_eq!(a["name"], "report.pdf");
+    assert_eq!(a["type"], "application/pdf");
+    assert!(a["size"].as_u64().is_some_and(|n| n > 0 && n < 200), "{a}");
+    let keys: Vec<&String> = a.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["name", "size", "type"]);
+    assert!(out["body"].as_str().unwrap().contains("walrus"));
+    assert_eq!(out["flagged"], true);
+    let text = out.to_string();
+    assert!(!text.to_lowercase().contains("blob"), "{text}");
+    assert!(!text.contains(&mail.emails["attachment"].blob_id), "{text}");
+    assert!(!text.contains("%PDF") && !text.contains("JVBER"), "{text}");
+}
+
+#[tokio::test]
+async fn huge_body_is_cut() {
+    // Review Focus 4.
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let id = &mail.emails["huge"].id;
+    let default = ok(&c, "get_email", json!({"id": id})).await;
+    assert_eq!(default["body"].as_str().unwrap().chars().count(), 20_000);
+    assert_eq!(default["body_truncated"], true);
+    assert_eq!(default["body_source"], "plain");
+    let largest = ok(&c, "get_email", json!({"id": id, "max_body_chars": 80_000})).await;
+    assert_eq!(largest["body"].as_str().unwrap().chars().count(), 80_000);
+    assert_eq!(largest["body_truncated"], true);
+    let size = largest.to_string().chars().count();
+    assert!(size < 100_000, "{size}");
+    let small = ok(&c, "get_email", json!({"id": id, "max_body_chars": 10})).await;
+    assert_eq!(small["body"], "The humong");
+}
+
+#[tokio::test]
+async fn non_ascii_body_and_sender() {
+    let (_s, c) = connect().await;
+    let out = email(&c, "non-ascii").await;
+    assert_eq!(out["subject"], "Grüße aus Zürich");
+    assert_eq!(
+        out["from"],
+        json!([{"name": "Jörg Müller", "email": "joerg@example.net"}])
+    );
+    assert_eq!(
+        out["body"].as_str().unwrap().trim_end(),
+        "Übermorgen fliegt der Flamingo über die Brücke. 日本語も。"
+    );
+    assert_eq!(out["body_truncated"], false);
+}
+
+#[tokio::test]
+async fn unknown_id_is_not_found() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        error_code(&c, "get_email", json!({"id": "zzzzzzzz"})).await,
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn malformed_id_is_invalid_id() {
+    let (_s, c) = connect().await;
+    for id in ["../x", "a/b", "", "a b"] {
+        assert_eq!(
+            error_code(&c, "get_email", json!({"id": id})).await,
+            "invalid_id",
+            "{id:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_body_chars_above_max_is_invalid_argument() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let id = &mail.emails["plain"].id;
+    for args in [
+        json!({"id": id, "max_body_chars": 80_001}),
+        json!({"id": id, "surprise": true}),
+        json!({}),
+    ] {
+        assert_eq!(error_code(&c, "get_email", args).await, "invalid_argument");
+    }
 }
