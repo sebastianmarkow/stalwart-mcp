@@ -11,6 +11,30 @@ use crate::ical;
 
 /// Product id written into objects this server creates.
 const PRODID: &str = "-//stalwart-mcp//EN";
+/// Longest `duration_minutes` accepted (366 days).
+const MAX_DURATION_MINUTES: u32 = 366 * 24 * 60;
+/// Most alarms per event, and the earliest one (28 days before).
+const MAX_ALARMS: usize = 10;
+const MAX_ALARM_MINUTES: u32 = 28 * 24 * 60;
+
+fn checked_duration(m: Option<u32>) -> Result<Option<u32>, ToolError> {
+    match m {
+        Some(m) if m == 0 || m > MAX_DURATION_MINUTES => {
+            Err(invalid("duration_minutes is 1 to 527040 (366 days)"))
+        }
+        other => Ok(other),
+    }
+}
+
+fn checked_alarms(a: &Option<Vec<u32>>) -> Result<(), ToolError> {
+    match a {
+        Some(v) if v.len() > MAX_ALARMS || v.iter().any(|m| *m > MAX_ALARM_MINUTES) => Err(
+            invalid("at most 10 alarms, each up to 40320 minutes (28 days) before the start"),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Length of a timed event given only a start.
 const DEFAULT_EVENT_MINUTES: i64 = 60;
 
@@ -29,7 +53,11 @@ enum When {
 /// `YYYY-MM-DD`, a local date-time read in `tz`, or RFC 3339 with an offset
 /// converted into `tz`.
 fn parse_when(s: &str, tz: chrono_tz::Tz) -> Result<When, ToolError> {
+    use chrono::Datelike;
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        if !(1..=9999).contains(&d.year()) {
+            return Err(invalid("years 1 to 9999 only"));
+        }
         return Ok(When::Date(d));
     }
     let instant = ical::parse_bound(s, tz)?;
@@ -189,6 +217,8 @@ pub fn new_event(
 ) -> Result<(String, String), ToolError> {
     let summary = required_summary(&input.summary)?;
     let tz = ical::parse_tz(input.time_zone.as_deref(), default_tz)?;
+    checked_alarms(&input.alarms)?;
+    checked_duration(input.duration_minutes)?;
     let start = parse_when(
         input
             .start
@@ -366,11 +396,13 @@ fn line_name(text: &str) -> String {
 }
 
 fn is_begin(text: &str) -> bool {
-    text.len() >= 6 && text[..6].eq_ignore_ascii_case("BEGIN:")
+    text.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("BEGIN:"))
 }
 
 fn is_end(text: &str) -> bool {
-    text.len() >= 4 && text[..4].eq_ignore_ascii_case("END:")
+    text.get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("END:"))
 }
 
 impl Doc {
@@ -743,6 +775,8 @@ pub fn patch_event(
     default_tz: chrono_tz::Tz,
     now: DateTime<Utc>,
 ) -> Result<String, ToolError> {
+    checked_alarms(&patch.alarms)?;
+    checked_duration(patch.duration_minutes)?;
     let cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
     let m = master(&cal, ICalendarComponentType::VEvent)?;
     refuse_attendees(&cal)?;
@@ -1668,5 +1702,47 @@ mod tests {
             "{out}"
         );
         assert!(has(&out, "DESCRIPTION:new"));
+    }
+    #[test]
+    fn non_ascii_line_start_does_not_panic() {
+        let odd = URIS.replace("X-CUSTOM-PROP", "XÄÄÄ:1\r\nX-CUSTOM-PROP");
+        let out = patch_event(&odd, &rename("Renamed"), false, BERLIN, now()).unwrap();
+        assert!(out.contains("XÄÄÄ:1"), "{out}");
+    }
+    #[test]
+    fn extreme_inputs_are_invalid_arguments() {
+        let far = EventInput {
+            summary: Some("x".into()),
+            start: Some("+262142-12-31".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            new_event(&far, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+        let long = EventInput {
+            duration_minutes: Some(u32::MAX),
+            ..event("2026-06-01T09:00")
+        };
+        assert!(matches!(
+            new_event(&long, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+        let alarms = EventInput {
+            alarms: Some(vec![5; 11]),
+            ..event("2026-06-01T09:00")
+        };
+        assert!(matches!(
+            new_event(&alarms, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+        let p = EventInput {
+            duration_minutes: Some(u32::MAX),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_event(THUNDERBIRD, &p, false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
     }
 }

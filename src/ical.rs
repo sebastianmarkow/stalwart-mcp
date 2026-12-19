@@ -15,7 +15,7 @@ use crate::error::ToolError;
 /// expanded from its first occurrence, so an open-ended series far in the
 /// past needs many; expansion starts small and grows until the range is
 /// covered.
-pub const MAX_OCCURRENCES: usize = 1 << 20;
+pub const MAX_OCCURRENCES: usize = 1 << 18;
 const FIRST_EXPANSION: usize = 1024;
 
 /// Characters of a description shown in lists.
@@ -29,18 +29,28 @@ pub fn parse_bound(s: &str, tz: chrono_tz::Tz) -> Result<DateTime<Utc>, ToolErro
             "{s:?} is not a date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM[:SS], optionally with an offset)"
         ))
     };
+    use chrono::Datelike;
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        if !(1..=9999).contains(&dt.year()) {
+            return Err(bad());
+        }
         return Ok(dt.with_timezone(&Utc));
     }
     let naive = if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        if !(1..=9999).contains(&d.year()) {
+            return Err(bad());
+        }
         d.and_hms_opt(0, 0, 0).ok_or_else(bad)?
     } else {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+        let t = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
             .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
-            .map_err(|_| bad())?
+            .map_err(|_| bad())?;
+        if !(1..=9999).contains(&t.year()) {
+            return Err(bad());
+        }
+        t
     };
-    tz.from_local_datetime(&naive)
-        .earliest()
+    resolve_local(Tz::from(tz), naive)
         .map(|d| d.with_timezone(&Utc))
         .ok_or_else(bad)
 }
@@ -260,9 +270,12 @@ pub fn event_occurrences_capped<'a>(
             &resolver,
         );
         let mut start = ev.start;
-        let mut end = match ev.end {
-            TimeOrDelta::Time(t) => t,
-            TimeOrDelta::Delta(d) => start + d,
+        // An absurd DURATION must not overflow (it would abort the call).
+        let Some(mut end) = (match ev.end {
+            TimeOrDelta::Time(t) => Some(t),
+            TimeOrDelta::Delta(d) => start.checked_add_signed(d),
+        }) else {
+            continue;
         };
         // A generated occurrence in a DST gap or fold comes back floating.
         if start.timezone().is_floating()
@@ -272,8 +285,11 @@ pub fn event_occurrences_capped<'a>(
                 resolve_local(resolver.resolve_or_default(Some(t)), start.naive_local())
         {
             let length = end.naive_local() - start.naive_local();
+            let Some(moved_end) = fixed.checked_add_signed(length) else {
+                continue;
+            };
             start = fixed;
-            end = fixed + length;
+            end = moved_end;
         }
         // RFC 5545: a timed event without DTEND or DURATION has no length.
         if anchor != Anchor::AllDay
@@ -318,13 +334,16 @@ pub fn event_occurrences_capped<'a>(
                         ICalendarValue::Duration(d) => d.to_time_delta(),
                         _ => None,
                     })
-                    .map(|d| start + d)
+                    .and_then(|d| start.checked_add_signed(d))
             })
-            .unwrap_or(if anchor == Anchor::AllDay {
-                start + chrono::TimeDelta::days(1)
+            .or(if anchor == Anchor::AllDay {
+                start.checked_add_signed(chrono::TimeDelta::days(1))
             } else {
-                start
+                Some(start)
             });
+        let Some(end) = end else {
+            continue;
+        };
         push(comp, start, end, anchor);
     }
     (out, incomplete)
@@ -477,6 +496,13 @@ mod tests {
             "2026-07-01T10:00:00+00:00"
         );
         assert!(parse_bound("tomorrow", berlin).is_err());
+        // 02:30 does not exist in Berlin on 2027-03-28: read as 03:30 CEST.
+        assert_eq!(
+            parse_bound("2027-03-28T02:30", berlin)
+                .unwrap()
+                .to_rfc3339(),
+            "2027-03-28T01:30:00+00:00"
+        );
     }
 
     #[test]
@@ -669,5 +695,32 @@ mod tests {
         );
         assert!(occ.is_empty());
         assert!(incomplete, "a cut expansion must be reported");
+    }
+    #[test]
+    fn absurd_duration_does_not_panic() {
+        let c = cal(
+            "BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART:20260101T000000Z\nDURATION:P999999999W\nRRULE:FREQ=DAILY\nSUMMARY:x\nEND:VEVENT\n",
+        );
+        let _ = event_occurrences(
+            &c,
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-02T00:00:00Z"),
+            chrono_tz::UTC,
+        );
+    }
+
+    #[test]
+    fn parse_bound_rejects_years_outside_1_to_9999() {
+        for s in [
+            "-262143-01-01",
+            "0000-01-01",
+            "+262142-12-31",
+            "10000-01-01",
+        ] {
+            assert!(
+                parse_bound(s, chrono_tz::America::Los_Angeles).is_err(),
+                "{s}"
+            );
+        }
     }
 }

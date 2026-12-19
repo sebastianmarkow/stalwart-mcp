@@ -633,3 +633,16 @@ async fn lists_echo_time_zone() {
     let t = tasks(&c, json!({})).await;
     assert_eq!(t["time_zone"], "Europe/Berlin", "server default");
 }
+
+#[tokio::test]
+async fn range_longer_than_two_years_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "0001-01-02", "to": "9999-01-01", "limit": 1}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}

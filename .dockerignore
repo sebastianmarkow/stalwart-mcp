@@ -1,0 +1,7 @@
+target
+.git
+.superpowers
+tests
+docs
+examples
+*.toml.local
