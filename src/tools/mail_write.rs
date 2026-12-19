@@ -268,11 +268,21 @@ fn jmap_addresses(list: Option<&Vec<Recipient>>) -> Value {
     }
 }
 
+/// The secret the draft ids are keyed with, from the Stalwart app
+/// password: stable across restarts, new when the password is rotated.
+/// Never logged.
+pub(crate) fn draft_id_key(app_password: &str) -> [u8; 32] {
+    sha2::Sha256::digest(format!("stalwart-mcp draft message-id v1\n{app_password}").as_bytes())
+        .into()
+}
+
 /// The `Message-ID` (without angle brackets) of the draft a request makes:
 /// the same for a retry of the request, so the draft itself is the marker
 /// and no header has to be added that would go out with the mail. `raw` is
 /// the request as it came in; an `idempotency_key` in it decides alone.
-fn draft_message_id(raw: &Value, from: &str) -> String {
+/// `occurrence` counts the drafts of this request that were sent already:
+/// each further one gets an id of its own.
+fn draft_message_id(key: &[u8; 32], occurrence: u32, raw: &Value, from: &str) -> String {
     let request = match raw.get("idempotency_key").and_then(Value::as_str) {
         Some(key) => format!("key\n{key}"),
         None => {
@@ -288,7 +298,12 @@ fn draft_message_id(raw: &Value, from: &str) -> String {
             )
         }
     };
-    let digest = sha2::Sha256::digest(format!("draft\n{from}\n{request}").as_bytes());
+    // Keyed: the id goes out with the mail, and an unkeyed hash of the
+    // request would let a recipient test guesses about it (a Bcc, say).
+    let digest = crate::keys::hmac_sha256(
+        key,
+        format!("draft\n{occurrence}\n{from}\n{request}").as_bytes(),
+    );
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let domain = from.rsplit('@').next().unwrap_or_default();
     format!("{hex}@{domain}")
@@ -443,7 +458,7 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         "keywords": {"$draft": true, "$seen": true},
         "from": [{"name": Some(name).filter(|n| !n.trim().is_empty()), "email": from}],
         "to": jmap_addresses(Some(&a.to)),
-        "messageId": [draft_message_id(&raw, &from)],
+        "messageId": [draft_message_id(&ctx.draft_id_key, 0, &raw, &from)],
         "textBody": [{"partId": "body", "type": "text/plain"}],
         "bodyValues": {"body": {"value": a.body}}
     });
@@ -774,21 +789,74 @@ mod tests {
         assert_eq!(message_ids(&ids), ["ok@example.net"]);
     }
 
+    const KEY: [u8; 32] = [7; 32];
+
+    fn id(raw: &Value, from: &str) -> String {
+        draft_message_id(&KEY, 0, raw, from)
+    }
+
     #[test]
     fn message_id_is_stable_per_request_and_sender() {
         let a = json!({"to": [{"email": "bob@example.com"}], "body": "x", "subject": null});
         let same = json!({"body": "x", "to": [{"email": "bob@example.com"}]});
         let other = json!({"to": [{"email": "bob@example.com"}], "body": "y"});
-        let id = draft_message_id(&a, "alice@example.com");
-        assert_eq!(id, draft_message_id(&same, "alice@example.com"));
-        assert_ne!(id, draft_message_id(&other, "alice@example.com"));
-        assert_ne!(id, draft_message_id(&a, "alice@example.org"));
-        assert!(id.ends_with("@example.com") && id.len() == 32 + "@example.com".len());
+        let first = id(&a, "alice@example.com");
+        assert_eq!(first, id(&same, "alice@example.com"));
+        assert_ne!(first, id(&other, "alice@example.com"));
+        assert_ne!(first, id(&a, "alice@example.org"));
+        assert!(first.ends_with("@example.com") && first.len() == 32 + "@example.com".len());
         // A key decides alone, and is not the same as a body of that text.
         let keyed = |body: &str| json!({"body": body, "idempotency_key": "k"});
         assert_eq!(
-            draft_message_id(&keyed("x"), "alice@example.com"),
-            draft_message_id(&keyed("y"), "alice@example.com")
+            id(&keyed("x"), "alice@example.com"),
+            id(&keyed("y"), "alice@example.com")
         );
+    }
+
+    /// M3: the id is keyed. Without the key nobody can compute the id a
+    /// guessed request (say, one with a Bcc) would have had.
+    #[test]
+    fn message_id_depends_on_the_servers_secret() {
+        let raw = json!({
+            "to": [{"email": "bob@example.com"}],
+            "bcc": [{"email": "carol@example.net"}],
+            "body": "x"
+        });
+        let ours = draft_message_id(&KEY, 0, &raw, "alice@example.com");
+        assert_eq!(ours, draft_message_id(&KEY, 0, &raw, "alice@example.com"));
+        assert_ne!(
+            ours,
+            draft_message_id(&[8; 32], 0, &raw, "alice@example.com")
+        );
+        // And it is not the plain hash of what a recipient knows.
+        let unkeyed = sha2::Sha256::digest(
+            format!(
+                "draft\nalice@example.com\nrequest\n{}",
+                serde_json::to_string(&raw).unwrap()
+            )
+            .as_bytes(),
+        );
+        let unkeyed: String = unkeyed[..16].iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!ours.starts_with(&unkeyed));
+    }
+
+    /// I4: the n-th draft of the same request gets an id of its own.
+    #[test]
+    fn message_id_differs_per_occurrence() {
+        let raw = json!({"to": [{"email": "bob@example.com"}], "body": "x"});
+        let ids: Vec<String> = (0..3)
+            .map(|n| draft_message_id(&KEY, n, &raw, "alice@example.com"))
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[0], ids[2]);
+    }
+
+    #[test]
+    fn draft_id_key_is_derived_from_the_password_and_differs_from_it() {
+        let key = draft_id_key("s3cret-value");
+        assert_eq!(key, draft_id_key("s3cret-value"), "stable across restarts");
+        assert_ne!(key, draft_id_key("another-value"), "changes on rotation");
+        assert_ne!(key[..], sha2::Sha256::digest(b"s3cret-value")[..]);
     }
 }

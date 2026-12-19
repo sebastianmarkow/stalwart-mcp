@@ -33,6 +33,8 @@ pub struct Ctx {
     /// Held while a draft is looked up and created, so a retry running at
     /// the same time finds the first one's draft.
     pub(crate) draft_creation: tokio::sync::Mutex<()>,
+    /// Keys the Message-IDs of drafts (see `mail_write::draft_id_key`).
+    pub(crate) draft_id_key: [u8; 32],
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
     pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
@@ -72,6 +74,7 @@ impl Ctx {
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
         Ctx {
+            draft_id_key: mail_write::draft_id_key(cfg.stalwart.password.expose()),
             cfg,
             deletes: Default::default(),
             dav: OnceCell::new(),
