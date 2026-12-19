@@ -73,7 +73,7 @@ impl ServerHandler for McpHandler {
             .any(|t| t.name == request.name);
         let known = tools::specs().iter().any(|t| t.name == request.name);
         let out: Result<Value, ToolError> = if known && !allowed {
-            Err(ToolError::Forbidden)
+            Err(ToolError::ReadOnlyKey)
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
             tools::call(&self.ctx, &request.name, args).await

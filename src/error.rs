@@ -8,12 +8,17 @@ pub enum ToolError {
     NotFound,
     UpstreamAuth,
     Upstream,
-    /// The key may not use the tool, or Stalwart refused the change.
-    Forbidden,
+    /// The client's key is read-only and the tool writes.
+    ReadOnlyKey,
+    /// Stalwart refused the change (HTTP 403 on a write).
+    UpstreamForbidden,
     /// The item changed since the caller read it (etag mismatch, HTTP 412).
     Conflict,
-    /// The server will not make this change (attendees, series exceptions).
-    Refused(String),
+    /// The server will not make this change; `reason` is stable for callers.
+    Refused {
+        reason: &'static str,
+        hint: String,
+    },
 }
 
 impl ToolError {
@@ -24,9 +29,10 @@ impl ToolError {
             ToolError::NotFound => "not_found",
             ToolError::UpstreamAuth => "upstream_auth",
             ToolError::Upstream => "upstream_error",
-            ToolError::Forbidden => "forbidden",
+            ToolError::ReadOnlyKey => "read_only_key",
+            ToolError::UpstreamForbidden => "upstream_forbidden",
             ToolError::Conflict => "conflict",
-            ToolError::Refused(_) => "refused",
+            ToolError::Refused { .. } => "refused",
         }
     }
 
@@ -39,18 +45,28 @@ impl ToolError {
                 "Stalwart rejected the server's app password (wrong or expired)".into()
             }
             ToolError::Upstream => "Stalwart could not be reached or answered with an error".into(),
-            ToolError::Forbidden => {
-                "not allowed: this key may not use this tool, or Stalwart refused the change".into()
-            }
+            ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
+            ToolError::UpstreamForbidden => "Stalwart refused this change".into(),
             ToolError::Conflict => {
                 "the item changed since you read it; read it again and retry with its new etag"
                     .into()
             }
-            ToolError::Refused(m) => m.clone(),
+            ToolError::Refused { hint, .. } => hint.clone(),
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({"error": self.code(), "message": self.message()})
+        let mut v = serde_json::json!({"error": self.code(), "message": self.message()});
+        if let ToolError::Refused { reason, .. } = self {
+            v["reason"] = serde_json::json!(reason);
+        }
+        v
+    }
+
+    pub fn refused(reason: &'static str, hint: impl Into<String>) -> ToolError {
+        ToolError::Refused {
+            reason,
+            hint: hint.into(),
+        }
     }
 }

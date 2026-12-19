@@ -387,7 +387,7 @@ impl CalDav {
             match status {
                 StatusCode::FORBIDDEN if kind == Kind::Write => {
                     tracing::warn!(%status, "Stalwart refused a change");
-                    return Err(ToolError::Forbidden);
+                    return Err(ToolError::UpstreamForbidden);
                 }
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                     tracing::warn!(%status, "Stalwart refused the app password");

@@ -172,3 +172,39 @@
 - [ ] **Step 2:** Run the local leak check over `git log -p main..HEAD` and the messages: 0 hits (the GitHub user name in the commit address is expected).
 - [ ] **Step 3:** Update the status table in `docs/stalwart-notes.md` (round-trip, scheduling, retention) and the design's untested markers it settles.
 - [ ] **Step 4:** Commit `Iteration 2 notes`. Final whole-branch review; stop for the user at the gate.
+
+## Changes after expert review (2026-12-19)
+
+A product, an MCP-architecture and a Stalwart review ran against the plan
+after Task 2. These changes override the tasks above where they differ.
+
+- **Patch semantics:** an absent or `null` field is unchanged; fields are
+  removed only via `clear: [...]` (`EventField`/`TaskField`). Replaces
+  `Option<Option<T>>`.
+- **Recurring items:** timing changes in `update_event` and `delete_item` on an
+  item with an `RRULE` need `whole_series: true` (refused with reason
+  `recurring_series`); completing a recurring task is refused
+  (`recurring_task`); replacing alarms is refused when an existing alarm is not
+  a relative DISPLAY/AUDIO alarm (`alarms_not_replaceable`).
+- **Errors:** `forbidden` is split into `read_only_key` and
+  `upstream_forbidden`; `refused` carries a stable `reason`
+  (`has_attendees`, `series_has_exceptions`, `recurring_series`,
+  `recurring_task`, `alarms_not_replaceable`) and a hint; etags are accepted
+  with or without quotes and `W/`.
+- **Create:** retry-safe. The resource name is a hash of `idempotency_key`
+  when given, else of collection, kind, summary and start/end or due; an
+  existing name returns the existing item with `existing: true`.
+- **Default collection:** optional `default_event_collection` /
+  `default_task_collection` in the config (name or id); else the only
+  collection holding the component; else `invalid_argument` listing the
+  candidates.
+- **Tools:** `ToolSpec` gains `title`; every tool has annotations
+  (read-only, destructive, idempotent, open-world hints). Descriptions state
+  that all-day `end` is exclusive and that `get_item` shows the series' first
+  occurrence; list results echo the `time_zone` used; `list_tasks` gains
+  `text`.
+- **Robustness:** a 120 s deadline per tool call; the CalDAV permit is released
+  while backing off; `Authorization` accepts the raw key as well as `Bearer`,
+  and `X-Api-Key` / `X-Auth-Token` are tried when it does not match.
+- **Audit:** write tools log the item id.
+- **Tests:** one client on the 2026-07-28 discovery lifecycle.

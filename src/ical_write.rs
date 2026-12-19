@@ -1,7 +1,10 @@
 //! Writing iCalendar: new events and tasks, and in-place patches of stored
 //! objects that keep everything the tools do not change.
 
-use calcard::icalendar::{ICalendar, ICalendarProperty, ICalendarValue};
+use calcard::icalendar::{
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarEntry, ICalendarProperty,
+    ICalendarValue,
+};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 
 use crate::error::ToolError;
@@ -321,6 +324,422 @@ fn checked_percent(p: u8) -> Result<u8, ToolError> {
     }
 }
 
+/// One property parsed from a content line, as `calcard` would read it.
+fn entry(line: &str) -> Result<ICalendarEntry, ToolError> {
+    let text =
+        format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{line}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+    ICalendar::parse(&text)
+        .ok()
+        .and_then(|cal| {
+            cal.components
+                .into_iter()
+                .find(|c| c.component_type == ICalendarComponentType::VEvent)
+        })
+        .and_then(|c| c.entries.into_iter().next())
+        .ok_or(ToolError::Upstream)
+}
+
+/// Replaces every `prop` of `comp` with `new` (at the first one's position).
+fn set(comp: &mut ICalendarComponent, new: ICalendarEntry) {
+    match comp.entries.iter().position(|e| e.name == new.name) {
+        Some(i) => {
+            let name = new.name.clone();
+            comp.entries[i] = new;
+            let mut seen = false;
+            comp.entries.retain(|e| {
+                if e.name != name {
+                    return true;
+                }
+                let keep = !seen;
+                seen = true;
+                keep
+            });
+        }
+        None => comp.entries.push(new),
+    }
+}
+
+fn remove(comp: &mut ICalendarComponent, prop: &ICalendarProperty) {
+    comp.entries.retain(|e| &e.name != prop);
+}
+
+/// The main (non-override) component of `kind`, or an error naming the tool
+/// that fits the object.
+fn master(cal: &ICalendar, kind: ICalendarComponentType) -> Result<usize, ToolError> {
+    let is_item = |c: &ICalendarComponent| {
+        matches!(
+            c.component_type,
+            ICalendarComponentType::VEvent | ICalendarComponentType::VTodo
+        )
+    };
+    match cal
+        .components
+        .iter()
+        .position(|c| c.component_type == kind && !c.is_recurrence_override())
+    {
+        Some(i) => Ok(i),
+        None if cal.components.iter().any(is_item) => Err(invalid(match kind {
+            ICalendarComponentType::VEvent => "this id is a task; use update_task",
+            _ => "this id is an event; use update_event",
+        })),
+        None => Err(ToolError::NotFound),
+    }
+}
+
+fn refuse_attendees(cal: &ICalendar) -> Result<(), ToolError> {
+    if cal.components.iter().any(ical::has_attendees) {
+        return Err(ToolError::refused(
+            "has_attendees",
+            "this item has attendees; change it in a calendar app so they are told about it",
+        ));
+    }
+    Ok(())
+}
+
+/// A stored date-time property as `When` (local wall time; the zone is
+/// whatever it was written in).
+fn stored_when(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<When> {
+    let entry = comp.property(&prop)?;
+    let ICalendarValue::PartialDateTime(p) = entry.values.first()? else {
+        return None;
+    };
+    let date = NaiveDate::from_ymd_opt(i32::from(p.year?), u32::from(p.month?), u32::from(p.day?))?;
+    match p.hour {
+        None => Some(When::Date(date)),
+        Some(h) => date
+            .and_hms_opt(
+                u32::from(h),
+                u32::from(p.minute.unwrap_or(0)),
+                u32::from(p.second.unwrap_or(0)),
+            )
+            .map(When::Local),
+    }
+}
+
+/// The zone of a stored date-time property, if it names an IANA zone or is
+/// UTC.
+fn stored_zone(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<chrono_tz::Tz> {
+    match ical::anchor(comp, prop)? {
+        ical::Anchor::Zoned(t) if t == "UTC" => Some(chrono_tz::UTC),
+        ical::Anchor::Zoned(t) => t.parse().ok(),
+        _ => None,
+    }
+}
+
+fn shift(when: When, by: TimeDelta) -> When {
+    match when {
+        When::Date(d) => When::Date(d + TimeDelta::days(by.num_days())),
+        When::Local(t) => When::Local(t + by),
+    }
+}
+
+fn span(start: When, end: When) -> Option<TimeDelta> {
+    match (start, end) {
+        (When::Date(s), When::Date(e)) => Some(TimeDelta::days((e - s).num_days())),
+        (When::Local(s), When::Local(e)) => Some(e - s),
+        _ => None,
+    }
+}
+
+/// True when every alarm of `comp` is a relative DISPLAY or AUDIO alarm,
+/// i.e. one the `alarms: [minutes]` input can express.
+fn alarms_replaceable(cal: &ICalendar, master_idx: usize) -> bool {
+    cal.components[master_idx]
+        .component_ids
+        .iter()
+        .filter_map(|id| cal.components.get(*id as usize))
+        .filter(|c| c.component_type == ICalendarComponentType::VAlarm)
+        .all(|a| {
+            let line = |p| a.property(&p).map(ical::content_line);
+            let action_ok = line(ICalendarProperty::Action).is_some_and(|(_, v)| {
+                v.eq_ignore_ascii_case("DISPLAY") || v.eq_ignore_ascii_case("AUDIO")
+            });
+            let trigger_ok = line(ICalendarProperty::Trigger).is_some_and(|(params, v)| {
+                ical::param(&params, "VALUE").is_none_or(|t| t.eq_ignore_ascii_case("DURATION"))
+                    && v.trim_start_matches(['+', '-']).starts_with('P')
+            });
+            action_ok && trigger_ok
+        })
+}
+
+fn replace_alarms(
+    cal: &mut ICalendar,
+    master_idx: usize,
+    minutes: &[u32],
+    summary: &str,
+) -> Result<(), ToolError> {
+    let old: Vec<u32> = cal.components[master_idx]
+        .component_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            cal.components
+                .get(*id as usize)
+                .is_some_and(|c| c.component_type == ICalendarComponentType::VAlarm)
+        })
+        .collect();
+    cal.remove_component_ids(&old);
+    for m in minutes {
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{}END:VEVENT\r\nEND:VCALENDAR\r\n",
+            valarm(*m, summary)
+        );
+        let alarm = ICalendar::parse(&text)
+            .ok()
+            .and_then(|c| {
+                c.components
+                    .into_iter()
+                    .find(|c| c.component_type == ICalendarComponentType::VAlarm)
+            })
+            .ok_or(ToolError::Upstream)?;
+        let id = cal.components.len() as u32;
+        cal.components.push(alarm);
+        // `remove_component_ids` keeps component order, so the master's
+        // index is unchanged: alarms sit after their parent.
+        cal.components[master_idx].component_ids.push(id);
+    }
+    Ok(())
+}
+
+fn touch(
+    comp: &mut ICalendarComponent,
+    now: DateTime<Utc>,
+    significant: bool,
+) -> Result<(), ToolError> {
+    set(comp, entry(&format!("DTSTAMP:{}", stamp(now)))?);
+    set(comp, entry(&format!("LAST-MODIFIED:{}", stamp(now)))?);
+    if significant {
+        let seq = ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0);
+        set(comp, entry(&format!("SEQUENCE:{}", seq + 1))?);
+    }
+    Ok(())
+}
+
+fn set_text(comp: &mut ICalendarComponent, name: &str, value: &str) -> Result<(), ToolError> {
+    set(comp, entry(&format!("{name}:{}", escape(value)))?);
+    Ok(())
+}
+
+fn serialise(mut cal: ICalendar) -> String {
+    cal.add_missing_timezones();
+    cal.to_string()
+}
+
+/// Applies `patch` to the event in `ics` in place. `whole_series` must be
+/// set to change the timing of a recurring event.
+pub fn patch_event(
+    ics: &str,
+    patch: &EventInput,
+    whole_series: bool,
+    default_tz: chrono_tz::Tz,
+    now: DateTime<Utc>,
+) -> Result<String, ToolError> {
+    let mut cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
+    let m = master(&cal, ICalendarComponentType::VEvent)?;
+    refuse_attendees(&cal)?;
+    let clears = |f| patch.clear.contains(&f);
+    let timing = patch.start.is_some()
+        || patch.end.is_some()
+        || patch.duration_minutes.is_some()
+        || patch.recurrence_rule.is_some()
+        || clears(EventField::RecurrenceRule);
+    if timing {
+        let has_exceptions = cal.components[m].has_property(&ICalendarProperty::Exdate)
+            || cal.components.iter().any(|c| {
+                c.component_type == ICalendarComponentType::VEvent && c.is_recurrence_override()
+            });
+        if has_exceptions {
+            return Err(ToolError::refused(
+                "series_has_exceptions",
+                "this series has moved or removed occurrences; change its time in a calendar app",
+            ));
+        }
+        if cal.components[m].has_property(&ICalendarProperty::Rrule) && !whole_series {
+            return Err(ToolError::refused(
+                "recurring_series",
+                "this is a recurring series: the change would apply to every occurrence; set whole_series: true to do that",
+            ));
+        }
+    }
+    let alarms_change = patch.alarms.is_some() || clears(EventField::Alarms);
+    if alarms_change && !alarms_replaceable(&cal, m) {
+        return Err(ToolError::refused(
+            "alarms_not_replaceable",
+            "this event has alarms that cannot be expressed as minutes before the start; change them in a calendar app",
+        ));
+    }
+
+    let comp = &cal.components[m];
+    let tz = match &patch.time_zone {
+        Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
+        None => stored_zone(comp, ICalendarProperty::Dtstart).unwrap_or(default_tz),
+    };
+    let old_start = stored_when(comp, ICalendarProperty::Dtstart).ok_or(ToolError::Upstream)?;
+    let old_end = stored_when(comp, ICalendarProperty::Dtend);
+    let summary = patch
+        .summary
+        .clone()
+        .or_else(|| ical::text(comp, ICalendarProperty::Summary))
+        .unwrap_or_default();
+
+    let new_start = match &patch.start {
+        Some(s) => Some(parse_when(s, tz)?),
+        None => None,
+    };
+    let new_end = match (&patch.end, patch.duration_minutes, new_start) {
+        (Some(_), Some(_), _) => return Err(invalid("give end or duration_minutes, not both")),
+        (Some(e), None, _) => Some(parse_when(e, tz)?),
+        (None, Some(mins), _) => match new_start.unwrap_or(old_start) {
+            When::Local(t) => Some(When::Local(t + TimeDelta::minutes(i64::from(mins)))),
+            When::Date(_) => {
+                return Err(invalid(
+                    "duration_minutes is for timed events; give an end date",
+                ));
+            }
+        },
+        (None, None, Some(s)) => old_end
+            .and_then(|e| span(old_start, e))
+            .map(|d| shift(s, d)),
+        (None, None, None) => None,
+    };
+    let effective_start = new_start.unwrap_or(old_start);
+    if let Some(e) = new_end.or(old_end) {
+        match span(effective_start, e) {
+            Some(d) if d > TimeDelta::zero() => {}
+            Some(_) => return Err(invalid("end must be after start")),
+            None => {
+                return Err(invalid(
+                    "start and end must both be dates (all-day) or both date-times",
+                ));
+            }
+        }
+    }
+
+    let rrule = match &patch.recurrence_rule {
+        Some(r) => Some(checked_rrule(r)?),
+        None => None,
+    };
+    let comp = &mut cal.components[m];
+    if let Some(s) = &patch.summary {
+        set_text(comp, "SUMMARY", s)?;
+    }
+    if let Some(s) = new_start {
+        set(comp, entry(&when_line("DTSTART", s, tz))?);
+    }
+    if let Some(e) = new_end {
+        remove(comp, &ICalendarProperty::Duration);
+        set(comp, entry(&when_line("DTEND", e, tz))?);
+    }
+    match (&patch.location, clears(EventField::Location)) {
+        (Some(l), _) => set_text(comp, "LOCATION", l)?,
+        (None, true) => remove(comp, &ICalendarProperty::Location),
+        _ => {}
+    }
+    match (&patch.description, clears(EventField::Description)) {
+        (Some(d), _) => set_text(comp, "DESCRIPTION", d)?,
+        (None, true) => remove(comp, &ICalendarProperty::Description),
+        _ => {}
+    }
+    match (rrule, clears(EventField::RecurrenceRule)) {
+        (Some(r), _) => set(comp, entry(&format!("RRULE:{r}"))?),
+        (None, true) => remove(comp, &ICalendarProperty::Rrule),
+        _ => {}
+    }
+    touch(comp, now, timing)?;
+    if alarms_change {
+        let minutes = patch.alarms.clone().unwrap_or_default();
+        replace_alarms(&mut cal, m, &minutes, &summary)?;
+    }
+    Ok(serialise(cal))
+}
+
+/// Applies `patch` to the task in `ics` in place.
+pub fn patch_task(
+    ics: &str,
+    patch: &TaskInput,
+    default_tz: chrono_tz::Tz,
+    now: DateTime<Utc>,
+) -> Result<String, ToolError> {
+    let mut cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
+    let m = master(&cal, ICalendarComponentType::VTodo)?;
+    refuse_attendees(&cal)?;
+    if patch.status == Some(TaskStatus::Completed)
+        && cal.components[m].has_property(&ICalendarProperty::Rrule)
+    {
+        return Err(ToolError::refused(
+            "recurring_task",
+            "this is a recurring task; complete it in a task app so the next occurrence is created",
+        ));
+    }
+    let clears = |f| patch.clear.contains(&f);
+    let comp = &cal.components[m];
+    let tz = match &patch.time_zone {
+        Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
+        None => stored_zone(comp, ICalendarProperty::Due)
+            .or_else(|| stored_zone(comp, ICalendarProperty::Dtstart))
+            .unwrap_or(default_tz),
+    };
+    let significant = patch.due.is_some()
+        || patch.start.is_some()
+        || patch.status.is_some()
+        || clears(TaskField::Due)
+        || clears(TaskField::Start);
+    let due = patch
+        .due
+        .as_deref()
+        .map(|d| parse_when(d, tz))
+        .transpose()?;
+    let start = patch
+        .start
+        .as_deref()
+        .map(|d| parse_when(d, tz))
+        .transpose()?;
+    let priority = patch.priority.map(checked_priority).transpose()?;
+    let percent = patch.percent_complete.map(checked_percent).transpose()?;
+
+    let comp = &mut cal.components[m];
+    if let Some(s) = &patch.summary {
+        set_text(comp, "SUMMARY", s)?;
+    }
+    match (due, clears(TaskField::Due)) {
+        (Some(d), _) => set(comp, entry(&when_line("DUE", d, tz))?),
+        (None, true) => remove(comp, &ICalendarProperty::Due),
+        _ => {}
+    }
+    match (start, clears(TaskField::Start)) {
+        (Some(d), _) => set(comp, entry(&when_line("DTSTART", d, tz))?),
+        (None, true) => remove(comp, &ICalendarProperty::Dtstart),
+        _ => {}
+    }
+    match (priority, clears(TaskField::Priority)) {
+        (Some(p), _) => set(comp, entry(&format!("PRIORITY:{p}"))?),
+        (None, true) => remove(comp, &ICalendarProperty::Priority),
+        _ => {}
+    }
+    match (&patch.description, clears(TaskField::Description)) {
+        (Some(d), _) => set_text(comp, "DESCRIPTION", d)?,
+        (None, true) => remove(comp, &ICalendarProperty::Description),
+        _ => {}
+    }
+    match patch.status {
+        Some(TaskStatus::Completed) => {
+            set(comp, entry("STATUS:COMPLETED")?);
+            set(comp, entry(&format!("COMPLETED:{}", stamp(now)))?);
+            set(comp, entry("PERCENT-COMPLETE:100")?);
+        }
+        Some(other) => {
+            set(comp, entry(&format!("STATUS:{}", status_text(other)))?);
+            remove(comp, &ICalendarProperty::Completed);
+        }
+        None => {}
+    }
+    if let (Some(p), false) = (percent, patch.status == Some(TaskStatus::Completed)) {
+        set(comp, entry(&format!("PERCENT-COMPLETE:{p}"))?);
+    }
+    touch(comp, now, significant)?;
+    Ok(serialise(cal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +969,254 @@ mod tests {
             start.with_timezone(&Utc).to_rfc3339(),
             "2026-06-01T07:00:00+00:00"
         );
+    }
+    const THUNDERBIRD: &str = include_str!("../tests/fixtures/write/thunderbird.ics");
+    const APPLE: &str = include_str!("../tests/fixtures/event-apple.ics");
+    const WEEKLY: &str = include_str!("../tests/fixtures/event-weekly.ics");
+    const INVITE: &str = include_str!("../tests/fixtures/event-invite.ics");
+    const TASK: &str = include_str!("../tests/fixtures/errands-inprocess.ics");
+
+    fn rename(to: &str) -> EventInput {
+        EventInput {
+            summary: Some(to.into()),
+            ..Default::default()
+        }
+    }
+
+    fn refused_reason(r: Result<String, ToolError>) -> &'static str {
+        match r {
+            Err(ToolError::Refused { reason, .. }) => reason,
+            other => panic!("expected refused, got {other:?}"),
+        }
+    }
+
+    /// Content lines of `ics` after calcard's own normalisation.
+    fn normalised(ics: &str) -> Vec<String> {
+        lines(&ical::parse(ics).unwrap().to_string())
+    }
+
+    #[test]
+    fn patch_preserves_unknown_data() {
+        for fixture in [THUNDERBIRD, APPLE] {
+            let out = patch_event(fixture, &rename("Renamed"), false, BERLIN, now()).unwrap();
+            let after = lines(&out);
+            let changed = ["SUMMARY", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE"];
+            for line in normalised(fixture) {
+                let name = line.split([':', ';']).next().unwrap_or("");
+                if changed.contains(&name) {
+                    continue;
+                }
+                assert!(after.contains(&line), "lost {line:?}\n{out}");
+            }
+            assert!(after.contains(&"SUMMARY:Renamed".to_string()));
+        }
+    }
+
+    #[test]
+    fn patch_bumps_sequence_only_for_timing() {
+        let renamed = patch_event(THUNDERBIRD, &rename("x"), false, BERLIN, now()).unwrap();
+        assert!(has(&renamed, "SEQUENCE:2"), "{renamed}");
+        let moved = EventInput {
+            start: Some("2027-01-15T20:00".into()),
+            ..Default::default()
+        };
+        let out = patch_event(THUNDERBIRD, &moved, false, BERLIN, now()).unwrap();
+        assert!(has(&out, "SEQUENCE:3"), "{out}");
+    }
+
+    #[test]
+    fn patch_sets_last_modified_and_dtstamp() {
+        let out = patch_event(THUNDERBIRD, &rename("x"), false, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "LAST-MODIFIED:20261219T100000Z") && has(&out, "DTSTAMP:20261219T100000Z"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn absent_fields_are_unchanged_and_clear_removes() {
+        let out = patch_event(THUNDERBIRD, &rename("x"), false, BERLIN, now()).unwrap();
+        assert!(has(&out, "LOCATION:Library"), "absent location kept");
+        let clear = EventInput {
+            clear: vec![EventField::Location],
+            ..Default::default()
+        };
+        let out = patch_event(THUNDERBIRD, &clear, false, BERLIN, now()).unwrap();
+        assert!(
+            !lines(&out).iter().any(|l| l.starts_with("LOCATION")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn alarms_patch_replaces_alarm_set() {
+        let p = EventInput {
+            alarms: Some(vec![10]),
+            ..Default::default()
+        };
+        let out = patch_event(THUNDERBIRD, &p, false, BERLIN, now()).unwrap();
+        assert_eq!(
+            lines(&out).iter().filter(|l| *l == "BEGIN:VALARM").count(),
+            1
+        );
+        assert!(has(&out, "TRIGGER:-PT10M"), "{out}");
+        assert!(!out.contains("Default Mozilla Description"));
+    }
+
+    #[test]
+    fn alarms_not_replaceable_when_absolute_alarm() {
+        let absolute = THUNDERBIRD.replace(
+            "TRIGGER;VALUE=DURATION:-PT30M",
+            "TRIGGER;VALUE=DATE-TIME:20270115T170000Z",
+        );
+        let p = EventInput {
+            alarms: Some(vec![10]),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_reason(patch_event(&absolute, &p, false, BERLIN, now())),
+            "alarms_not_replaceable"
+        );
+    }
+
+    #[test]
+    fn recurring_series_timing_needs_whole_series() {
+        let series = THUNDERBIRD.replace("SEQUENCE:2\r\n", "SEQUENCE:2\r\nRRULE:FREQ=WEEKLY\r\n");
+        let moved = EventInput {
+            start: Some("2027-01-15T20:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_reason(patch_event(&series, &moved, false, BERLIN, now())),
+            "recurring_series"
+        );
+        let out = patch_event(&series, &moved, true, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "DTSTART;TZID=Europe/Berlin:20270115T200000"),
+            "{out}"
+        );
+        assert!(
+            patch_event(&series, &rename("x"), false, BERLIN, now()).is_ok(),
+            "title needs no flag"
+        );
+    }
+
+    #[test]
+    fn series_with_override_refuses_time_change() {
+        let moved = EventInput {
+            start: Some("2026-04-06T10:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_reason(patch_event(WEEKLY, &moved, true, BERLIN, now())),
+            "series_has_exceptions"
+        );
+    }
+
+    #[test]
+    fn series_with_override_title_changes_master_only() {
+        let out = patch_event(WEEKLY, &rename("Daily sync"), false, BERLIN, now()).unwrap();
+        assert!(has(&out, "SUMMARY:Daily sync"));
+        assert!(
+            has(&out, "SUMMARY:Standup (moved)"),
+            "override keeps its title: {out}"
+        );
+    }
+
+    #[test]
+    fn event_with_attendees_refused() {
+        assert_eq!(
+            refused_reason(patch_event(INVITE, &rename("x"), false, BERLIN, now())),
+            "has_attendees"
+        );
+    }
+
+    #[test]
+    fn start_change_keeps_duration() {
+        let moved = EventInput {
+            start: Some("2027-01-15T21:00".into()),
+            ..Default::default()
+        };
+        let out = patch_event(THUNDERBIRD, &moved, false, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "DTEND;TZID=Europe/Berlin:20270115T230000"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn task_completion_sets_completed_and_percent() {
+        let p = TaskInput {
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        };
+        let out = patch_task(TASK, &p, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "STATUS:COMPLETED")
+                && has(&out, "COMPLETED:20261219T100000Z")
+                && has(&out, "PERCENT-COMPLETE:100"),
+            "{out}"
+        );
+        assert!(
+            has(&out, "SEQUENCE:1"),
+            "status change bumps SEQUENCE: {out}"
+        );
+    }
+
+    #[test]
+    fn reopening_task_removes_completed() {
+        let done = patch_task(
+            TASK,
+            &TaskInput {
+                status: Some(TaskStatus::Completed),
+                ..Default::default()
+            },
+            BERLIN,
+            now(),
+        )
+        .unwrap();
+        let open = patch_task(
+            &done,
+            &TaskInput {
+                status: Some(TaskStatus::NeedsAction),
+                ..Default::default()
+            },
+            BERLIN,
+            now(),
+        )
+        .unwrap();
+        assert!(has(&open, "STATUS:NEEDS-ACTION"));
+        assert!(
+            !lines(&open).iter().any(|l| l.starts_with("COMPLETED")),
+            "{open}"
+        );
+    }
+
+    #[test]
+    fn completing_recurring_task_refused() {
+        let recurring = TASK.replace(
+            "STATUS:IN-PROCESS",
+            "STATUS:IN-PROCESS\r\nRRULE:FREQ=WEEKLY",
+        );
+        let p = TaskInput {
+            status: Some(TaskStatus::Completed),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_reason(patch_task(&recurring, &p, BERLIN, now())),
+            "recurring_task"
+        );
+    }
+
+    #[test]
+    fn patch_event_on_task_is_invalid_argument() {
+        assert!(matches!(
+            patch_event(TASK, &rename("x"), false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            patch_task(THUNDERBIRD, &TaskInput::default(), BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
     }
 }
