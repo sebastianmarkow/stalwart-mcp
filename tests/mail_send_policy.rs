@@ -406,3 +406,34 @@ async fn delete_draft_is_conditional_on_the_state_it_checked() {
     assert!(!err, "{out}");
     assert!(state.lock().unwrap().destroyed);
 }
+
+/// M2: an address that only looks like an allowed one is not allowed, and
+/// is no duplicate of it.
+#[tokio::test]
+async fn lookalike_address_is_not_the_allowed_one() {
+    let (state, c, _server) = connect("mail.send_allowed_recipients = [\"kob@example.com\"]").await;
+    set(&state, |s| {
+        s.draft["to"] = json!([
+            {"name": null, "email": "kob@example.com"},
+            {"name": null, "email": "\u{212A}ob@example.com"}
+        ]);
+    });
+    let (err, out) = send(&c).await;
+    assert!(err, "{out}");
+    assert_eq!(out["reason"], "recipient_not_allowed");
+    assert!(
+        out["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("1 of the draft's 2")),
+        "{out}"
+    );
+    assert!(state.lock().unwrap().submissions.is_empty());
+    // The sender is compared the same way.
+    set(&state, |s| {
+        s.draft["to"] = json!([{"name": null, "email": "KOB@example.com"}]);
+        s.draft["from"] = json!([{"name": null, "email": "alice@example.\u{212A}om"}]);
+    });
+    let (_, out) = send(&c).await;
+    assert_eq!(out["reason"], "unknown_sender");
+    assert!(state.lock().unwrap().submissions.is_empty());
+}

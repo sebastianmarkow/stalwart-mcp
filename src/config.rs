@@ -135,7 +135,9 @@ pub struct MailConfig {
     pub send_limit_per_day: u32,
 }
 
-/// One entry of `mail.send_allowed_recipients`, in lower case.
+/// One entry of `mail.send_allowed_recipients`, its ASCII letters in lower
+/// case. Only ASCII case is folded when matching: Unicode lower-casing
+/// would turn look-alikes (the Kelvin sign) into the letters they imitate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllowedRecipient {
     /// `"*"`: any address.
@@ -149,7 +151,7 @@ pub enum AllowedRecipient {
 impl AllowedRecipient {
     /// Reads an entry: `*`, `*@domain` or an address.
     fn parse(entry: &str) -> Option<AllowedRecipient> {
-        let entry = entry.to_lowercase();
+        let entry = entry.to_ascii_lowercase();
         if entry == "*" {
             return Some(AllowedRecipient::Anyone);
         }
@@ -172,7 +174,7 @@ impl AllowedRecipient {
 impl AllowedRecipient {
     /// Whether this entry allows sending to `address`.
     pub fn allows(&self, address: &str) -> bool {
-        let address = address.to_lowercase();
+        let address = address.to_ascii_lowercase();
         match self {
             AllowedRecipient::Anyone => true,
             AllowedRecipient::Address(allowed) => address == *allowed,
@@ -843,6 +845,23 @@ mod tests {
             assert!(!domain.allows(other), "{other}");
         }
         assert!(AllowedRecipient::Anyone.allows("anyone@example.net"));
+    }
+
+    /// M2: only ASCII letters are folded. U+212A (the Kelvin sign) becomes
+    /// "k" under Unicode lower-casing and is another address.
+    #[test]
+    fn allowlist_folds_ascii_case_only() {
+        let kelvin_ob = "\u{212A}ob@example.com";
+        let entry = AllowedRecipient::parse("kob@example.com").unwrap();
+        assert!(entry.allows("Kob@Example.COM"));
+        assert!(!entry.allows(kelvin_ob));
+        let domain = AllowedRecipient::parse("*@kite.example.com").unwrap();
+        assert!(!domain.allows("bob@\u{212A}ite.example.com"));
+        // A non-ASCII entry stays what was written and matches only itself.
+        let written = AllowedRecipient::parse(kelvin_ob).unwrap();
+        assert_eq!(written, AllowedRecipient::Address(kelvin_ob.to_string()));
+        assert!(written.allows("\u{212A}OB@EXAMPLE.COM"));
+        assert!(!written.allows("kob@example.com"));
     }
 
     #[test]

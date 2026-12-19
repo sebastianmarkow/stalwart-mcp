@@ -93,7 +93,7 @@ impl Recipients {
                     let seen = out
                         .addresses
                         .iter()
-                        .any(|a| a.to_lowercase() == address.to_lowercase());
+                        .any(|a| a.to_ascii_lowercase() == address.to_ascii_lowercase());
                     if !seen {
                         out.addresses.push(address.to_string());
                     }
@@ -256,7 +256,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         Some(from) => identities(jmap)
             .await?
             .into_iter()
-            .find(|(_, _, address)| address.to_lowercase() == from.to_lowercase()),
+            .find(|(_, _, address)| address.to_ascii_lowercase() == from.to_ascii_lowercase()),
         None => None,
     };
     let Some((identity_id, _, mail_from)) = identity else {
