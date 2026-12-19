@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::caldav::AuthLatch;
 use crate::config::{Secret, StalwartConfig};
 use crate::error::ToolError;
+use crate::upstream::read_capped;
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -42,7 +43,6 @@ pub fn valid_id(id: &str) -> Result<&str, ToolError> {
 struct Session {
     account_id: String,
     api: url::Url,
-    max_objects_in_get: usize,
 }
 
 impl Session {
@@ -72,22 +72,12 @@ impl Session {
         api.set_path(&path);
         api.set_query(None);
         api.set_fragment(None);
-        let max_objects_in_get = session["capabilities"][CORE]["maxObjectsInGet"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MAX_OBJECTS_IN_GET);
         Ok(Session {
             account_id: account_id.to_string(),
             api,
-            max_objects_in_get,
         })
     }
 }
-
-/// Used when the session names no `maxObjectsInGet`: the smallest value RFC
-/// 8620 allows a server to have.
-const DEFAULT_MAX_OBJECTS_IN_GET: usize = 500;
 
 pub struct Jmap {
     http: reqwest::Client,
@@ -96,7 +86,14 @@ pub struct Jmap {
     user: String,
     password: Secret,
     session: Session,
+    roles: tokio::sync::Mutex<Option<(std::time::Instant, MailboxRoles)>>,
 }
+
+/// Each mailbox's id with its role (`inbox`, `junk`, ...), if it has one.
+pub type MailboxRoles = Arc<Vec<(String, Option<String>)>>;
+
+/// How long the mailbox roles are kept before they are read again.
+const ROLES_KEPT: Duration = Duration::from_secs(60);
 
 impl Jmap {
     /// Reads the session of the configured account.
@@ -124,8 +121,8 @@ impl Jmap {
             session: Session {
                 account_id: String::new(),
                 api: cfg.url.clone(),
-                max_objects_in_get: DEFAULT_MAX_OBJECTS_IN_GET,
             },
+            roles: tokio::sync::Mutex::new(None),
         };
         let url = cfg
             .url
@@ -146,9 +143,35 @@ impl Jmap {
         &self.session.account_id
     }
 
-    /// Most objects one `/get` may ask for.
-    pub fn max_objects_in_get(&self) -> usize {
-        self.session.max_objects_in_get
+    /// The account's mailboxes with their roles, read at most once a minute:
+    /// the tools need them to know which mailbox is Junk.
+    pub async fn mailbox_roles(&self) -> Result<MailboxRoles, ToolError> {
+        let mut kept = self.roles.lock().await;
+        if let Some((at, roles)) = kept.as_ref()
+            && at.elapsed() < ROLES_KEPT
+        {
+            return Ok(roles.clone());
+        }
+        let responses = self
+            .call(vec![(
+                "Mailbox/get",
+                json!({"ids": null, "properties": ["role"]}),
+            )])
+            .await?;
+        let roles: Vec<(String, Option<String>)> = responses[0]["list"]
+            .as_array()
+            .ok_or(ToolError::Upstream)?
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    m["id"].as_str()?.to_string(),
+                    m["role"].as_str().map(str::to_string),
+                ))
+            })
+            .collect();
+        let roles = Arc::new(roles);
+        *kept = Some((std::time::Instant::now(), roles.clone()));
+        Ok(roles)
     }
 
     /// One JMAP request with these method calls (name, arguments). The
@@ -175,7 +198,7 @@ impl Jmap {
     }
 
     /// Sends a GET (no body) or a JSON POST and parses the JSON answer.
-    /// 401 and 403 are `UpstreamAuth`; a 401 also trips the latch. A request
+    /// 401 and 403 are `UpstreamAuth` and trip the latch. A request
     /// refused for Stalwart's concurrency limit is retried. Bodies are
     /// parsed, never logged.
     async fn send(&self, url: url::Url, body: Option<String>) -> Result<Value, ToolError> {
@@ -217,7 +240,14 @@ impl Jmap {
                     self.latch.trip();
                     return Err(ToolError::UpstreamAuth);
                 }
-                let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
+                if status == StatusCode::FORBIDDEN {
+                    // Counts toward Stalwart's ban like a 401 (e.g. an
+                    // allowedIps mismatch): pause too.
+                    tracing::warn!("Stalwart refused the app password; pausing calls to it");
+                    self.latch.trip();
+                    return Err(ToolError::UpstreamAuth);
+                }
+                let text = read_capped(resp).await?;
                 (status, text)
             };
             if is_concurrency_limit(status, &text) {
@@ -238,10 +268,6 @@ impl Jmap {
                     tracing::warn!("unreadable JMAP response from Stalwart");
                     ToolError::Upstream
                 }),
-                StatusCode::FORBIDDEN => {
-                    tracing::warn!(%status, "Stalwart refused the app password");
-                    Err(ToolError::UpstreamAuth)
-                }
                 other => {
                     tracing::warn!(status = %other, "unexpected JMAP status from Stalwart");
                     Err(ToolError::Upstream)
@@ -292,9 +318,9 @@ fn loggable_type(kind: &str) -> &str {
 }
 
 /// Stalwart's answer to a request over the account's concurrency limit: 400
-/// with a JMAP `limit` problem naming `maxConcurrentRequests`.
+/// (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
 fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
-    if status != StatusCode::BAD_REQUEST {
+    if status != StatusCode::BAD_REQUEST && status != StatusCode::TOO_MANY_REQUESTS {
         return false;
     }
     serde_json::from_str::<Value>(body).is_ok_and(|problem| {
@@ -345,7 +371,6 @@ mod tests {
         let facts = Session::read(&base, &session("https://other.example.net/jmap/")).unwrap();
         assert_eq!(facts.api.as_str(), "https://mail.example.com/jmap/");
         assert_eq!(facts.account_id, "c");
-        assert_eq!(facts.max_objects_in_get, 500);
         // Userinfo, port and scheme of the session's URL are ignored too.
         let odd = Session::read(&base, &session("http://u:p@other.example.net:81/api/x")).unwrap();
         assert_eq!(odd.api.as_str(), "https://mail.example.com/api/x");
@@ -425,6 +450,11 @@ mod tests {
     fn limit_problem_is_recognised() {
         let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
         assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
+        assert!(is_concurrency_limit(StatusCode::TOO_MANY_REQUESTS, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"type":"about:blank","status":429}"#
+        ));
         assert!(!is_concurrency_limit(StatusCode::OK, body));
         assert!(!is_concurrency_limit(
             StatusCode::BAD_REQUEST,
@@ -446,14 +476,34 @@ mod tests {
         StalwartConfig,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        stand_in_with(status, String::new(), String::new()).await
+    }
+
+    /// As `stand_in`, answering a GET with `session` and a POST with `api`.
+    async fn stand_in_with(
+        status: StatusCode,
+        session: String,
+        api: String,
+    ) -> (
+        StalwartConfig,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let hits = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
-        let app = axum::Router::new().fallback(move || {
+        let app = axum::Router::new().fallback(move |method: axum::http::Method| {
             let counter = counter.clone();
+            let body = if method == axum::http::Method::GET {
+                session.clone()
+            } else {
+                api.clone()
+            };
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                axum::http::StatusCode::from_u16(status.as_u16()).unwrap()
+                (
+                    axum::http::StatusCode::from_u16(status.as_u16()).unwrap(),
+                    body,
+                )
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -480,13 +530,101 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "only the first reaches it");
     }
 
+    /// A 403 (e.g. the app password used from an address it is not
+    /// allowed from) counts toward Stalwart's ban like a 401.
     #[tokio::test]
-    async fn forbidden_is_upstream_auth_without_tripping_the_latch() {
-        let (cfg, _hits) = stand_in(StatusCode::FORBIDDEN).await;
+    async fn forbidden_trips_the_latch_like_a_rejected_password() {
+        use std::sync::atomic::Ordering;
+        let (cfg, hits) = stand_in(StatusCode::FORBIDDEN).await;
         let latch = std::sync::Arc::new(AuthLatch::default());
-        let r = Jmap::connect_with(&cfg, latch.clone()).await;
-        assert_eq!(r.err(), Some(ToolError::UpstreamAuth));
+        for _ in 0..3 {
+            let r = Jmap::connect_with(&cfg, latch.clone()).await;
+            assert_eq!(r.err(), Some(ToolError::UpstreamAuth));
+        }
+        assert!(latch.tripped());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the first reaches it");
+    }
+
+    /// A session without a mail account is a successful login with too few
+    /// permissions: no pause, the next call asks again.
+    #[tokio::test]
+    async fn session_without_mail_account_does_not_trip_the_latch() {
+        use std::sync::atomic::Ordering;
+        let mut no_mail = session("/jmap/");
+        no_mail["primaryAccounts"] = json!({"urn:ietf:params:jmap:principals": "c"});
+        let (cfg, hits) = stand_in_with(StatusCode::OK, no_mail.to_string(), String::new()).await;
+        let latch = std::sync::Arc::new(AuthLatch::default());
+        for _ in 0..2 {
+            let r = Jmap::connect_with(&cfg, latch.clone()).await;
+            assert_eq!(r.err(), Some(ToolError::UpstreamAuth));
+        }
         assert!(!latch.tripped());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// So is a method refused as `forbidden`.
+    #[tokio::test]
+    async fn forbidden_method_does_not_trip_the_latch() {
+        use std::sync::atomic::Ordering;
+        let refused = json!({"methodResponses": [["error", {"type": "forbidden"}, "0"]]});
+        let (cfg, hits) = stand_in_with(
+            StatusCode::OK,
+            session("/jmap/").to_string(),
+            refused.to_string(),
+        )
+        .await;
+        let latch = std::sync::Arc::new(AuthLatch::default());
+        let jmap = Jmap::connect_with(&cfg, latch.clone()).await.unwrap();
+        assert_eq!(jmap.account_id(), "c");
+        for _ in 0..2 {
+            let r = jmap.call(vec![("Mailbox/get", json!({}))]).await;
+            assert_eq!(r, Err(ToolError::UpstreamAuth));
+        }
+        assert!(!latch.tripped());
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "the session and both calls");
+    }
+
+    #[tokio::test]
+    async fn mailbox_roles_are_read_once_and_kept() {
+        use std::sync::atomic::Ordering;
+        let boxes = json!({"methodResponses": [["Mailbox/get", {"list": [
+            {"id": "a", "role": "inbox"},
+            {"id": "j", "role": "junk"},
+            {"id": "u", "role": null}
+        ]}, "0"]]});
+        let (cfg, hits) = stand_in_with(
+            StatusCode::OK,
+            session("/jmap/").to_string(),
+            boxes.to_string(),
+        )
+        .await;
+        let jmap = Jmap::connect(&cfg).await.unwrap();
+        for _ in 0..3 {
+            let roles = jmap.mailbox_roles().await.unwrap();
+            assert_eq!(
+                *roles,
+                vec![
+                    ("a".to_string(), Some("inbox".to_string())),
+                    ("j".to_string(), Some("junk".to_string())),
+                    ("u".to_string(), None),
+                ]
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "the session and one request"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_refused() {
+        // A valid session, but larger than any answer Stalwart should give.
+        let mut huge = session("/jmap/");
+        huge["padding"] = json!("x".repeat(crate::upstream::MAX_RESPONSE_BYTES));
+        let (cfg, _hits) = stand_in_with(StatusCode::OK, huge.to_string(), String::new()).await;
+        let r = Jmap::connect(&cfg).await;
+        assert_eq!(r.err(), Some(ToolError::Upstream));
     }
 
     #[tokio::test]

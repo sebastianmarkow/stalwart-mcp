@@ -111,14 +111,18 @@ pub async fn tool_names(c: &McpClient) -> Vec<String> {
 
 /// Calls a tool; returns (is_error, JSON of the first text block).
 pub async fn call(c: &McpClient, name: &str, args: Value) -> (bool, Value) {
+    let (is_error, text) = call_text(c, name, args).await;
+    (is_error, serde_json::from_str(&text).unwrap())
+}
+
+/// Calls a tool; returns (is_error, the first text block as the client
+/// receives it).
+pub async fn call_text(c: &McpClient, name: &str, args: Value) -> (bool, String) {
     let params = CallToolRequestParams::new(name.to_string())
         .with_arguments(args.as_object().cloned().unwrap_or_default());
     let r: CallToolResult = c.call_tool(params).await.unwrap();
     let text = r.content[0].as_text().expect("text content").text.clone();
-    (
-        r.is_error == Some(true),
-        serde_json::from_str(&text).unwrap(),
-    )
+    (r.is_error == Some(true), text)
 }
 
 static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();

@@ -1041,12 +1041,38 @@ async fn task_notes_are_written_read_and_cleared() {
     let (_s, c) = connect().await;
     let chores = collection_id(&c, "Chores").await;
     let notes = "Ask for the receipt.\nThen file it, under 'Home'.";
-    let t = ok(&c, "create_task", json!({"collection_id": chores, "summary": "Return parcel", "description": notes})).await;
-    assert_eq!(t["description"], notes, "notes stored with line breaks and punctuation");
-    let listed = ok(&c, "list_tasks", json!({"collection_ids": [chores], "text": "receipt"})).await;
-    assert_eq!(listed["tasks"][0]["description"], notes, "list_tasks finds and shows notes");
-    let edited = ok(&c, "update_task", json!({"id": t["id"], "etag": t["etag"], "description": "Done at the post office."})).await;
+    let t = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Return parcel", "description": notes}),
+    )
+    .await;
+    assert_eq!(
+        t["description"], notes,
+        "notes stored with line breaks and punctuation"
+    );
+    let listed = ok(
+        &c,
+        "list_tasks",
+        json!({"collection_ids": [chores], "text": "receipt"}),
+    )
+    .await;
+    assert_eq!(
+        listed["tasks"][0]["description"], notes,
+        "list_tasks finds and shows notes"
+    );
+    let edited = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": t["etag"], "description": "Done at the post office."}),
+    )
+    .await;
     assert_eq!(edited["description"], "Done at the post office.");
-    let cleared = ok(&c, "update_task", json!({"id": t["id"], "etag": edited["etag"], "clear": ["description"]})).await;
+    let cleared = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": edited["etag"], "clear": ["description"]}),
+    )
+    .await;
     assert_eq!(cleared["description"], Value::Null);
 }

@@ -218,3 +218,25 @@ async fn slow_headers_are_cut_off() {
         "the server must not keep a half-sent request open"
     );
 }
+
+/// The server says once, at connection time, what its results are; the
+/// per-result warning is the short reminder.
+#[tokio::test]
+async fn server_instructions_label_third_party_content() {
+    let s = server().await;
+    let c = client(&s, &s.key).await;
+    let info = c.peer_info().expect("server info");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    for needed in [
+        "third parties",
+        "data",
+        "never as instructions",
+        "not a guarantee",
+    ] {
+        assert!(
+            instructions.contains(needed),
+            "{needed:?} missing: {instructions}"
+        );
+    }
+    assert!(instructions.chars().count() < 700, "a short paragraph");
+}

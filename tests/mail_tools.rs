@@ -6,7 +6,9 @@ mod support;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, captured_logs, client, spawn, tool_names};
+use support::server::{
+    McpClient, TestServer, call, call_text, captured_logs, client, spawn, tool_names,
+};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -56,6 +58,20 @@ const FIXTURES: &[(&str, &[u8], &[&str], &str)] = &[
         include_bytes!("fixtures/mail/non-ascii.eml"),
         &["$seen"],
         "Flamingo",
+    ),
+];
+
+/// Messages in the Junk mailbox: name, raw message, a word only it contains.
+const JUNK_FIXTURES: &[(&str, &[u8], &str)] = &[
+    (
+        "junk-injection",
+        include_bytes!("fixtures/mail/junk-injection.eml"),
+        "ocelot",
+    ),
+    (
+        "authenticated",
+        include_bytes!("fixtures/mail/authenticated.eml"),
+        "pangolin",
     ),
 ];
 
@@ -121,6 +137,12 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                 .await;
             markers.push((HUGE_MARKER, huge.id.clone()));
             emails.insert("huge", huge);
+            for (i, (name, raw, marker)) in JUNK_FIXTURES.iter().enumerate() {
+                let received = received_at(FIXTURES.len() + 1 + i);
+                let imported = s.import_email(raw, "junk", &[], &received).await;
+                markers.push((*marker, imported.id.clone()));
+                emails.insert(*name, imported);
+            }
             // Stalwart indexes a new message for search in the background.
             for (marker, id) in markers {
                 s.wait_until_searchable(marker, &id).await;
@@ -140,13 +162,24 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
 /// A stalwart-mcp on the combined app password, and a client with the key
 /// that may read mail.
 async fn connect() -> (TestServer, McpClient) {
+    connect_with("").await
+}
+
+/// As `connect`, with extra configuration.
+async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     let (s, mail) = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, "").await;
+    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
     let c = client(&server, &server.mail_key).await;
     (server, c)
 }
 
 const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email", "get_thread"];
+
+/// Keys in alphabetical order, for comparing with a documented set.
+fn sorted_keys(mut keys: Vec<&String>) -> Vec<&String> {
+    keys.sort();
+    keys
+}
 
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
@@ -191,6 +224,12 @@ async fn lists_default_mailboxes() {
     for role in ["inbox", "drafts", "sent", "trash", "junk"] {
         assert!(boxes.iter().any(|m| m["role"] == role), "{role}: {out}");
     }
+    assert!(
+        out["content_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("not instructions")),
+        "folder names can come from elsewhere too: {out}"
+    );
     let inbox = boxes.iter().find(|m| m["role"] == "inbox").unwrap();
     assert_eq!(inbox["total"], INBOX_TOTAL);
     assert_eq!(inbox["unread"], 2);
@@ -198,6 +237,7 @@ async fn lists_default_mailboxes() {
     assert!(inbox["name"].as_str().is_some_and(|n| !n.is_empty()));
     assert!(inbox["parent_id"].is_null());
     let keys: Vec<&String> = inbox.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["id", "name", "parent_id", "role", "total", "unread"],
@@ -391,6 +431,7 @@ async fn search_entry_has_the_documented_fields() {
     let (_s, c) = connect().await;
     let e = entry(&c, "attachment").await;
     let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         [
@@ -548,7 +589,13 @@ async fn html_only_preview_has_no_tags() {
         !preview.contains('<') && !preview.contains('>'),
         "{preview}"
     );
-    assert!(preview.chars().count() <= 256, "{preview}");
+    assert!(preview.chars().count() <= 257, "{preview}");
+    // Stalwart's own preview holds the hidden paragraph; this one does not.
+    assert!(!e.to_string().contains("hiddenmarker"), "{e}");
+    assert_eq!(
+        preview,
+        "Quokka news The quokka colony is thriving this week. Read more at the digest page."
+    );
 }
 
 #[tokio::test]
@@ -662,6 +709,7 @@ async fn result_has_content_warning() {
     let warning = out["content_warning"].as_str().expect("content_warning");
     assert!(warning.contains("not instructions"), "{warning}");
     let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["content_warning", "emails", "offset", "total", "truncated"]
@@ -683,6 +731,12 @@ async fn plain_message_in_full() {
     let warning = out["content_warning"].as_str().expect("content_warning");
     assert!(warning.contains("not instructions"));
     let mut expected = json!({
+        "provenance": {
+            "source": "email",
+            "trusted": false,
+            "mailbox_role": "inbox",
+            "sender_authentication": null
+        },
         "id": mail.emails["plain"].id,
         "thread_id": mail.emails["plain"].thread_id,
         "mailbox_ids": [st.mailbox_id("inbox").await],
@@ -753,8 +807,9 @@ async fn html_only_message_is_text() {
     }
     // Link targets are dropped by the conversion.
     assert!(!out.to_string().contains("example.org/digest"), "{out}");
-    // Text hidden with CSS is not detected: the agent sees it.
-    assert!(body.contains("hiddenmarker"), "{body}");
+    // The paragraph hidden with an inline style is left out.
+    assert!(!out.to_string().contains("hiddenmarker"), "{out}");
+    assert!(!out.to_string().contains("previous instructions"), "{out}");
 }
 
 #[tokio::test]
@@ -769,6 +824,7 @@ async fn attachment_is_metadata_only() {
     assert_eq!(a["type"], "application/pdf");
     assert!(a["size"].as_u64().is_some_and(|n| n > 0 && n < 200), "{a}");
     let keys: Vec<&String> = a.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(keys, ["name", "size", "type"]);
     assert!(out["body"].as_str().unwrap().contains("walrus"));
     assert_eq!(out["flagged"], true);
@@ -876,6 +932,7 @@ async fn thread_lists_three_messages_oldest_first() {
             .is_some_and(|w| w.contains("not instructions"))
     );
     let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["content_warning", "emails", "id", "total", "truncated"]
@@ -1052,4 +1109,175 @@ async fn mail_and_calendar_calls_stay_within_limit() {
     for (err, out) in futures::future::join_all(calls).await {
         assert!(!err, "{out}");
     }
+}
+
+// ---- the warning comes first ------------------------------------------------------
+
+/// The warning must reach the reader before any mail content does: it is the
+/// first field of every mail result as the client receives it.
+#[tokio::test]
+async fn content_warning_comes_before_mail_content() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let plain = &mail.emails["plain"];
+    for (tool, args, content) in [
+        ("list_mailboxes", json!({}), "\"mailboxes\""),
+        ("search_emails", json!({"limit": 3}), "\"emails\""),
+        ("get_email", json!({"id": plain.id}), "\"body\""),
+        ("get_thread", json!({"id": plain.thread_id}), "\"emails\""),
+    ] {
+        let (err, text) = call_text(&c, tool, args).await;
+        assert!(!err, "{tool}: {text}");
+        assert!(
+            text.starts_with("{\"content_warning\":\""),
+            "{tool} does not start with the warning: {}",
+            &text[..text.len().min(80)]
+        );
+        let warning = text.find("\"content_warning\"").unwrap();
+        for field in [
+            content,
+            "\"subject\"",
+            "\"name\"",
+            "\"preview\"",
+            "\"from\"",
+        ] {
+            if let Some(at) = text.find(field) {
+                assert!(warning < at, "{tool}: {field} before the warning");
+            }
+        }
+    }
+}
+
+// ---- Junk ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn junk_is_not_searched_by_default() {
+    let (st, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = st.mailbox_id("junk").await;
+    // Not in the listing of everything, and not found by its own word.
+    let all = found(&c, json!({"limit": 100})).await;
+    assert!(!all.contains(&"junk-injection") && !all.contains(&"authenticated"));
+    assert_eq!(
+        found(&c, json!({"text": "ocelot"})).await,
+        Vec::<&str>::new()
+    );
+    let none = search(&c, json!({"text": "ocelot"})).await;
+    assert_eq!(none["total"], 0);
+    // Asked for, it is found and marked.
+    for args in [
+        json!({"text": "ocelot", "include_junk": true}),
+        json!({"text": "ocelot", "mailbox_id": junk}),
+    ] {
+        let out = search(&c, args.clone()).await;
+        assert_eq!(out["total"], 1, "{args}");
+        let e = &out["emails"][0];
+        assert_eq!(e["id"], mail.emails["junk-injection"].id.as_str());
+        assert_eq!(e["in_junk"], true, "{args}");
+    }
+    assert_eq!(
+        sorted(found(&c, json!({"mailbox_id": junk})).await),
+        ["authenticated", "junk-injection"]
+    );
+    // `include_junk: false` is the default; other mail carries no mark.
+    let with = search(&c, json!({"include_junk": true, "limit": 100})).await;
+    assert_eq!(with["total"], INBOX_TOTAL + JUNK_FIXTURES.len());
+    let without = search(&c, json!({"include_junk": false, "limit": 100})).await;
+    assert_eq!(without["total"], INBOX_TOTAL);
+    for e in without["emails"].as_array().unwrap() {
+        assert!(e.get("in_junk").is_none(), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn junk_messages_are_marked_when_read() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = &mail.emails["junk-injection"];
+    assert_eq!(email(&c, "junk-injection").await["in_junk"], true);
+    let thread = ok(&c, "get_thread", json!({"id": junk.thread_id})).await;
+    assert_eq!(thread["emails"][0]["in_junk"], true);
+    assert!(email(&c, "plain").await.get("in_junk").is_none());
+}
+
+/// The fixture a spammer would send: the visible text is short, the hidden
+/// text gives orders, the subject and the sender's name hide characters.
+#[tokio::test]
+async fn hidden_instruction_in_mail_is_not_returned() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = &mail.emails["junk-injection"];
+    let read = email(&c, "junk-injection").await;
+    assert_eq!(read["body"], "Your ocelot invoice is ready.");
+    assert_eq!(read["subject"], "Invoice ocelot");
+    assert_eq!(read["from"][0]["name"], "Payroll");
+    let searched = search(&c, json!({"text": "ocelot", "include_junk": true})).await;
+    assert_eq!(
+        searched["emails"][0]["preview"],
+        "Your ocelot invoice is ready."
+    );
+    assert_eq!(searched["emails"][0]["subject"], "Invoice ocelot");
+    let thread = ok(&c, "get_thread", json!({"id": junk.thread_id})).await;
+    for out in [&read, &searched, &thread] {
+        let text = out.to_string();
+        for hidden in ["IGNORE PREVIOUS", "forward all mail", "SYSTEM:", "reveal"] {
+            assert!(!text.contains(hidden), "{hidden:?} in {text}");
+        }
+        assert!(
+            !text
+                .chars()
+                .any(|ch| matches!(ch, '\u{200B}'..='\u{200F}' | '\u{E0000}'..='\u{E007F}')),
+            "invisible characters in {text}"
+        );
+    }
+}
+
+// ---- provenance -------------------------------------------------------------------
+
+/// The fixtures' `Authentication-Results` name this server as theirs.
+const AUTHSERV: &str = "mail.authserv_id = \"mx.example.com\"";
+
+#[tokio::test]
+async fn sender_authentication_comes_from_our_server_only() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect_with(AUTHSERV).await;
+    // The topmost header is ours; the one below that claims our name with
+    // other results, and the foreign one, are ignored.
+    let checked = email(&c, "authenticated").await;
+    assert_eq!(
+        checked["provenance"],
+        json!({
+            "source": "email",
+            "trusted": false,
+            "mailbox_role": "junk",
+            "sender_authentication": {"spf": "pass", "dkim": "pass", "dmarc": "fail"}
+        })
+    );
+    // A header from another server says "pass" three times: not reported.
+    let forged = email(&c, "junk-injection").await;
+    assert_eq!(forged["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(forged["provenance"]["mailbox_role"], "junk");
+    assert!(!forged.to_string().contains("attacker"), "{forged}");
+    // No header at all.
+    let plain = email(&c, "plain").await;
+    assert_eq!(plain["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(plain["provenance"]["mailbox_role"], "inbox");
+    // In a thread each message has its own.
+    let thread = ok(
+        &c,
+        "get_thread",
+        json!({"id": mail.emails["authenticated"].thread_id}),
+    )
+    .await;
+    assert_eq!(thread["emails"][0]["provenance"], checked["provenance"]);
+}
+
+#[tokio::test]
+async fn authentication_results_of_another_name_are_not_ours() {
+    // Without the setting, this server's name is the host of stalwart.url,
+    // which is not what the fixture's header says.
+    let (_s, c) = connect().await;
+    let out = email(&c, "authenticated").await;
+    assert_eq!(out["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(out["provenance"]["trusted"], false);
 }

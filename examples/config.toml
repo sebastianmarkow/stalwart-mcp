@@ -34,6 +34,14 @@ password_file = "stalwart-app-password"
 # The app password's expiry date; the server warns 14 days ahead.
 # password_expires = "2027-06-30"
 
+# Mail tools report what Stalwart found when it received a message (SPF, DKIM,
+# DMARC) only from Authentication-Results headers that carry Stalwart's own
+# name; headers with any other name arrive with the mail and can be forged.
+# The name defaults to the host of stalwart.url. Set it when Stalwart's host
+# name (what it writes into that header) differs.
+# [mail]
+# authserv_id = "mail.example.com"
+
 # One entry per client. Generate with:
 #   stalwart-mcp keygen --name <name> --access <read|write>
 # "read" keys see and call only the read tools; "write" keys see all tools.

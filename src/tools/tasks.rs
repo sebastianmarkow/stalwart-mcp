@@ -147,13 +147,14 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let offset = args.offset.unwrap_or(0) as usize;
     let page: Vec<Value> = found.into_iter().skip(offset).map(|(_, _, v)| v).collect();
     let (tasks, truncated) = super::fit(page, limit);
+    // The warning first: it has to be read before the content.
     let mut out = json!({
+        "content_warning": super::CALENDAR_CONTENT_WARNING,
         "tasks": tasks,
         "total": total,
         "offset": offset,
         "truncated": truncated || cut_by_server,
         "time_zone": tz.name(),
-        "content_warning": super::CALENDAR_CONTENT_WARNING,
     });
     if cut_by_server {
         out["warnings"] = json!([

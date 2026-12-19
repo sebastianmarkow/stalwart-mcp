@@ -161,11 +161,12 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
                 .into(),
         );
     }
+    // The warning first: it has to be read before the content.
     let mut out = json!({
+        "content_warning": super::CALENDAR_CONTENT_WARNING,
         "events": events,
         "truncated": truncated,
         "time_zone": tz.name(),
-        "content_warning": super::CALENDAR_CONTENT_WARNING,
     });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
