@@ -13,7 +13,12 @@ pub fn strip_invisible(text: &str) -> String {
     text.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
-fn is_invisible(c: char) -> bool {
+/// Whether `text` holds a character `strip_invisible` would remove.
+pub fn has_invisible(text: &str) -> bool {
+    text.chars().any(is_invisible)
+}
+
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{8}'
@@ -38,8 +43,8 @@ fn is_invisible(c: char) -> bool {
 }
 
 /// Whether `address` can be used as a mail address here: exactly one `@`
-/// with something on both sides, no white space or control characters, at
-/// most 254 characters. Deliberately loose about everything else.
+/// with something on both sides, no white space, control or invisible characters,
+/// at most 254 characters. Deliberately loose about everything else.
 pub fn is_address(address: &str) -> bool {
     let mut parts = address.split('@');
     let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -48,7 +53,9 @@ pub fn is_address(address: &str) -> bool {
     !local.is_empty()
         && !domain.is_empty()
         && address.chars().count() <= 254
-        && !address.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !address
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || is_invisible(c))
 }
 
 #[cfg(test)]

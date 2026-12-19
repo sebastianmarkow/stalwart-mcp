@@ -4,13 +4,13 @@
 
 use serde_json::{Value, json};
 
-use super::mail::{Mailboxes, list};
+use super::mail::{Mailboxes, fetch_email};
 use super::mail_write::{MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::{loggable_type, method_results, valid_id};
-use crate::text::is_address;
+use crate::text::{has_invisible, is_address};
 
 /// Sent mail cannot be taken back, and sending twice sends twice.
 const SEND: Hints = Hints {
@@ -105,6 +105,23 @@ impl Recipients {
     }
 }
 
+/// Whether the subject, a name or the text of a draft (an `Email/get`
+/// object with its text body values) holds characters the read tools
+/// strip: the reviewer would see another message than the one sent.
+fn has_hidden_characters(email: &Value) -> bool {
+    let hidden = |v: &Value| v.as_str().is_some_and(has_invisible);
+    let names = ["from", "to", "cc", "bcc", "replyTo"]
+        .into_iter()
+        .filter_map(|field| email[field].as_array())
+        .flatten()
+        // An address with such a character is no usable address at all.
+        .any(|entry| hidden(&entry["name"]));
+    let body = email["bodyValues"]
+        .as_object()
+        .is_some_and(|values| values.values().any(|v| hidden(&v["value"])));
+    hidden(&email["subject"]) || names || body
+}
+
 fn refused(reason: &'static str, hint: impl Into<String>) -> ToolError {
     ToolError::refused(reason, hint)
 }
@@ -126,18 +143,8 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     let mut sends = ctx.sending.lock().await;
     let boxes = Mailboxes::of(ctx).await?;
 
-    let responses = jmap
-        .call(vec![(
-            "Email/get",
-            json!({
-                "ids": [id],
-                "properties": ["mailboxIds", "keywords", "from", "to", "cc", "bcc"]
-            }),
-        )])
-        .await?;
-    let email = list(&responses[0], "list")?
-        .first()
-        .ok_or(ToolError::NotFound)?;
+    // The whole message, as get_email reads it for the reviewer.
+    let email = &fetch_email(ctx, id).await?;
     if !boxes.is_draft(email) {
         return Err(refused(
             "not_a_draft",
@@ -148,6 +155,14 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         return Err(refused(
             "already_sent",
             "this draft was sent already; it only could not be moved out of Drafts",
+        ));
+    }
+
+    if has_hidden_characters(email) {
+        return Err(refused(
+            "hidden_characters",
+            "the draft holds characters a reader cannot see (get_email leaves them out), so \
+             it cannot be reviewed as it would be sent; write it again without them",
         ));
     }
 

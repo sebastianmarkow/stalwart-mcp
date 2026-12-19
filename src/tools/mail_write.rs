@@ -9,7 +9,7 @@ use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
-use crate::text::is_address;
+use crate::text::{has_invisible, is_address, is_invisible};
 
 /// Recipients of one message: `to`, `cc` and `bcc` together.
 pub(super) const MAX_RECIPIENTS: usize = 50;
@@ -163,6 +163,12 @@ fn invalid(message: impl Into<String>) -> ToolError {
     ToolError::InvalidArgument(message.into())
 }
 
+/// Whether a one-line field holds what it may not: control characters
+/// (line breaks among them) or characters no reader sees.
+fn unprintable(text: &str) -> bool {
+    text.chars().any(char::is_control) || has_invisible(text)
+}
+
 /// Checks a draft's input against the bounds. The messages name the field
 /// and the rule, never the value.
 fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
@@ -189,21 +195,21 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
                 )));
             }
             if let Some(name) = &r.name
-                && (name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control))
+                && (name.chars().count() > MAX_NAME_CHARS || unprintable(name))
             {
                 return Err(invalid(format!(
                     "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
-                     characters or line breaks"
+                     characters, line breaks or invisible characters"
                 )));
             }
         }
     }
     if let Some(subject) = &a.subject
-        && (subject.chars().count() > MAX_SUBJECT_CHARS || subject.chars().any(char::is_control))
+        && (subject.chars().count() > MAX_SUBJECT_CHARS || unprintable(subject))
     {
         return Err(invalid(format!(
-            "subject has at most {MAX_SUBJECT_CHARS} characters and no control characters or \
-             line breaks"
+            "subject has at most {MAX_SUBJECT_CHARS} characters and no control characters, \
+             line breaks or invisible characters"
         )));
     }
     if a.body.chars().count() > MAX_DRAFT_BODY_CHARS {
@@ -211,13 +217,16 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
             "body has at most {MAX_DRAFT_BODY_CHARS} characters"
         )));
     }
-    if a.body
-        .chars()
-        .any(|c| c.is_control() && c != '\n' && c != '\t')
-    {
+    // A reader of the draft is shown it without invisible characters
+    // (zero-width, bidirectional controls, variation selectors, tags):
+    // what cannot be reviewed is not written.
+    let body_control = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if a.body.chars().any(body_control) || has_invisible(&a.body) {
         return Err(invalid(
             "body may hold no control characters but line feeds and tabs (end lines with a \
-             line feed only)",
+             line feed only) and no invisible characters (zero-width characters, \
+             bidirectional controls, variation selectors such as the one after some emoji, \
+             tag characters)",
         ));
     }
     if let Some(key) = &a.idempotency_key
@@ -321,6 +330,7 @@ fn reply_subject(original: Option<&str>) -> String {
         .unwrap_or_default()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !is_invisible(*c))
         .collect();
     let line = line.trim();
     let subject = if line.is_empty() {
@@ -690,6 +700,11 @@ mod tests {
         assert_eq!(
             reply_subject(Some("Hello\r\nBcc: eve@example.org\u{0}")),
             "Re: Hello  Bcc: eve@example.org"
+        );
+        // Nor what a reader would not see: such a draft could not be sent.
+        assert_eq!(
+            reply_subject(Some("Invoice\u{200B}\u{E0049} due\u{FE0F}")),
+            "Re: Invoice due"
         );
         let long = reply_subject(Some(&"s".repeat(5000)));
         assert_eq!(long.chars().count(), MAX_SUBJECT_CHARS);

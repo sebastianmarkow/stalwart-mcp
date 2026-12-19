@@ -526,6 +526,49 @@ async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
     assert_eq!(out["existing"], false);
 }
 
+/// I2: what get_email would strip before a reviewer sees it must not get
+/// into a draft: tag characters, zero-width and bidirectional controls,
+/// variation selectors.
+#[tokio::test]
+async fn characters_a_reviewer_cannot_see_are_refused() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let subject = "Hidden characters";
+    let hidden = [
+        "\u{E0049}\u{E0067}",
+        "\u{200B}",
+        "\u{202E}",
+        "\u{FE0F}",
+        "\u{AD}",
+        "\u{2060}",
+    ];
+    for h in hidden {
+        let cases = [
+            (
+                "body",
+                json!({"to": bob(), "subject": subject, "body": format!("Hello{h} Bob")}),
+            ),
+            (
+                "subject",
+                json!({"to": bob(), "subject": format!("{subject}{h}"), "body": "x"}),
+            ),
+            (
+                "name",
+                json!({"to": [{"email": "bob@example.com", "name": format!("Bob{h}")}], "subject": subject, "body": "x"}),
+            ),
+            (
+                "address",
+                json!({"to": bob(), "cc": [{"email": format!("bo{h}b@example.com")}], "subject": subject, "body": "x"}),
+            ),
+        ];
+        for (field, args) in cases {
+            let out = fails(&c, "create_draft", args).await;
+            assert_eq!(out["error"], "invalid_argument", "{field} {h:?}: {out}");
+        }
+    }
+    assert!(drafts_with_subject(s, mail, subject).await.is_empty());
+}
+
 // ---- delete_draft -----------------------------------------------------------
 
 #[tokio::test]

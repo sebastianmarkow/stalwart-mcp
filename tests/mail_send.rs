@@ -883,3 +883,65 @@ async fn delete_racing_a_send_never_destroys_the_sent_message() {
         }
     }
 }
+
+/// I2: a draft from another mail client with characters get_email strips
+/// is not sent: the reviewer would approve something else than what goes out.
+#[tokio::test]
+async fn foreign_draft_with_hidden_characters_is_not_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    // U+E0049 (a tag character) as UTF-8 and as an encoded word.
+    let tag = "\u{E0049}";
+    let encoded = "=F3=A0=81=89";
+    let cases = [
+        (
+            "body",
+            "To: Bob Example <bob@example.com>\r\nSubject: Send: hidden body\r\n".to_string(),
+            format!("Pay the invoice.{tag}{tag}"),
+        ),
+        (
+            "subject",
+            format!(
+                "To: Bob Example <bob@example.com>\r\nSubject: =?utf-8?Q?Send:_hidden_subject{encoded}?=\r\n"
+            ),
+            "x".to_string(),
+        ),
+        (
+            "name",
+            format!(
+                "To: =?utf-8?Q?Bob{encoded}?= <bob@example.com>\r\nSubject: Send: hidden name\r\n"
+            ),
+            "x".to_string(),
+        ),
+    ];
+    for (n, (what, headers, body)) in cases.iter().enumerate() {
+        let raw = format!(
+            "From: Alice Example <alice@example.com>\r\n{headers}\
+             Message-ID: <hidden-{n}@example.com>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{body}\r\n"
+        );
+        let id = s
+            .import_email(
+                raw.as_bytes(),
+                "drafts",
+                &["$draft", "$seen"],
+                "2026-11-07T09:00:00Z",
+            )
+            .await
+            .id;
+        // The harness stored what this test means to test.
+        let stored = s.email(&id, &["subject", "to", "preview"]).await;
+        assert!(stored.to_string().contains(tag), "{what}: {stored}");
+        refused(
+            &sender,
+            "send_draft",
+            json!({"id": id}),
+            "hidden_characters",
+        )
+        .await;
+        still_a_draft(s, mail, &id).await;
+    }
+    for subject in ["Send: hidden body", "Send: hidden name"] {
+        assert_eq!(bob_has(s, subject, 1, 1).await, 0);
+    }
+}
