@@ -374,3 +374,80 @@ async fn every_tool_has_title_and_hints() {
         }
     }
 }
+
+// ---- Stalwart's write refusals --------------------------------------------
+
+#[tokio::test]
+async fn unparseable_data_is_invalid_argument_not_conflict() {
+    let s = shared().await;
+    let d = dav(s).await;
+    let href = format!("{}default/garbage.ics", d.home());
+    let r = d
+        .put(&href, "this is not iCalendar", Precondition::IfNoneMatch)
+        .await;
+    assert!(matches!(r, Err(ToolError::InvalidArgument(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn task_into_event_only_collection_is_invalid_argument() {
+    let s = stalwart().await;
+    let d = dav(s).await;
+    let href = format!("{}work/todo.ics", d.home());
+    let todo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VTODO\r\nUID:todo-in-work\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:x\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let r = d.put(&href, todo, Precondition::IfNoneMatch).await;
+    assert!(matches!(r, Err(ToolError::InvalidArgument(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn changing_uid_is_invalid_argument() {
+    let s = shared().await;
+    let d = dav(s).await;
+    let href = format!("{}default/uid-change.ics", d.home());
+    let etag = d
+        .put(&href, &ics("uid-a", "a"), Precondition::IfNoneMatch)
+        .await
+        .unwrap();
+    let r = d
+        .put(&href, &ics("uid-b", "a"), Precondition::IfMatch(etag))
+        .await;
+    assert!(matches!(r, Err(ToolError::InvalidArgument(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn deleting_a_collection_is_refused_locally() {
+    let s = stalwart().await;
+    let d = dav(s).await;
+    let r = d.delete(&format!("{}work/", d.home()), "\"x\"").await;
+    assert_eq!(r, Err(ToolError::InvalidId));
+}
+
+#[tokio::test]
+async fn upstream_auth_failure_stops_further_requests() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A stand-in for Stalwart that refuses every request.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::UNAUTHORIZED
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = spawn(&format!("http://{addr}"), "alice@example.com", "wrong", "").await;
+    let c = client(&server, &server.key).await;
+    for _ in 0..3 {
+        let (err, out) = call(&c, "list_collections", json!({})).await;
+        assert!(err);
+        assert_eq!(out["error"], "upstream_auth");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the first call reaches the server"
+    );
+}

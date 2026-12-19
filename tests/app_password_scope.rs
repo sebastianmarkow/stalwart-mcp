@@ -90,9 +90,15 @@ async fn cannot_change_account() {
     );
 }
 
+/// An event 30 days from now: Stalwart sends no invitations for past events.
 fn event(uid: &str, extra: &str) -> String {
+    let start = chrono::Utc::now() + chrono::TimeDelta::days(30);
+    let end = start + chrono::TimeDelta::hours(1);
+    let f = |t: chrono::DateTime<chrono::Utc>| t.format("%Y%m%dT%H0000Z").to_string();
     format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20270310T090000Z\r\nDTEND:20270310T100000Z\r\nSUMMARY:{uid}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:{uid}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n",
+        f(start),
+        f(end)
     )
 }
 

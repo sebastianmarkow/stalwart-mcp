@@ -19,20 +19,14 @@ const MAX_LIFETIME_SECS: u32 = 900;
 pub const DOMAIN: &str = "example.com";
 pub const USER_NAME: &str = "alice";
 
-/// Permissions of the app password the server uses: read access to calendars
-/// over CalDAV and nothing else.
+/// Permissions of the app password the server uses: the minimum for reading
+/// and writing calendar objects over CalDAV, nothing else (no scheduling, no
+/// principal search, no sync).
 pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "authenticate",
     "davCalPropFind",
     "davCalGet",
     "davCalQuery",
-    "davCalMultiGet",
-    "davPrincipalList",
-    "davPrincipalMatch",
-    "davPrincipalSearch",
-    "davPrincipalSearchPropSet",
-    "davExpandProperty",
-    "davSyncCollection",
     "davCalPut",
     "davCalDelete",
 ];

@@ -1,0 +1,25 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Apple Inc.//macOS 15.0//EN
+BEGIN:VEVENT
+UID:uris-1@example.com
+DTSTAMP:20261201T000000Z
+DTSTART:20270120T120000Z
+DTEND:20270120T130000Z
+SUMMARY:Lunch with links
+LOCATION:Corner Café
+X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE="Corner Café":geo:52.520008,13.404954
+URL:https://example.com/a,b;c?d=e,f
+ATTACH:https://drive.example.com/file/d/1,2/view?usp=a;b
+CONFERENCE;VALUE=URI:tel:+1-412-555-0123,,,654321
+ATTACH;ENCODING=BASE64;FMTTYPE=text/plain;VALUE=BINARY:SGVsbG8gd29ybGQ=
+DESCRIPTION:A long description that is folded over more than one physical l
+ ine so that unfolding is exercised.
+X-CUSTOM-PROP;X-P1=1,2:value\, with escaped comma
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT15M
+DESCRIPTION:Reminder
+END:VALARM
+END:VEVENT
+END:VCALENDAR

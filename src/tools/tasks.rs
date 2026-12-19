@@ -70,8 +70,11 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
 
     let mut found: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, Value)> = Vec::new();
+    let mut cut_by_server = false;
     for (collection_id, c) in &collections {
-        for item in dav.query(&c.href, Comp::Task, None).await? {
+        let result = dav.query(&c.href, Comp::Task, None).await?;
+        cut_by_server |= result.truncated;
+        for item in result.items {
             let Ok(id) = ids::encode(dav.home(), &item.href) else {
                 continue;
             };
@@ -138,5 +141,12 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         (None, None) => a.1.cmp(&b.1),
     });
     let (tasks, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
-    Ok(json!({"tasks": tasks, "truncated": truncated, "time_zone": tz.name()}))
+    let mut out =
+        json!({"tasks": tasks, "truncated": truncated || cut_by_server, "time_zone": tz.name()});
+    if cut_by_server {
+        out["warnings"] = json!([
+            "Stalwart returned only part of the tasks (its maxResults limit); pass collection_ids to narrow"
+        ]);
+    }
+    Ok(out)
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use crate::caldav::CalDav;
+use crate::caldav::{AuthLatch, CalDav};
 use crate::config::{Access, Config};
 use crate::error::ToolError;
 
@@ -20,6 +20,7 @@ use crate::error::ToolError;
 pub struct Ctx {
     pub cfg: Arc<Config>,
     dav: OnceCell<CalDav>,
+    latch: Arc<AuthLatch>,
 }
 
 impl Ctx {
@@ -27,12 +28,16 @@ impl Ctx {
         Ctx {
             cfg,
             dav: OnceCell::new(),
+            latch: Arc::new(AuthLatch::default()),
         }
     }
 
     pub async fn dav(&self) -> Result<&CalDav, ToolError> {
+        if self.latch.tripped() {
+            return Err(ToolError::UpstreamAuth);
+        }
         self.dav
-            .get_or_try_init(|| CalDav::connect(&self.cfg.stalwart))
+            .get_or_try_init(|| CalDav::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
     }
 }

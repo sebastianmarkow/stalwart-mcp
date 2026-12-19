@@ -102,11 +102,17 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let margin = chrono::TimeDelta::days(2);
     let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, Value)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut cut_by_server = false;
     for (collection_id, c) in collections {
-        let mut items = dav
+        let ranged = dav
             .query(&c.href, Comp::Event, Some((from - margin, to + margin)))
             .await?;
-        for item in dav.query_recurring(&c.href, Comp::Event).await? {
+        let recurring = dav.query_recurring(&c.href, Comp::Event).await?;
+        if ranged.truncated || recurring.truncated {
+            cut_by_server = true;
+        }
+        let mut items = ranged.items;
+        for item in recurring.items {
             if !items.iter().any(|i| i.href == item.href) {
                 items.push(item);
             }
@@ -138,6 +144,14 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let (events, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
+    let truncated = truncated || cut_by_server;
+    if cut_by_server {
+        warnings.push(
+            "Stalwart returned only part of the matching events (its maxResults limit); \
+             narrow the range or the collections"
+                .into(),
+        );
+    }
     let mut out = json!({"events": events, "truncated": truncated, "time_zone": tz.name()});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

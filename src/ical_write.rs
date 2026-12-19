@@ -2,8 +2,7 @@
 //! objects that keep everything the tools do not change.
 
 use calcard::icalendar::{
-    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarEntry, ICalendarProperty,
-    ICalendarValue,
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 
@@ -98,10 +97,11 @@ fn checked_rrule(rule: &str) -> Result<String, ToolError> {
     }
 }
 
-fn valarm(minutes: u32, description: &str) -> String {
+/// A display alarm. Its description is fixed: Stalwart treats an alarm whose
+/// text contains `@email` as an email alarm.
+fn valarm(minutes: u32) -> String {
     format!(
-        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT{minutes}M\r\nDESCRIPTION:{}\r\nEND:VALARM\r\n",
-        escape(description)
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT{minutes}M\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\n"
     )
 }
 
@@ -216,7 +216,7 @@ pub fn new_event(
         body.push_str(&format!("RRULE:{}\r\n", checked_rrule(r)?));
     }
     for m in input.alarms.iter().flatten() {
-        body.push_str(&valarm(*m, summary));
+        body.push_str(&valarm(*m));
     }
     let text = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:{PRODID}\r\nBEGIN:VEVENT\r\n{body}END:VEVENT\r\nEND:VCALENDAR\r\n"
@@ -324,47 +324,290 @@ fn checked_percent(p: u8) -> Result<u8, ToolError> {
     }
 }
 
-/// One property parsed from a content line, as `calcard` would read it.
-fn entry(line: &str) -> Result<ICalendarEntry, ToolError> {
-    let text =
-        format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n{line}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
-    ICalendar::parse(&text)
-        .ok()
-        .and_then(|cal| {
-            cal.components
-                .into_iter()
-                .find(|c| c.component_type == ICalendarComponentType::VEvent)
-        })
-        .and_then(|c| c.entries.into_iter().next())
-        .ok_or(ToolError::Upstream)
+/// A stored calendar object as logical lines. Edits replace, remove or insert
+/// whole content lines; every other line keeps its stored bytes, including
+/// folding. `calcard` is used to read the object, never to rewrite it: its
+/// writer differs from Stalwart's (it escapes URI values and decodes inline
+/// attachments).
+struct Doc {
+    lines: Vec<Line>,
+    /// Unfolded text of every stored line an edit removed or replaced.
+    removed: Vec<String>,
+    kind: &'static str,
 }
 
-/// Replaces every `prop` of `comp` with `new` (at the first one's position).
-fn set(comp: &mut ICalendarComponent, new: ICalendarEntry) {
-    match comp.entries.iter().position(|e| e.name == new.name) {
-        Some(i) => {
-            let name = new.name.clone();
-            comp.entries[i] = new;
-            let mut seen = false;
-            comp.entries.retain(|e| {
-                if e.name != name {
-                    return true;
-                }
-                let keep = !seen;
-                seen = true;
-                keep
-            });
+#[derive(Clone)]
+struct Line {
+    raw: String,
+    text: String,
+}
+
+/// Folds a content line at 75 octets (RFC 5545, 3.1).
+fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut width = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf8();
+        if width + len > 75 {
+            out.push_str("\r\n ");
+            width = 1;
         }
-        None => comp.entries.push(new),
+        out.push(ch);
+        width += len;
+    }
+    out
+}
+
+fn line_name(text: &str) -> String {
+    text.split([':', ';'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+fn is_begin(text: &str) -> bool {
+    text.len() >= 6 && text[..6].eq_ignore_ascii_case("BEGIN:")
+}
+
+fn is_end(text: &str) -> bool {
+    text.len() >= 4 && text[..4].eq_ignore_ascii_case("END:")
+}
+
+impl Doc {
+    fn new(ics: &str, kind: &'static str) -> Doc {
+        let mut lines: Vec<Line> = Vec::new();
+        for phys in ics.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
+            if phys.is_empty() {
+                continue;
+            }
+            match (phys.starts_with([' ', '\t']), lines.last_mut()) {
+                (true, Some(last)) => {
+                    last.raw.push_str("\r\n");
+                    last.raw.push_str(phys);
+                    last.text.push_str(&phys[1..]);
+                }
+                _ => lines.push(Line {
+                    raw: phys.to_string(),
+                    text: phys.to_string(),
+                }),
+            }
+        }
+        Doc {
+            lines,
+            removed: Vec::new(),
+            kind,
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for l in &self.lines {
+            out.push_str(&l.raw);
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    /// Nesting depth of each line; a BEGIN/END line has the depth of the
+    /// component it opens or closes (VCALENDAR = 0).
+    fn depths(&self) -> Vec<usize> {
+        let mut depth = 0usize;
+        self.lines
+            .iter()
+            .map(|l| {
+                if is_begin(&l.text) {
+                    depth += 1;
+                    depth - 1
+                } else if is_end(&l.text) {
+                    depth = depth.saturating_sub(1);
+                    depth
+                } else {
+                    depth
+                }
+            })
+            .collect()
+    }
+
+    /// BEGIN and END line indices of the main (non-override) component.
+    fn master(&self) -> Option<(usize, usize)> {
+        let depths = self.depths();
+        let begin = format!("BEGIN:{}", self.kind);
+        let end = format!("END:{}", self.kind);
+        let mut i = 0;
+        while i < self.lines.len() {
+            if depths[i] == 1 && self.lines[i].text.eq_ignore_ascii_case(&begin) {
+                let e = (i + 1..self.lines.len())
+                    .find(|j| depths[*j] == 1 && self.lines[*j].text.eq_ignore_ascii_case(&end))?;
+                let is_override = (i + 1..e)
+                    .any(|j| depths[j] == 2 && line_name(&self.lines[j].text) == "RECURRENCE-ID");
+                if !is_override {
+                    return Some((i, e));
+                }
+                i = e;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The main component's own property lines, and where a new property
+    /// goes: before its first sub-component (RFC 5545 order).
+    fn own_props(&self) -> Result<(Vec<usize>, usize), ToolError> {
+        let (begin, end) = self.master().ok_or(ToolError::Upstream)?;
+        let depths = self.depths();
+        let props = (begin + 1..end)
+            .filter(|j| {
+                depths[*j] == 2 && !is_begin(&self.lines[*j].text) && !is_end(&self.lines[*j].text)
+            })
+            .collect();
+        let insert_at = (begin + 1..end)
+            .find(|j| depths[*j] == 2 && is_begin(&self.lines[*j].text))
+            .unwrap_or(end);
+        Ok((props, insert_at))
+    }
+
+    /// Sets property `name` of the main component to the content line `text`.
+    fn set(&mut self, name: &str, text: String) -> Result<(), ToolError> {
+        let (props, insert_at) = self.own_props()?;
+        let same: Vec<usize> = props
+            .into_iter()
+            .filter(|i| line_name(&self.lines[*i].text) == name)
+            .collect();
+        let new = Line {
+            raw: fold(&text),
+            text,
+        };
+        match same.split_first() {
+            Some((first, rest)) => {
+                self.removed.push(self.lines[*first].text.clone());
+                self.lines[*first] = new;
+                for i in rest.iter().rev() {
+                    self.removed.push(self.lines.remove(*i).text);
+                }
+            }
+            None => self.lines.insert(insert_at, new),
+        }
+        Ok(())
+    }
+
+    fn set_text(&mut self, name: &str, value: &str) -> Result<(), ToolError> {
+        self.set(name, format!("{name}:{}", escape(value)))
+    }
+
+    fn remove(&mut self, name: &str) -> Result<(), ToolError> {
+        let (props, _) = self.own_props()?;
+        for i in props.into_iter().rev() {
+            if line_name(&self.lines[i].text) == name {
+                self.removed.push(self.lines.remove(i).text);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the main component's VALARMs with minutes-before alarms.
+    fn replace_alarms(&mut self, minutes: &[u32]) -> Result<(), ToolError> {
+        loop {
+            let (begin, end) = self.master().ok_or(ToolError::Upstream)?;
+            let depths = self.depths();
+            let Some(a) = (begin + 1..end).find(|j| {
+                depths[*j] == 2 && self.lines[*j].text.eq_ignore_ascii_case("BEGIN:VALARM")
+            }) else {
+                break;
+            };
+            let b = (a + 1..end)
+                .find(|j| depths[*j] == 2 && self.lines[*j].text.eq_ignore_ascii_case("END:VALARM"))
+                .ok_or(ToolError::Upstream)?;
+            let gone: Vec<Line> = self.lines.drain(a..=b).collect();
+            self.removed.extend(gone.into_iter().map(|l| l.text));
+        }
+        let (_, end) = self.master().ok_or(ToolError::Upstream)?;
+        let new: Vec<Line> = minutes
+            .iter()
+            .flat_map(|m| {
+                valarm(*m)
+                    .split("\r\n")
+                    .filter(|l| !l.is_empty())
+                    .map(|l| Line {
+                        raw: l.to_string(),
+                        text: l.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        self.lines.splice(end..end, new);
+        Ok(())
+    }
+
+    /// Adds a VTIMEZONE for an IANA zone the object does not define yet,
+    /// generated by `calcard` (zone definitions carry no URI values).
+    fn ensure_timezone(&mut self, tz: chrono_tz::Tz) -> Result<(), ToolError> {
+        if tz == chrono_tz::UTC {
+            return Ok(());
+        }
+        let tzid = format!("TZID:{}", tz.name());
+        if self.lines.iter().any(|l| l.text == tzid) {
+            return Ok(());
+        }
+        let probe = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID={}:20260101T000000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            tz.name()
+        );
+        let generated = Doc::new(&finish(&probe)?, "VTIMEZONE");
+        let depths = generated.depths();
+        let a = (0..generated.lines.len())
+            .find(|i| {
+                depths[*i] == 1
+                    && generated.lines[*i]
+                        .text
+                        .eq_ignore_ascii_case("BEGIN:VTIMEZONE")
+            })
+            .ok_or(ToolError::Upstream)?;
+        let b = (a..generated.lines.len())
+            .find(|i| {
+                depths[*i] == 1
+                    && generated.lines[*i]
+                        .text
+                        .eq_ignore_ascii_case("END:VTIMEZONE")
+            })
+            .ok_or(ToolError::Upstream)?;
+        let block = generated.lines[a..=b].to_vec();
+        let depths = self.depths();
+        let at = (0..self.lines.len())
+            .find(|i| depths[*i] == 1 && is_begin(&self.lines[*i].text))
+            .ok_or(ToolError::Upstream)?;
+        self.lines.splice(at..at, block);
+        Ok(())
+    }
+
+    fn touch(&mut self, now: DateTime<Utc>, sequence: Option<i64>) -> Result<(), ToolError> {
+        self.set("DTSTAMP", format!("DTSTAMP:{}", stamp(now)))?;
+        self.set("LAST-MODIFIED", format!("LAST-MODIFIED:{}", stamp(now)))?;
+        if let Some(seq) = sequence {
+            self.set("SEQUENCE", format!("SEQUENCE:{seq}"))?;
+        }
+        Ok(())
+    }
+
+    /// The edited text, after checking that every stored line no edit
+    /// removed or replaced is still there byte for byte.
+    fn finish(self, original: &str) -> Result<String, ToolError> {
+        let before = Doc::new(original, self.kind);
+        let mut kept: Vec<&str> = self.lines.iter().map(|l| l.raw.as_str()).collect();
+        let mut removed = self.removed.clone();
+        for line in &before.lines {
+            if let Some(i) = removed.iter().position(|r| *r == line.text) {
+                removed.swap_remove(i);
+            } else if let Some(i) = kept.iter().position(|k| *k == line.raw) {
+                kept.swap_remove(i);
+            } else {
+                tracing::error!("preservation check failed; write refused");
+                return Err(ToolError::Upstream);
+            }
+        }
+        Ok(self.render())
     }
 }
 
-fn remove(comp: &mut ICalendarComponent, prop: &ICalendarProperty) {
-    comp.entries.retain(|e| &e.name != prop);
-}
-
-/// The main (non-override) component of `kind`, or an error naming the tool
-/// that fits the object.
 fn master(cal: &ICalendar, kind: ICalendarComponentType) -> Result<usize, ToolError> {
     let is_item = |c: &ICalendarComponent| {
         matches!(
@@ -443,6 +686,8 @@ fn span(start: When, end: When) -> Option<TimeDelta> {
 
 /// True when every alarm of `comp` is a relative DISPLAY or AUDIO alarm,
 /// i.e. one the `alarms: [minutes]` input can express.
+/// True when every alarm of the main component is a relative DISPLAY or
+/// AUDIO alarm, i.e. one the `alarms: [minutes]` input can express.
 fn alarms_replaceable(cal: &ICalendar, master_idx: usize) -> bool {
     cal.components[master_idx]
         .component_ids
@@ -462,71 +707,9 @@ fn alarms_replaceable(cal: &ICalendar, master_idx: usize) -> bool {
         })
 }
 
-fn replace_alarms(
-    cal: &mut ICalendar,
-    master_idx: usize,
-    minutes: &[u32],
-    summary: &str,
-) -> Result<(), ToolError> {
-    let old: Vec<u32> = cal.components[master_idx]
-        .component_ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            cal.components
-                .get(*id as usize)
-                .is_some_and(|c| c.component_type == ICalendarComponentType::VAlarm)
-        })
-        .collect();
-    cal.remove_component_ids(&old);
-    for m in minutes {
-        let text = format!(
-            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n{}END:VEVENT\r\nEND:VCALENDAR\r\n",
-            valarm(*m, summary)
-        );
-        let alarm = ICalendar::parse(&text)
-            .ok()
-            .and_then(|c| {
-                c.components
-                    .into_iter()
-                    .find(|c| c.component_type == ICalendarComponentType::VAlarm)
-            })
-            .ok_or(ToolError::Upstream)?;
-        let id = cal.components.len() as u32;
-        cal.components.push(alarm);
-        // `remove_component_ids` keeps component order, so the master's
-        // index is unchanged: alarms sit after their parent.
-        cal.components[master_idx].component_ids.push(id);
-    }
-    Ok(())
-}
-
-fn touch(
-    comp: &mut ICalendarComponent,
-    now: DateTime<Utc>,
-    significant: bool,
-) -> Result<(), ToolError> {
-    set(comp, entry(&format!("DTSTAMP:{}", stamp(now)))?);
-    set(comp, entry(&format!("LAST-MODIFIED:{}", stamp(now)))?);
-    if significant {
-        let seq = ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0);
-        set(comp, entry(&format!("SEQUENCE:{}", seq + 1))?);
-    }
-    Ok(())
-}
-
-fn set_text(comp: &mut ICalendarComponent, name: &str, value: &str) -> Result<(), ToolError> {
-    set(comp, entry(&format!("{name}:{}", escape(value)))?);
-    Ok(())
-}
-
-fn serialise(mut cal: ICalendar) -> String {
-    cal.add_missing_timezones();
-    cal.to_string()
-}
-
-/// Applies `patch` to the event in `ics` in place. `whole_series` must be
-/// set to change the timing of a recurring event.
+/// Applies `patch` to the event in `ics` (the text Stalwart stores) in
+/// place. `whole_series` must be set to change the timing of a recurring
+/// event.
 pub fn patch_event(
     ics: &str,
     patch: &EventInput,
@@ -534,7 +717,7 @@ pub fn patch_event(
     default_tz: chrono_tz::Tz,
     now: DateTime<Utc>,
 ) -> Result<String, ToolError> {
-    let mut cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
+    let cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
     let m = master(&cal, ICalendarComponentType::VEvent)?;
     refuse_attendees(&cal)?;
     let clears = |f| patch.clear.contains(&f);
@@ -576,16 +759,11 @@ pub fn patch_event(
     };
     let old_start = stored_when(comp, ICalendarProperty::Dtstart).ok_or(ToolError::Upstream)?;
     let old_end = stored_when(comp, ICalendarProperty::Dtend);
-    let summary = patch
-        .summary
-        .clone()
-        .or_else(|| ical::text(comp, ICalendarProperty::Summary))
-        .unwrap_or_default();
-
-    let new_start = match &patch.start {
-        Some(s) => Some(parse_when(s, tz)?),
-        None => None,
-    };
+    let new_start = patch
+        .start
+        .as_deref()
+        .map(|s| parse_when(s, tz))
+        .transpose()?;
     let new_end = match (&patch.end, patch.duration_minutes, new_start) {
         (Some(_), Some(_), _) => return Err(invalid("give end or duration_minutes, not both")),
         (Some(e), None, _) => Some(parse_when(e, tz)?),
@@ -602,9 +780,8 @@ pub fn patch_event(
             .map(|d| shift(s, d)),
         (None, None, None) => None,
     };
-    let effective_start = new_start.unwrap_or(old_start);
     if let Some(e) = new_end.or(old_end) {
-        match span(effective_start, e) {
+        match span(new_start.unwrap_or(old_start), e) {
             Some(d) if d > TimeDelta::zero() => {}
             Some(_) => return Err(invalid("end must be after start")),
             None => {
@@ -614,53 +791,58 @@ pub fn patch_event(
             }
         }
     }
+    let rrule = patch
+        .recurrence_rule
+        .as_deref()
+        .map(checked_rrule)
+        .transpose()?;
+    let sequence =
+        timing.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
-    let rrule = match &patch.recurrence_rule {
-        Some(r) => Some(checked_rrule(r)?),
-        None => None,
-    };
-    let comp = &mut cal.components[m];
+    let mut doc = Doc::new(ics, "VEVENT");
     if let Some(s) = &patch.summary {
-        set_text(comp, "SUMMARY", s)?;
+        doc.set_text("SUMMARY", s)?;
     }
     if let Some(s) = new_start {
-        set(comp, entry(&when_line("DTSTART", s, tz))?);
+        doc.set("DTSTART", when_line("DTSTART", s, tz))?;
     }
     if let Some(e) = new_end {
-        remove(comp, &ICalendarProperty::Duration);
-        set(comp, entry(&when_line("DTEND", e, tz))?);
+        doc.remove("DURATION")?;
+        doc.set("DTEND", when_line("DTEND", e, tz))?;
+    }
+    if new_start.is_some() || new_end.is_some() {
+        doc.ensure_timezone(tz)?;
     }
     match (&patch.location, clears(EventField::Location)) {
-        (Some(l), _) => set_text(comp, "LOCATION", l)?,
-        (None, true) => remove(comp, &ICalendarProperty::Location),
+        (Some(l), _) => doc.set_text("LOCATION", l)?,
+        (None, true) => doc.remove("LOCATION")?,
         _ => {}
     }
     match (&patch.description, clears(EventField::Description)) {
-        (Some(d), _) => set_text(comp, "DESCRIPTION", d)?,
-        (None, true) => remove(comp, &ICalendarProperty::Description),
+        (Some(d), _) => doc.set_text("DESCRIPTION", d)?,
+        (None, true) => doc.remove("DESCRIPTION")?,
         _ => {}
     }
     match (rrule, clears(EventField::RecurrenceRule)) {
-        (Some(r), _) => set(comp, entry(&format!("RRULE:{r}"))?),
-        (None, true) => remove(comp, &ICalendarProperty::Rrule),
+        (Some(r), _) => doc.set("RRULE", format!("RRULE:{r}"))?,
+        (None, true) => doc.remove("RRULE")?,
         _ => {}
     }
-    touch(comp, now, timing)?;
+    doc.touch(now, sequence)?;
     if alarms_change {
-        let minutes = patch.alarms.clone().unwrap_or_default();
-        replace_alarms(&mut cal, m, &minutes, &summary)?;
+        doc.replace_alarms(&patch.alarms.clone().unwrap_or_default())?;
     }
-    Ok(serialise(cal))
+    doc.finish(ics)
 }
 
-/// Applies `patch` to the task in `ics` in place.
+/// Applies `patch` to the task in `ics` (the text Stalwart stores) in place.
 pub fn patch_task(
     ics: &str,
     patch: &TaskInput,
     default_tz: chrono_tz::Tz,
     now: DateTime<Utc>,
 ) -> Result<String, ToolError> {
-    let mut cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
+    let cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
     let m = master(&cal, ICalendarComponentType::VTodo)?;
     refuse_attendees(&cal)?;
     if patch.status == Some(TaskStatus::Completed)
@@ -696,48 +878,53 @@ pub fn patch_task(
         .transpose()?;
     let priority = patch.priority.map(checked_priority).transpose()?;
     let percent = patch.percent_complete.map(checked_percent).transpose()?;
+    let sequence =
+        significant.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
-    let comp = &mut cal.components[m];
+    let mut doc = Doc::new(ics, "VTODO");
     if let Some(s) = &patch.summary {
-        set_text(comp, "SUMMARY", s)?;
+        doc.set_text("SUMMARY", s)?;
     }
     match (due, clears(TaskField::Due)) {
-        (Some(d), _) => set(comp, entry(&when_line("DUE", d, tz))?),
-        (None, true) => remove(comp, &ICalendarProperty::Due),
+        (Some(d), _) => doc.set("DUE", when_line("DUE", d, tz))?,
+        (None, true) => doc.remove("DUE")?,
         _ => {}
     }
     match (start, clears(TaskField::Start)) {
-        (Some(d), _) => set(comp, entry(&when_line("DTSTART", d, tz))?),
-        (None, true) => remove(comp, &ICalendarProperty::Dtstart),
+        (Some(d), _) => doc.set("DTSTART", when_line("DTSTART", d, tz))?,
+        (None, true) => doc.remove("DTSTART")?,
         _ => {}
     }
+    if due.is_some() || start.is_some() {
+        doc.ensure_timezone(tz)?;
+    }
     match (priority, clears(TaskField::Priority)) {
-        (Some(p), _) => set(comp, entry(&format!("PRIORITY:{p}"))?),
-        (None, true) => remove(comp, &ICalendarProperty::Priority),
+        (Some(p), _) => doc.set("PRIORITY", format!("PRIORITY:{p}"))?,
+        (None, true) => doc.remove("PRIORITY")?,
         _ => {}
     }
     match (&patch.description, clears(TaskField::Description)) {
-        (Some(d), _) => set_text(comp, "DESCRIPTION", d)?,
-        (None, true) => remove(comp, &ICalendarProperty::Description),
+        (Some(d), _) => doc.set_text("DESCRIPTION", d)?,
+        (None, true) => doc.remove("DESCRIPTION")?,
         _ => {}
     }
     match patch.status {
         Some(TaskStatus::Completed) => {
-            set(comp, entry("STATUS:COMPLETED")?);
-            set(comp, entry(&format!("COMPLETED:{}", stamp(now)))?);
-            set(comp, entry("PERCENT-COMPLETE:100")?);
+            doc.set("STATUS", "STATUS:COMPLETED".into())?;
+            doc.set("COMPLETED", format!("COMPLETED:{}", stamp(now)))?;
+            doc.set("PERCENT-COMPLETE", "PERCENT-COMPLETE:100".into())?;
         }
         Some(other) => {
-            set(comp, entry(&format!("STATUS:{}", status_text(other)))?);
-            remove(comp, &ICalendarProperty::Completed);
+            doc.set("STATUS", format!("STATUS:{}", status_text(other)))?;
+            doc.remove("COMPLETED")?;
         }
         None => {}
     }
     if let (Some(p), false) = (percent, patch.status == Some(TaskStatus::Completed)) {
-        set(comp, entry(&format!("PERCENT-COMPLETE:{p}"))?);
+        doc.set("PERCENT-COMPLETE", format!("PERCENT-COMPLETE:{p}"))?;
     }
-    touch(comp, now, significant)?;
-    Ok(serialise(cal))
+    doc.touch(now, sequence)?;
+    doc.finish(ics)
 }
 
 #[cfg(test)]
@@ -975,6 +1162,7 @@ mod tests {
     const WEEKLY: &str = include_str!("../tests/fixtures/event-weekly.ics");
     const INVITE: &str = include_str!("../tests/fixtures/event-invite.ics");
     const TASK: &str = include_str!("../tests/fixtures/errands-inprocess.ics");
+    const URIS: &str = include_str!("../tests/fixtures/write/uris.ics");
 
     fn rename(to: &str) -> EventInput {
         EventInput {
@@ -990,26 +1178,45 @@ mod tests {
         }
     }
 
-    /// Content lines of `ics` after calcard's own normalisation.
-    fn normalised(ics: &str) -> Vec<String> {
-        lines(&ical::parse(ics).unwrap().to_string())
+    /// Every unfolded line of `before` other than the `changed` properties
+    /// appears verbatim in `after`.
+    fn assert_untouched_lines_kept(before: &str, after: &str, changed: &[&str]) {
+        let kept = lines(after);
+        for line in lines(before) {
+            let name = line.split([':', ';']).next().unwrap_or("");
+            if changed.contains(&name) {
+                continue;
+            }
+            assert!(
+                kept.contains(&line),
+                "lost or rewrote {line:?}\n--- after:\n{after}"
+            );
+        }
     }
+
+    const STAMPS: [&str; 4] = ["SUMMARY", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE"];
 
     #[test]
     fn patch_preserves_unknown_data() {
-        for fixture in [THUNDERBIRD, APPLE] {
+        for fixture in [THUNDERBIRD, APPLE, URIS] {
             let out = patch_event(fixture, &rename("Renamed"), false, BERLIN, now()).unwrap();
-            let after = lines(&out);
-            let changed = ["SUMMARY", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE"];
-            for line in normalised(fixture) {
-                let name = line.split([':', ';']).next().unwrap_or("");
-                if changed.contains(&name) {
-                    continue;
-                }
-                assert!(after.contains(&line), "lost {line:?}\n{out}");
-            }
-            assert!(after.contains(&"SUMMARY:Renamed".to_string()));
+            assert_untouched_lines_kept(fixture, &out, &STAMPS);
+            assert!(lines(&out).contains(&"SUMMARY:Renamed".to_string()));
         }
+    }
+
+    #[test]
+    fn patch_keeps_uri_values_and_inline_attachments_byte_identical() {
+        let out = patch_event(URIS, &rename("Renamed"), false, BERLIN, now()).unwrap();
+        for line in [
+            "X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=\"Corner Café\":geo:52.520008,13.404954",
+            "URL:https://example.com/a,b;c?d=e,f",
+            "CONFERENCE;VALUE=URI:tel:+1-412-555-0123,,,654321",
+            "ATTACH;ENCODING=BASE64;FMTTYPE=text/plain;VALUE=BINARY:SGVsbG8gd29ybGQ=",
+        ] {
+            assert!(out.contains(line), "{line} changed:\n{out}");
+        }
+        assert!(out.contains("DESCRIPTION:A long description that is folded over more than one physical l\r\n ine"), "folding kept");
     }
 
     #[test]
@@ -1218,5 +1425,33 @@ mod tests {
             patch_task(THUNDERBIRD, &TaskInput::default(), BERLIN, now()),
             Err(ToolError::InvalidArgument(_))
         ));
+    }
+    #[test]
+    fn preservation_guard_refuses_a_silent_change() {
+        let mut doc = Doc::new(URIS, "VEVENT");
+        let i = doc
+            .lines
+            .iter()
+            .position(|l| l.text.starts_with("URL:"))
+            .unwrap();
+        doc.lines[i].raw = "URL:https://example.com/a\\,b".into();
+        assert_eq!(doc.finish(URIS), Err(ToolError::Upstream));
+    }
+
+    #[test]
+    fn moving_into_a_new_zone_adds_its_vtimezone() {
+        let p = EventInput {
+            start: Some("2027-01-15T19:00".into()),
+            time_zone: Some("America/New_York".into()),
+            ..Default::default()
+        };
+        let out = patch_event(THUNDERBIRD, &p, false, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "DTSTART;TZID=America/New_York:20270115T190000"),
+            "{out}"
+        );
+        assert!(has(&out, "TZID:America/New_York"), "VTIMEZONE added: {out}");
+        assert!(has(&out, "TZID:Europe/Berlin"), "old zone kept: {out}");
+        assert!(ical::parse(&out).is_some());
     }
 }

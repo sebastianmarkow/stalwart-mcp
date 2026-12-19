@@ -141,6 +141,9 @@ pub fn parse(doc: &str) -> Result<Element, XmlError> {
 pub struct DavResponse {
     pub href: String,
     pub props: Vec<Element>,
+    /// A status on the response itself (e.g. 507 when Stalwart cut the
+    /// result at its `maxResults` limit).
+    pub status: Option<u16>,
 }
 
 impl DavResponse {
@@ -169,9 +172,26 @@ pub fn multistatus(doc: &str) -> Result<Vec<DavResponse>, XmlError> {
                 props.extend(prop.children.iter().cloned());
             }
         }
-        out.push(DavResponse { href, props });
+        let status = resp
+            .child(DAV, "status")
+            .and_then(|st| st.text.split_whitespace().nth(1)?.parse().ok());
+        out.push(DavResponse {
+            href,
+            props,
+            status,
+        });
     }
     Ok(out)
+}
+
+/// The precondition a DAV error body names (`<D:error><C:valid-calendar-data/>`
+/// → `valid-calendar-data`), if the body is one.
+pub fn error_condition(body: &str) -> Option<String> {
+    let root = parse(body).ok()?;
+    if !root.is(DAV, "error") {
+        return None;
+    }
+    root.children.first().map(|c| c.name.clone())
 }
 
 #[cfg(test)]
@@ -220,6 +240,14 @@ mod tests {
             r.prop(CALDAV, "calendar-data").unwrap().text,
             "BEGIN:VCALENDAR\r\nSUMMARY:a <b>\r\nX:1"
         );
+    }
+
+    #[test]
+    fn response_level_status_is_kept() {
+        let doc = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/x/a.ics</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/x/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status><D:error><D:number-of-matches-within-limits/></D:error></D:response></D:multistatus>"#;
+        let r = multistatus(doc).unwrap();
+        assert_eq!(r[0].status, None);
+        assert_eq!(r[1].status, Some(507));
     }
 
     #[test]

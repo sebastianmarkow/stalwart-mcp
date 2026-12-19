@@ -24,6 +24,14 @@ pub struct RawCollection {
     pub components: Vec<Comp>,
 }
 
+/// The items a REPORT returned, and whether Stalwart cut the result at its
+/// `maxResults` limit (a response-level 507).
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    pub items: Vec<RawItem>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RawItem {
     pub href: String,
@@ -60,8 +68,33 @@ enum Kind {
 const XML: &str = "application/xml; charset=utf-8";
 const ICALENDAR: &str = "text/calendar; charset=utf-8";
 
+/// How long the server stops calling Stalwart after it rejected the app
+/// password: repeated failures make Stalwart ban the server's address.
+pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(15 * 60);
+
+/// Remembers a rejected app password so no further requests are sent for a
+/// while.
+#[derive(Default)]
+pub struct AuthLatch(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl AuthLatch {
+    pub fn tripped(&self) -> bool {
+        self.0
+            .lock()
+            .map(|t| t.is_some_and(|at| at.elapsed() < AUTH_FAILURE_PAUSE))
+            .unwrap_or(false)
+    }
+
+    pub fn trip(&self) {
+        if let Ok(mut t) = self.0.lock() {
+            *t = Some(std::time::Instant::now());
+        }
+    }
+}
+
 pub struct CalDav {
     http: reqwest::Client,
+    latch: std::sync::Arc<AuthLatch>,
     in_flight: tokio::sync::Semaphore,
     base: url::Url,
     user: String,
@@ -84,12 +117,21 @@ fn href_path(href: &str) -> String {
 impl CalDav {
     /// Discovers the account's calendar home.
     pub async fn connect(cfg: &StalwartConfig) -> Result<CalDav, ToolError> {
+        CalDav::connect_with(cfg, std::sync::Arc::new(AuthLatch::default())).await
+    }
+
+    /// As `connect`, sharing `latch` with the caller.
+    pub async fn connect_with(
+        cfg: &StalwartConfig,
+        latch: std::sync::Arc<AuthLatch>,
+    ) -> Result<CalDav, ToolError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| ToolError::Upstream)?;
         let mut dav = CalDav {
             http,
+            latch,
             in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             base: cfg.url.clone(),
             user: cfg.username.clone(),
@@ -173,7 +215,7 @@ impl CalDav {
         collection_href: &str,
         comp: Comp,
         range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
-    ) -> Result<Vec<RawItem>, ToolError> {
+    ) -> Result<Query, ToolError> {
         let filter = range
             .map(|(start, end)| {
                 format!(
@@ -194,7 +236,7 @@ impl CalDav {
         &self,
         collection_href: &str,
         comp: Comp,
-    ) -> Result<Vec<RawItem>, ToolError> {
+    ) -> Result<Query, ToolError> {
         self.report(collection_href, comp, r#"<C:prop-filter name="RRULE"/>"#)
             .await
     }
@@ -204,7 +246,7 @@ impl CalDav {
         collection_href: &str,
         comp: Comp,
         filter: &str,
-    ) -> Result<Vec<RawItem>, ToolError> {
+    ) -> Result<Query, ToolError> {
         let name = match comp {
             Comp::Event => "VEVENT",
             Comp::Task => "VTODO",
@@ -231,7 +273,11 @@ impl CalDav {
             tracing::warn!(error = %e, "unreadable REPORT response from Stalwart");
             ToolError::Upstream
         })?;
-        Ok(responses
+        let truncated = responses.iter().any(|r| r.status == Some(507));
+        if truncated {
+            tracing::warn!("Stalwart cut a calendar query at its maxResults limit");
+        }
+        let items = responses
             .into_iter()
             .filter_map(|r| {
                 let ical = r.prop(CALDAV, "calendar-data")?.text.clone();
@@ -245,7 +291,8 @@ impl CalDav {
                     ical,
                 })
             })
-            .collect())
+            .collect();
+        Ok(Query { items, truncated })
     }
 
     /// One calendar object with its ETag.
@@ -303,6 +350,10 @@ impl CalDav {
 
     /// Deletes a calendar object if it still has `etag`.
     pub async fn delete(&self, href: &str, etag: &str) -> Result<(), ToolError> {
+        // DELETE on a collection would remove a whole calendar.
+        if href.ends_with('/') {
+            return Err(ToolError::InvalidId);
+        }
         let (status, _, _) = self
             .send(
                 Kind::Write,
@@ -360,65 +411,99 @@ impl CalDav {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<(StatusCode, String, Option<String>), ToolError> {
+        if self.latch.tripped() {
+            return Err(ToolError::UpstreamAuth);
+        }
         let url = self.base.join(path).map_err(|_| ToolError::InvalidId)?;
-        let _permit = self
-            .in_flight
-            .acquire()
-            .await
-            .map_err(|_| ToolError::Upstream)?;
         let mut backoff = LIMIT_BACKOFF_MS.iter();
         loop {
-            let mut req = self
-                .http
-                .request(method.clone(), url.clone())
-                .basic_auth(&self.user, Some(self.password.expose()))
-                .header("Content-Type", content_type);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            if let Some(b) = body {
-                req = req.body(b.to_string());
-            }
-            let resp = req.send().await.map_err(|e| {
-                tracing::warn!(error = %e.without_url(), "Stalwart request failed");
-                ToolError::Upstream
-            })?;
-            let status = resp.status();
-            match status {
-                StatusCode::FORBIDDEN if kind == Kind::Write => {
-                    tracing::warn!(%status, "Stalwart refused a change");
-                    return Err(ToolError::UpstreamForbidden);
+            let (status, text, etag, retry_after) = {
+                // Hold a slot only while the request runs, not while backing off.
+                let _permit = self
+                    .in_flight
+                    .acquire()
+                    .await
+                    .map_err(|_| ToolError::Upstream)?;
+                let mut req = self
+                    .http
+                    .request(method.clone(), url.clone())
+                    .basic_auth(&self.user, Some(self.password.expose()))
+                    .header("Content-Type", content_type);
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
                 }
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                if let Some(b) = body {
+                    req = req.body(b.to_string());
+                }
+                let resp = req.send().await.map_err(|e| {
+                    tracing::warn!(error = %e.without_url(), "Stalwart request failed");
+                    ToolError::Upstream
+                })?;
+                let status = resp.status();
+                let header = |name| {
+                    resp.headers()
+                        .get(name)
+                        .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
+                        .map(str::to_string)
+                };
+                let etag = header(reqwest::header::ETAG);
+                let retry_after =
+                    header(reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
+                let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
+                (status, text, etag, retry_after)
+            };
+            let wait = if is_concurrency_limit(status, &text) {
+                backoff.next().map(|ms| {
+                    let jitter = rand::random::<u64>() % (ms / 2 + 1);
+                    Duration::from_millis(ms + jitter)
+                })
+            } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                backoff
+                    .next()
+                    .map(|ms| Duration::from_millis(retry_after.map_or(*ms, |s| s.min(5) * 1000)))
+            } else {
+                None
+            };
+            if let Some(w) = wait {
+                tokio::time::sleep(w).await;
+                continue;
+            }
+            return match status {
+                StatusCode::UNAUTHORIZED => {
+                    tracing::warn!("Stalwart rejected the app password; pausing calls to it");
+                    self.latch.trip();
+                    Err(ToolError::UpstreamAuth)
+                }
+                StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
+                    match xml::error_condition(&text) {
+                        Some(condition) => Err(ToolError::InvalidArgument(format!(
+                            "Stalwart rejected the item ({condition})"
+                        ))),
+                        None if status == StatusCode::PRECONDITION_FAILED => {
+                            Err(ToolError::Conflict)
+                        }
+                        None => {
+                            tracing::warn!(%status, "Stalwart refused a change");
+                            Err(ToolError::UpstreamForbidden)
+                        }
+                    }
+                }
+                StatusCode::FORBIDDEN => {
                     tracing::warn!(%status, "Stalwart refused the app password");
-                    return Err(ToolError::UpstreamAuth);
+                    Err(ToolError::UpstreamAuth)
                 }
-                StatusCode::NOT_FOUND => return Err(ToolError::NotFound),
-                StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
-                    return Err(ToolError::Conflict);
+                StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(ToolError::NotFound),
+                StatusCode::INSUFFICIENT_STORAGE if kind == Kind::Write => Err(
+                    ToolError::InvalidArgument("the account is over its storage quota".into()),
+                ),
+                _ if is_concurrency_limit(status, &text)
+                    || status == StatusCode::SERVICE_UNAVAILABLE =>
+                {
+                    tracing::warn!(%status, "Stalwart still busy after retries");
+                    Err(ToolError::Upstream)
                 }
-                _ => {}
-            }
-            let etag = resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
-            if is_concurrency_limit(status, &text) {
-                match backoff.next() {
-                    Some(ms) => {
-                        let jitter = rand::random::<u64>() % (ms / 2 + 1);
-                        tokio::time::sleep(Duration::from_millis(ms + jitter)).await;
-                        continue;
-                    }
-                    None => {
-                        tracing::warn!("Stalwart concurrency limit still reached after retries");
-                        return Err(ToolError::Upstream);
-                    }
-                }
-            }
-            return Ok((status, text, etag));
+                _ => Ok((status, text, etag)),
+            };
         }
     }
 }
