@@ -280,6 +280,10 @@ without `Email/import` or `Email/set`.
   is too large by itself becomes an entry of its id and `too_large: true`
   [T, against a stand-in]. The same holds for drafts; `send_draft` refuses a
   draft whose text was not read whole (`too_large_to_review`) [T].
+- Converting a message to text runs on a thread for blocking work, not on
+  a runtime thread, and one call converts at most the 4 MiB above, whatever
+  Stalwart returns [T]. In a debug build 4 MiB of markup take about half a
+  second [O].
 - `header:Authentication-Results:asRaw:all` returns every such header of a
   message as stored, topmost first, still folded; an imported message keeps
   the headers it came with [T].

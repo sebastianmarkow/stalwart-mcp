@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email};
+use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email, off_the_runtime};
 use super::mail_write::{MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
@@ -240,8 +240,15 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
 
     // What goes out is what could be reviewed: everything get_email
     // shows of this draft at its largest, nothing cut.
-    let shown = email_result(email, MAX_BODY_CHARS as usize, &boxes);
-    if !shown_in_full(email, &shown) {
+    let reviewable = {
+        let (email, boxes) = (email.clone(), boxes.clone());
+        off_the_runtime(move || {
+            let shown = email_result(&email, MAX_BODY_CHARS as usize, &boxes);
+            shown_in_full(&email, &shown)
+        })
+        .await?
+    };
+    if !reviewable {
         return Err(refused(
             "too_large_to_review",
             "get_email cannot show this draft in full (its text, its subject or its \

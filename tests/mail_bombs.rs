@@ -407,3 +407,114 @@ async fn one_unreadable_message_does_not_take_the_others_with_it() {
     assert_eq!(fine["body"], "text of m1");
     assert!(fine.get("too_large").is_none());
 }
+
+// ---- converting a large message ---------------------------------------------
+
+/// Twenty HTML parts of 200 KB each, of markup that takes long to read and
+/// leaves no text (so no part is skipped for the body being full).
+fn slow_parts() -> Vec<String> {
+    (0..20).map(|_| "<div>".repeat(40_000)).collect()
+}
+
+/// A stand-in for Stalwart with one message, `slow`, of `slow_parts`.
+async fn slow_stand_in() -> String {
+    let app = axum::Router::new()
+        .route(
+            "/jmap/session",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "capabilities": {},
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"},
+                    "apiUrl": "/jmap/"
+                }))
+            }),
+        )
+        .route(
+            "/jmap/",
+            axum::routing::post(|body: String| async move {
+                let request: Value = serde_json::from_str(&body).unwrap();
+                let mut responses = Vec::new();
+                for c in request["methodCalls"].as_array().unwrap() {
+                    let (name, args, id) = (c[0].as_str().unwrap(), &c[1], &c[2]);
+                    let wants_values = args["properties"]
+                        .as_array()
+                        .is_some_and(|p| p.iter().any(|x| x == "bodyValues"));
+                    let parts: Vec<Value> = (0..20)
+                        .map(|i| json!({"partId": i.to_string(), "type": "text/html", "size": 200_000}))
+                        .collect();
+                    let out = match name {
+                        "Mailbox/get" => json!({"list": [{"id": "mi", "role": "inbox"}]}),
+                        "Email/get" if wants_values => {
+                            let values: serde_json::Map<String, Value> = slow_parts()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, v)| (i.to_string(), json!({"value": v, "isTruncated": false})))
+                                .collect();
+                            json!({"list": [{"id": "slow", "bodyValues": values}]})
+                        }
+                        "Email/get" => json!({"list": [{
+                            "id": "slow", "threadId": "t", "mailboxIds": {"mi": true},
+                            "keywords": {}, "subject": "slow", "textBody": parts, "htmlBody": parts
+                        }]}),
+                        _ => json!({}),
+                    };
+                    responses.push(json!([name, out, id]));
+                }
+                axum::Json(json!({"methodResponses": responses}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Sec2 2b: converting a message's HTML is work for a blocking thread.
+/// This test runs server, client and a ticker on one runtime thread: while
+/// the message is converted, the ticker must keep ticking.
+#[tokio::test]
+async fn converting_a_large_message_does_not_stall_the_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    let url = slow_stand_in().await;
+    let server = spawn(&url, "alice@example.com", "x", "").await;
+    let c = client(&server, &server.mail_key).await;
+    // How long the conversion takes on this machine.
+    let parts = slow_parts();
+    let started = Instant::now();
+    let converted = stalwart_mcp::mailtext::body(
+        &parts
+            .iter()
+            .map(|v| stalwart_mcp::mailtext::Part {
+                content_type: "text/html",
+                value: v,
+                truncated: false,
+            })
+            .collect::<Vec<_>>(),
+        20_000,
+    );
+    let conversion = started.elapsed();
+    assert_eq!(converted.text.trim(), "");
+
+    let longest = Arc::new(AtomicU64::new(0));
+    let ticker = {
+        let longest = longest.clone();
+        tokio::spawn(async move {
+            loop {
+                let tick = Instant::now();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                longest.fetch_max(tick.elapsed().as_micros() as u64, Ordering::SeqCst);
+            }
+        })
+    };
+    let out = ok(&c, "get_email", json!({"id": "slow"})).await;
+    ticker.abort();
+    assert_eq!(out["body"].as_str().map(str::trim), Some(""));
+    assert_eq!(out["body_source"], "html");
+    let stalled = Duration::from_micros(longest.load(Ordering::SeqCst));
+    assert!(
+        stalled < conversion / 2,
+        "the runtime stood still for {stalled:?}; the conversion takes {conversion:?}"
+    );
+}

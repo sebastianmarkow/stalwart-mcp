@@ -276,7 +276,7 @@ pub(crate) struct SearchArgs {
 /// What the tools know about the account a message is in: its mailboxes
 /// with their roles, and the name its server signs authentication results
 /// with.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Mailboxes {
     roles: crate::jmap::MailboxRoles,
     authserv_id: Option<String>,
@@ -591,7 +591,8 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
     let mut fetched =
         structures(jmap, &ids, &SEARCH_PROPERTIES, &["partId", "type", "size"]).await?;
     add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
-    let emails: Vec<Value> = fetched.iter().map(|e| search_entry(e, &boxes)).collect();
+    let emails: Vec<Value> =
+        off_the_runtime(move || fetched.iter().map(|e| search_entry(e, &boxes)).collect()).await?;
     let total = responses[0]["total"].as_u64().ok_or(ToolError::Upstream)?;
     let (emails, cut) = fit(emails, limit as usize);
     let truncated = cut || u64::from(offset) + (emails.len() as u64) < total;
@@ -1078,7 +1079,29 @@ async fn add_values(jmap: &Jmap, emails: &mut [Value], wanted: u32) -> Result<()
             Err(e) => return Err(e),
         }
     }
+    limit_values(emails);
     Ok(())
+}
+
+/// Drops the body values that go beyond `VALUE_BUDGET_BYTES` for the
+/// messages together, marking them truncated: what a call converts does
+/// not depend on Stalwart keeping to the sizes it was asked for.
+fn limit_values(emails: &mut [Value]) {
+    let mut left = VALUE_BUDGET_BYTES;
+    for e in emails {
+        let Some(values) = e["bodyValues"].as_object_mut() else {
+            continue;
+        };
+        for value in values.values_mut() {
+            let bytes = value["value"].as_str().map_or(0, str::len);
+            if bytes <= left {
+                left -= bytes;
+            } else {
+                left = 0;
+                *value = json!({"value": "", "isTruncated": true});
+            }
+        }
+    }
 }
 
 /// Whole messages by id, with body values of at most `wanted` bytes each.
@@ -1329,6 +1352,19 @@ fn email_within_budget(e: &Value, max_body_chars: usize, boxes: &Mailboxes) -> V
     )
 }
 
+/// Runs `work` on a thread for blocking work and waits for it. Turning a
+/// message into text (reading its HTML, cutting it to size) can take long
+/// for a large message; on a runtime thread it would hold up every other
+/// request meanwhile.
+pub(super) async fn off_the_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ToolError> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        tracing::warn!("rendering a message failed");
+        ToolError::Upstream
+    })
+}
+
 /// The whole message `id` as `Email/get` returns it.
 pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Value, ToolError> {
     let jmap = ctx.jmap().await?;
@@ -1365,7 +1401,8 @@ pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Valu
             "this key reads drafts only; this message is none",
         ));
     }
-    Ok(Value::Object(email_result(&email, max_body_chars, &boxes)))
+    let out = off_the_runtime(move || email_result(&email, max_body_chars, &boxes)).await?;
+    Ok(Value::Object(out))
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1426,7 +1463,7 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .ok_or(ToolError::NotFound)?;
     let email_ids = list(thread, "emailIds")?;
     let newest = id_strings(newest_ids(email_ids));
-    let fetched = &messages(jmap, &newest, THREAD_BODY_VALUE_BYTES).await?;
+    let fetched = messages(jmap, &newest, THREAD_BODY_VALUE_BYTES).await?;
     // Stalwart also answers Thread/get for a message's id (with that
     // message's thread, under the id asked for). Only a thread_id is one.
     if fetched
@@ -1436,7 +1473,8 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         return Err(ToolError::NotFound);
     }
     let boxes = Mailboxes::of(ctx).await?;
-    Ok(thread_json(id, email_ids.len(), fetched, &boxes))
+    let (id, total) = (id.to_string(), email_ids.len());
+    off_the_runtime(move || thread_json(&id, total, &fetched, &boxes)).await
 }
 
 #[cfg(test)]
@@ -2321,6 +2359,44 @@ mod tests {
         assert_eq!(value_plan(&[1001], MAX_BODY_VALUE_BYTES).too_large, [0]);
         assert_eq!(MAX_BODY_VALUE_BYTES, 1_000_000);
         assert_eq!(THREAD_BODY_VALUE_BYTES, 128_000);
+    }
+
+    /// Sec2 2b: whatever Stalwart sends, one call converts at most the
+    /// budget of text; values beyond it are dropped and say so.
+    #[test]
+    fn values_beyond_the_budget_are_not_converted() {
+        let value = |bytes: usize| json!({"value": "x".repeat(bytes), "isTruncated": false});
+        let message = |id: &str, bytes: usize| json!({"id": id, "bodyValues": {"1": value(bytes), "2": value(bytes)}});
+        let quarter = VALUE_BUDGET_BYTES / 4;
+        let mut emails = vec![
+            message("a", quarter),
+            message("b", quarter),
+            message("c", quarter),
+        ];
+        limit_values(&mut emails);
+        let kept = |e: &Value, part: &str| e["bodyValues"][part]["value"].as_str().unwrap().len();
+        assert_eq!(kept(&emails[0], "1") + kept(&emails[0], "2"), 2 * quarter);
+        assert_eq!(kept(&emails[1], "1") + kept(&emails[1], "2"), 2 * quarter);
+        assert_eq!(emails[1]["bodyValues"]["2"]["isTruncated"], false);
+        // The third message's values are over the budget.
+        for part in ["1", "2"] {
+            assert_eq!(kept(&emails[2], part), 0);
+            assert_eq!(emails[2]["bodyValues"][part]["isTruncated"], true);
+        }
+        let shown = email_within_budget(
+            &{
+                let mut e = jmap_email("x");
+                e["bodyValues"] = emails[2]["bodyValues"].clone();
+                e
+            },
+            100,
+        );
+        assert_eq!(shown["body_truncated"], true);
+        // Within the budget nothing changes.
+        let mut small = vec![message("a", 10)];
+        let before = small.clone();
+        limit_values(&mut small);
+        assert_eq!(small, before);
     }
 
     #[test]

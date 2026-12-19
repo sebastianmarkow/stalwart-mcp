@@ -6,7 +6,7 @@ use sha2::Digest;
 
 use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
-    fetch_email, has_keyword, list,
+    fetch_email, has_keyword, list, off_the_runtime,
 };
 use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
@@ -606,7 +606,8 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         }
     };
     let stored = fetch_email(ctx, valid_id(&id).map_err(|_| ToolError::Upstream)?).await?;
-    let mut out = email_result(&stored, DEFAULT_BODY_CHARS as usize, &boxes);
+    let mut out =
+        off_the_runtime(move || email_result(&stored, DEFAULT_BODY_CHARS as usize, &boxes)).await?;
     out.insert("existing".into(), json!(existing));
     Ok(Value::Object(out))
 }
