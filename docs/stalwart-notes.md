@@ -330,17 +330,35 @@ nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
 
 A hidden element without an end tag hides the rest, as in a browser.
 
-From every mail text and from calendar text stalwart-mcp also removes control
-characters other than line feed and tab, zero-width characters, the soft
-hyphen, invisible operators, filler characters, bidirectional controls,
-variation selectors and Unicode tag characters [T: `src/text.rs`]. Two of
-them stay where emoji are written with them: one presentation selector
-(U+FE0E, U+FE0F) directly after a visible character, and a zero-width joiner
-(U+200D) between two emoji. Everywhere else they go: a second selector in a
-row, the other selectors (U+FE00 to U+FE0D, U+E0100 to U+E01EF), a joiner
-next to anything but emoji. The draft tools refuse what this removes, by the
-same function, so a draft holds exactly what `get_email` shows of it [T].
-What remains to hide data in is one selector per character.
+From every mail text and from calendar text stalwart-mcp also removes [T:
+`src/text.rs`]:
+
+- control characters other than line feed and tab;
+- every code point with the Unicode property Default_Ignorable_Code_Point
+  (Unicode 17.0.0, `DerivedCoreProperties.txt`): zero-width characters, the
+  soft hyphen, invisible operators, fillers, bidirectional controls,
+  variation selectors, tag characters, shorthand and musical format
+  controls, and the unassigned code points reserved for more (all of
+  U+E0000 to U+E0FFF);
+- four more that show nothing: U+FFF9 to U+FFFC, the blank braille pattern
+  U+2800, and the Egyptian hieroglyph format controls U+13430 to U+1343F;
+- combining marks (general categories Mn and Me, Unicode 17.0.0) beyond the
+  fourth in a row.
+
+Two of them stay where emoji are written with them: one presentation
+selector (U+FE0E, U+FE0F) directly after an emoji (U+1F000 to U+1FAFF,
+U+2600 to U+27BF) or after a keycap base (`0`-`9`, `#`, `*`), and a zero-width
+joiner (U+200D) between two emoji. Everywhere else they go. The draft tools
+refuse what this removes, by the same function, so a draft holds exactly
+what `get_email` shows of it [T].
+
+**What no character check closes:** a selector on an emoji or digit and a
+joiner between two emoji that do not join each carry a bit; spaces of
+different widths, the choice of words, punctuation and line breaks carry
+more. An agent that wants to encode data in a mail it may send can. The
+bound on that is who the mail can go to: `mail.send_allowed_recipients`.
+Emoji outside the two blocks above (arrows, `▶`, `™`) lose their selector
+when read and are refused with it in a draft.
 
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
 the background, by position or clipping, by a tiny non-zero size, by a CSS

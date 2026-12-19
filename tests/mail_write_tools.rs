@@ -554,6 +554,49 @@ async fn emoji_go_into_a_draft_and_come_back_identical() {
     }
 }
 
+/// 3b a: the review's carrier: a selector after each letter, two bits for
+/// every three letters, shown as nothing.
+#[tokio::test]
+async fn selectors_after_letters_do_not_get_into_a_draft() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let mut body = String::new();
+    for i in 0..3000 {
+        body.push('a');
+        match i % 3 {
+            0 => body.push('\u{FE0F}'),
+            1 => body.push('\u{FE0E}'),
+            _ => {}
+        }
+        if i % 60 == 59 {
+            body.push('\n');
+        }
+    }
+    let carrier: String = "Invoice".chars().flat_map(|c| [c, '\u{FE0F}']).collect();
+    for args in [
+        json!({"to": bob(), "subject": "Selector carrier", "body": body}),
+        json!({"to": bob(), "subject": format!("Selector carrier {carrier}"), "body": "x"}),
+        json!({"to": [{"email": "bob@example.com", "name": carrier}], "subject": "Selector carrier", "body": "x"}),
+    ] {
+        let out = fails(&c, "create_draft", args).await;
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+    }
+    assert!(
+        drafts_with_subject(s, mail, "Selector carrier")
+            .await
+            .is_empty()
+    );
+    // Keycaps and emoji still go through.
+    let fine = "Press 1\u{FE0F}\u{20E3} or #\u{FE0F}\u{20E3} \u{2764}\u{FE0F}";
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Keycaps", "body": fine}),
+    )
+    .await;
+    assert_eq!(out["body"], fine);
+}
+
 /// I2: what get_email would strip before a reviewer sees it must not get
 /// into a draft: tag characters, zero-width and bidirectional controls,
 /// variation selectors.
@@ -572,6 +615,20 @@ async fn characters_a_reviewer_cannot_see_are_refused() {
         "\u{E0100}",
         "\u{AD}",
         "\u{2060}",
+        // 3b a and b: a selector after a letter, the rest of the
+        // default-ignorable code points, blanks, a pile of marks.
+        "\u{FE0F}",
+        "\u{FE0E}",
+        "\u{34F}",
+        "\u{17B5}",
+        "\u{1BCA1}",
+        "\u{1D175}",
+        "\u{E0080}",
+        "\u{E01F0}",
+        "\u{2800}",
+        "\u{FFFC}",
+        "\u{13431}",
+        "\u{301}\u{301}\u{301}\u{301}\u{301}",
     ];
     for h in hidden {
         let cases = [

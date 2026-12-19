@@ -250,7 +250,8 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
             "body may hold no control characters but line feeds and tabs (end lines with a \
              line feed only) and no invisible characters (zero-width characters, \
              bidirectional controls, tag characters, variation selectors and joiners other \
-             than those emoji are written with)",
+             than those emoji and keycaps are written with, more than four combining marks \
+             on one letter)",
         ));
     }
     if let Some(key) = &a.idempotency_key
