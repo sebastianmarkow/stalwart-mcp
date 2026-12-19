@@ -982,7 +982,7 @@ fn is_placeholder(e: &Value) -> bool {
     too_large(e) && e["threadId"].is_null()
 }
 
-fn id_strings(ids: &[Value]) -> Vec<String> {
+pub(super) fn id_strings(ids: &[Value]) -> Vec<String> {
     ids.iter()
         .filter_map(Value::as_str)
         .map(str::to_string)
@@ -995,7 +995,7 @@ fn id_strings(ids: &[Value]) -> Vec<String> {
 /// One message cannot make this fail: when Stalwart's answer is larger than
 /// this server reads, the ids are asked for in smaller groups, and a
 /// message that is too large by itself comes back as a placeholder.
-async fn structures(
+pub(super) async fn structures(
     jmap: &Jmap,
     ids: &[String],
     properties: &[&str],

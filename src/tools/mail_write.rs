@@ -6,7 +6,7 @@ use sha2::Digest;
 
 use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
-    fetch_email, has_keyword, list, off_the_runtime,
+    fetch_email, has_keyword, id_strings, list, off_the_runtime, structures,
 };
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
@@ -404,6 +404,35 @@ pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<(String, String, Strin
         .collect())
 }
 
+/// The newest messages that match `filter`, with their `messageId` and
+/// keywords, `DRAFTS_SEARCHED` at most.
+///
+/// Read in two steps, the second with `structures`: messages can carry
+/// Message-ID headers of any size (hundreds of ids, hundreds of kilobytes
+/// per message), and a few dozen of them in one answer would be more than
+/// this server reads. `structures` then asks in smaller groups; a message
+/// too large by itself comes back without ids, so it carries none of ours.
+async fn newest_with_message_ids(jmap: &Jmap, filter: Value) -> Result<Vec<Value>, ToolError> {
+    let responses = jmap
+        .call(vec![(
+            "Email/query",
+            json!({
+                "filter": filter,
+                "sort": [{"property": "receivedAt", "isAscending": false}],
+                "limit": DRAFTS_SEARCHED
+            }),
+        )])
+        .await?;
+    let ids = id_strings(list(&responses[0], "ids")?);
+    structures(jmap, &ids, &["id", "messageId", "keywords"], &[]).await
+}
+
+fn carries(email: &Value, message_id: &str) -> bool {
+    email["messageId"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == message_id))
+}
+
 /// The id of the draft with this `Message-ID` among the newest drafts.
 async fn find_draft(
     jmap: &Jmap,
@@ -412,33 +441,10 @@ async fn find_draft(
 ) -> Result<Option<String>, ToolError> {
     // Read and compared here: a search by header goes through Stalwart's
     // text index, which lags behind a message just stored.
-    let responses = jmap
-        .call(vec![
-            (
-                "Email/query",
-                json!({
-                    "filter": {"inMailbox": drafts},
-                    "sort": [{"property": "receivedAt", "isAscending": false}],
-                    "limit": DRAFTS_SEARCHED
-                }),
-            ),
-            (
-                "Email/get",
-                json!({
-                    "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-                    "properties": ["messageId", "keywords"]
-                }),
-            ),
-        ])
-        .await?;
-    Ok(list(&responses[1], "list")?
+    Ok(newest_with_message_ids(jmap, json!({"inMailbox": drafts}))
+        .await?
         .iter()
-        .find(|e| {
-            has_keyword(e, "$draft")
-                && e["messageId"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == message_id))
-        })
+        .find(|e| has_keyword(e, "$draft") && carries(e, message_id))
         .and_then(|e| e["id"].as_str())
         .map(str::to_string))
 }
@@ -456,38 +462,11 @@ async fn message_id_used(
     sent: Option<&str>,
     message_id: &str,
 ) -> Result<bool, ToolError> {
-    let newest = |filter: Value| {
-        json!({
-            "filter": filter,
-            "sort": [{"property": "receivedAt", "isAscending": false}],
-            "limit": DRAFTS_SEARCHED
-        })
-    };
-    let ids_of = |call: usize| {
-        json!({
-            "#ids": {"resultOf": call.to_string(), "name": "Email/query", "path": "/ids"},
-            "properties": ["messageId"]
-        })
-    };
-    let mut calls = vec![
-        (
-            "Email/query",
-            newest(json!({"inMailboxOtherThan": [drafts]})),
-        ),
-        ("Email/get", ids_of(0)),
-    ];
-    if let Some(sent) = sent {
-        calls.push(("Email/query", newest(json!({"inMailbox": sent}))));
-        calls.push(("Email/get", ids_of(2)));
-    }
-    let responses = jmap.call(calls).await?;
-    for got in [responses.get(1), responses.get(3)].into_iter().flatten() {
-        let used = list(got, "list")?.iter().any(|e| {
-            e["messageId"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == message_id))
-        });
-        if used {
+    let mut filters = vec![json!({"inMailboxOtherThan": [drafts]})];
+    filters.extend(sent.map(|sent| json!({"inMailbox": sent})));
+    for filter in filters {
+        let found = newest_with_message_ids(jmap, filter).await?;
+        if found.iter().any(|e| carries(e, message_id)) {
             return Ok(true);
         }
     }

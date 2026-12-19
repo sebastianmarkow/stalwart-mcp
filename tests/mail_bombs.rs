@@ -518,3 +518,100 @@ async fn converting_a_large_message_does_not_stall_the_runtime() {
         "the runtime stood still for {stalled:?}; the conversion takes {conversion:?}"
     );
 }
+
+// ---- create_draft among messages with enormous Message-ID headers -----------
+
+/// 3b i: a stand-in whose mailbox holds 75 messages with Message-ID lists
+/// so long that more than five of them in one answer exceed what the
+/// server reads.
+async fn heavy_ids_stand_in() -> String {
+    fn too_much() -> axum::response::Response {
+        use axum::response::IntoResponse;
+        (
+            [("content-type", "application/json")],
+            vec![b' '; 33 * 1024 * 1024],
+        )
+            .into_response()
+    }
+    let app = axum::Router::new()
+        .route(
+            "/jmap/session",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "capabilities": {},
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"},
+                    "apiUrl": "/jmap/"
+                }))
+            }),
+        )
+        .route(
+            "/jmap/",
+            axum::routing::post(|body: String| async move {
+                use axum::response::IntoResponse;
+                let heavy: Vec<String> = (0..75).map(|i| format!("h{i}")).collect();
+                let request: Value = serde_json::from_str(&body).unwrap();
+                let mut responses = Vec::new();
+                for c in request["methodCalls"].as_array().unwrap() {
+                    let (name, args, id) = (c[0].as_str().unwrap(), &c[1], &c[2]);
+                    let asked: Vec<String> = match args["ids"].as_array() {
+                        Some(l) => l.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                        // A back-reference to the search before it.
+                        None if args.get("#ids").is_some() => heavy.clone(),
+                        None => Vec::new(),
+                    };
+                    let out = match name {
+                        "Mailbox/get" => json!({"list": [
+                            {"id": "mi", "role": "inbox"}, {"id": "md", "role": "drafts"},
+                            {"id": "ms", "role": "sent"}
+                        ]}),
+                        "Identity/get" => json!({"list": [
+                            {"id": "ident", "name": "", "email": "alice@example.com"}
+                        ]}),
+                        "Email/query" if args["filter"]["inMailbox"] == "md" => json!({"ids": []}),
+                        "Email/query" => json!({"ids": heavy}),
+                        "Email/set" => json!({"created": {"d": {"id": "new"}}}),
+                        "Email/get" if asked.iter().any(|i| i == "new") => json!({"list": [{
+                            "id": "new", "threadId": "t", "mailboxIds": {"md": true},
+                            "keywords": {"$draft": true}, "subject": "Among heavy ids",
+                            "textBody": [{"partId": "1", "type": "text/plain"}],
+                            "htmlBody": [{"partId": "1", "type": "text/plain"}],
+                            "bodyValues": {"1": {"value": "x", "isTruncated": false}}
+                        }]}),
+                        "Email/get" => {
+                            if asked.len() > 5 {
+                                return too_much();
+                            }
+                            let list: Vec<Value> = asked
+                                .iter()
+                                .map(|i| json!({"id": i, "messageId": [format!("{i}@example.org")], "keywords": {}}))
+                                .collect();
+                            json!({"list": list})
+                        }
+                        _ => json!({}),
+                    };
+                    responses.push(json!([name, out, id]));
+                }
+                axum::Json(json!({"methodResponses": responses})).into_response()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// 3b i: mail in the account cannot stop drafts from being written.
+#[tokio::test]
+async fn create_draft_works_among_messages_with_enormous_message_ids() {
+    let url = heavy_ids_stand_in().await;
+    let server = spawn(&url, "alice@example.com", "x", "").await;
+    let c = client(&server, &server.mail_write_key).await;
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({"to": [{"email": "bob@example.com"}], "subject": "Among heavy ids", "body": "x"}),
+    )
+    .await;
+    assert_eq!(out["id"], "new");
+    assert_eq!(out["existing"], false);
+}
