@@ -160,7 +160,8 @@ fn list_mailboxes_spec() -> ToolSpec {
             "List the account's mailboxes (mail folders). Each has an id (pass it as mailbox_id \
              to search_emails), a name, a role (inbox, drafts, sent, trash, junk, archive or \
              null for the user's own folders), the id of its parent mailbox or null, and the \
-             number of messages (total) and of unread ones (unread). Folder names can come \
+             number of messages (total) and of unread ones (unread). The result's own total \
+             counts the mailboxes; when truncated is true, not all of them fit. Folder names can come \
              from other people too (shared mailboxes, filter rules). ",
             untrusted!()
         ),
@@ -191,7 +192,12 @@ pub async fn list_mailboxes(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
             }),
         )])
         .await?;
-    let mut boxes: Vec<&Value> = list(&responses[0], "list")?.iter().collect();
+    Ok(mailboxes_result(list(&responses[0], "list")?))
+}
+
+/// The result of list_mailboxes from `Mailbox/get` objects.
+fn mailboxes_result(fetched: &[Value]) -> Value {
+    let mut boxes: Vec<&Value> = fetched.iter().collect();
     boxes.sort_by(|a, b| {
         let key = |m: &Value| {
             (
@@ -214,7 +220,14 @@ pub async fn list_mailboxes(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
             })
         })
         .collect();
-    Ok(json!({"content_warning": CONTENT_WARNING, "mailboxes": mailboxes}))
+    let total = mailboxes.len();
+    let (mailboxes, truncated) = fit(mailboxes, usize::MAX);
+    json!({
+        "content_warning": CONTENT_WARNING,
+        "total": total,
+        "truncated": truncated,
+        "mailboxes": mailboxes,
+    })
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1088,6 +1101,36 @@ mod tests {
 
     fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
         super::thread_json(id, total, fetched, &Mailboxes::default())
+    }
+
+    /// Sec2 9: an account with very many mailboxes (shared folders, filter
+    /// rules) still gets a result within the budget, and is told of the cut.
+    #[test]
+    fn mailbox_list_stays_within_the_budget() {
+        let many: Vec<Value> = (0..2000)
+            .map(|i| {
+                json!({
+                    "id": format!("m{i}"), "name": "\"".repeat(256), "role": null,
+                    "parentId": null, "sortOrder": i, "totalEmails": 1, "unreadEmails": 0
+                })
+            })
+            .collect();
+        let out = mailboxes_result(&many);
+        assert!(
+            json_chars(&out) <= RESULT_BUDGET_CHARS,
+            "{}",
+            json_chars(&out)
+        );
+        assert_eq!(out["total"], 2000);
+        assert_eq!(out["truncated"], true);
+        let shown = out["mailboxes"].as_array().unwrap();
+        assert!(!shown.is_empty() && shown.len() < 2000);
+        assert_eq!(shown[0]["id"], "m0", "in sort order, from the start");
+        // A normal account is listed whole.
+        let few = mailboxes_result(&many[..5]);
+        assert_eq!(few["total"], 5);
+        assert_eq!(few["truncated"], false);
+        assert_eq!(few["mailboxes"].as_array().map(Vec::len), Some(5));
     }
 
     #[test]
