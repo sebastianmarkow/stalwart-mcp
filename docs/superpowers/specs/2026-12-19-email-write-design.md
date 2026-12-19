@@ -40,9 +40,11 @@ always searches the drafts mailbox.
     keywords `$draft` and `$seen`, nowhere else.
   - A reply sets `In-Reply-To` and `References` from the original and
     `Re: <subject>` when no subject is given.
-  - Retry-safe like the calendar creates: a key derived from the request; an
-    existing draft with the same key (kept in a header `X-Stalwart-MCP-Key`)
-    is returned with `existing: true`.
+  - Retry-safe like the calendar creates: a key derived from the request (or
+    from `idempotency_key`) becomes the draft's `Message-ID`
+    (`<hex@domain of the From address>`); an existing draft in the drafts
+    mailbox with that Message-ID is returned with `existing: true`. Not a
+    custom header: an `X-` header would go out with the sent mail.
   - Returns the draft as `get_email` does, plus `existing`.
 - `delete_draft { id }` destroys an email only if it has `$draft` and sits in
   the drafts mailbox; anything else is `refused` (`not_a_draft`).
@@ -70,6 +72,40 @@ always searches the drafts mailbox.
     tells the agent to show the user the draft and get an explicit yes first.
     The README tells users to set this tool to "ask every time" in their
     client; the server cannot see the user.
+
+## Decisions added before implementation (2026-12-19)
+
+Made by the maintainer while preparing the build; each closes a gap the text
+above left open.
+
+- **Explicit envelope.** `send_draft` builds the envelope itself: `mailFrom`
+  is the identity's address, `rcptTo` is exactly the recipient list that
+  passed the allowlist. It never sends `envelope: null`, so what was checked
+  is what goes out (with null, RFC 8621 section 7.5 derives recipients from the
+  headers itself). A draft whose `From` matches no identity is `refused`
+  (`unknown_sender`); one without recipients is `refused` (`no_recipients`).
+- **Bcc.** RFC 8621 section 7.5: "The server MUST remove any Bcc header
+  field present on the message during delivery." A test checks bob's copy of
+  a message with a Bcc has none. If Stalwart keeps it, `create_draft` rejects
+  `bcc` and `send_draft` refuses drafts that carry one (`has_bcc`).
+- **One send at a time.** `send_draft` holds a process-wide lock across the
+  checks and the submission, so two concurrent calls for one draft send it
+  once (the second sees `not_a_draft`). The daily count is taken before the
+  submission and given back only when Stalwart rejects the submission; a
+  timeout or transport error keeps it counted.
+- **Input bounds.** At most 50 recipients in `to`, `cc` and `bcc` together;
+  subject at most 1,000 characters; body at most 100,000 characters.
+  Addresses need exactly one `@`, no white space, at most 254 characters.
+  Control characters are refused in addresses, names and the subject, and in
+  the body except line feed and tab (`invalid_argument`).
+- **Allowlist matching.** Case-insensitive over the whole address; `*@domain`
+  matches that domain only, not its subdomains; no IDN normalisation (list
+  both forms if needed).
+- **`update_email` never moves into the drafts mailbox** (`refused`,
+  `drafts_mailbox`): a moved message would sit among drafts without being one.
+- **A `send` key's `search_emails`** searches the drafts mailbox only; a
+  `mailbox_id` naming another mailbox, or `include_junk`, is `refused`
+  (`drafts_only`).
 
 ## Stalwart permissions (app password `Replace` list)
 
