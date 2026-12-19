@@ -7,7 +7,7 @@ use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::caldav::{Comp, Precondition, RawCollection};
 use crate::config::Access;
 use crate::error::ToolError;
-use crate::ical_write::{self, EventInput, TaskInput, TaskStatus};
+use crate::ical_write::{self, EventField, EventInput, TaskField, TaskInput, TaskStatus};
 use crate::{ical, ids};
 
 const CREATE: Hints = Hints {
@@ -15,6 +15,72 @@ const CREATE: Hints = Hints {
     destructive: false,
     idempotent: false,
 };
+/// Updates and deletes are conditional on the etag, so repeating one is
+/// harmless.
+const CHANGE: Hints = Hints {
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+};
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateEventArgs {
+    /// Id from list_events or get_item.
+    id: String,
+    /// The etag from the read the change is based on.
+    etag: String,
+    /// Required to change the time or rule of a recurring event: the change
+    /// applies to every occurrence.
+    #[serde(default)]
+    whole_series: bool,
+    summary: Option<String>,
+    /// New start; keeps the event's length unless end or duration_minutes
+    /// is given.
+    start: Option<String>,
+    end: Option<String>,
+    duration_minutes: Option<u32>,
+    /// IANA zone for the new start/end. Default: the event's own zone.
+    time_zone: Option<String>,
+    location: Option<String>,
+    description: Option<String>,
+    recurrence_rule: Option<String>,
+    /// Replaces all alarms: minutes before the start.
+    alarms: Option<Vec<u32>>,
+    /// Fields to remove. Omitted or null fields are never changed.
+    #[serde(default)]
+    clear: Vec<EventField>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateTaskArgs {
+    /// Id from list_tasks or get_item.
+    id: String,
+    /// The etag from the read the change is based on.
+    etag: String,
+    summary: Option<String>,
+    due: Option<String>,
+    start: Option<String>,
+    /// IANA zone for the new due/start. Default: the task's own zone.
+    time_zone: Option<String>,
+    /// 1 (highest) to 9 (lowest).
+    priority: Option<u8>,
+    description: Option<String>,
+    /// needs-action, in-process, completed or cancelled. Completing sets the
+    /// completion time and 100 percent.
+    status: Option<TaskStatus>,
+    percent_complete: Option<u8>,
+    /// Fields to remove. Omitted or null fields are never changed.
+    #[serde(default)]
+    clear: Vec<TaskField>,
+}
+
+/// An etag as Stalwart compares it: quoted and strong.
+fn normalised_etag(etag: &str) -> String {
+    let bare = etag.trim().trim_start_matches("W/").trim_matches('"');
+    format!("\"{bare}\"")
+}
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +133,33 @@ struct CreateTaskArgs {
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
+        ToolSpec {
+            name: "update_event",
+            title: "Change an event",
+            description: "Change fields of an event; omitted or null fields stay as they are, and \
+                clear lists fields to remove. Pass the etag from the read your change is based \
+                on; if the event changed since, the result is a conflict and you should read it \
+                again. Refused (with a reason) for events with attendees (has_attendees), for \
+                time or rule changes to a series that has moved or removed occurrences \
+                (series_has_exceptions; get_item shows them as overrides and exdates), for time \
+                changes to a recurring event without whole_series: true (recurring_series), \
+                and for alarm changes when an existing alarm is not a simple reminder. \
+                Everything else stored in the event is kept as it is.",
+            input_schema: schema::<UpdateEventArgs>(),
+            access: Access::Write,
+            hints: CHANGE,
+        },
+        ToolSpec {
+            name: "update_task",
+            title: "Change a task",
+            description: "Change fields of a task, e.g. status completed to tick it off. Omitted \
+                or null fields stay as they are; clear lists fields to remove. Pass the etag from \
+                your read; a conflict means it changed since. Refused for tasks with attendees \
+                and for completing a recurring task (recurring_task).",
+            input_schema: schema::<UpdateTaskArgs>(),
+            access: Access::Write,
+            hints: CHANGE,
+        },
         ToolSpec {
             name: "create_event",
             title: "Create an event",
@@ -249,4 +342,78 @@ pub async fn create_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     };
     let (_, ics) = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
     store_new(ctx, &collection, &resource_name(&key), &ics, tz).await
+}
+
+/// Reads the item, checks the caller's etag, applies `patch` and stores the
+/// result conditionally.
+async fn change(
+    ctx: &Ctx,
+    id: &str,
+    etag: &str,
+    tz: chrono_tz::Tz,
+    patch: impl FnOnce(&str) -> Result<String, ToolError>,
+) -> Result<Value, ToolError> {
+    let dav = ctx.dav().await?;
+    let href = ids::decode(dav.home(), id)?;
+    if href.ends_with('/') {
+        return Err(ToolError::InvalidId);
+    }
+    let current = dav.get(&href).await?;
+    let wanted = normalised_etag(etag);
+    if normalised_etag(&current.etag) != wanted {
+        return Err(ToolError::Conflict);
+    }
+    let new_text = patch(&current.ical)?;
+    dav.put(
+        &href,
+        &new_text,
+        Precondition::IfMatch(normalised_etag(&current.etag)),
+    )
+    .await?;
+    tracing::info!(item = %id, "updated");
+    super::item::item_json(ctx, id, false, tz).await
+}
+
+pub async fn update_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let a: UpdateEventArgs = parse(args)?;
+    let default_tz = ctx.cfg.default_timezone;
+    let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
+    let input = EventInput {
+        summary: a.summary,
+        start: a.start,
+        end: a.end,
+        duration_minutes: a.duration_minutes,
+        time_zone: a.time_zone,
+        location: a.location,
+        description: a.description,
+        recurrence_rule: a.recurrence_rule,
+        alarms: a.alarms,
+        clear: a.clear,
+    };
+    let whole_series = a.whole_series;
+    change(ctx, &a.id, &a.etag, tz, |text| {
+        ical_write::patch_event(text, &input, whole_series, default_tz, chrono::Utc::now())
+    })
+    .await
+}
+
+pub async fn update_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let a: UpdateTaskArgs = parse(args)?;
+    let default_tz = ctx.cfg.default_timezone;
+    let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
+    let input = TaskInput {
+        summary: a.summary,
+        due: a.due,
+        start: a.start,
+        time_zone: a.time_zone,
+        priority: a.priority,
+        description: a.description,
+        status: a.status,
+        percent_complete: a.percent_complete,
+        clear: a.clear,
+    };
+    change(ctx, &a.id, &a.etag, tz, |text| {
+        ical_write::patch_task(text, &input, default_tz, chrono::Utc::now())
+    })
+    .await
 }

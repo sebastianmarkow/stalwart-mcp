@@ -219,23 +219,36 @@ impl TestStalwart {
         headers: &[(&str, &str)],
     ) -> (u16, String, Option<String>) {
         let url = self.http_base.join(path).unwrap();
-        let mut req = reqwest::Client::new()
-            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url)
-            .basic_auth(user, Some(password));
-        for (k, v) in headers {
-            req = req.header(*k, *v);
+        // Parallel tests share one account; Stalwart allows 4 concurrent
+        // requests per account and refuses more with a 400 naming the limit.
+        for attempt in 0..20u64 {
+            let mut req = reqwest::Client::new()
+                .request(
+                    reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                    url.clone(),
+                )
+                .basic_auth(user, Some(password));
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            if let Some(b) = body {
+                req = req.body(b.to_string());
+            }
+            let resp = req.send().await.expect("request to Stalwart");
+            let status = resp.status().as_u16();
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let text = resp.text().await.unwrap_or_default();
+            if status == 400 && text.contains("maxConcurrentRequests") {
+                tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+                continue;
+            }
+            return (status, text, etag);
         }
-        if let Some(b) = body {
-            req = req.body(b.to_string());
-        }
-        let resp = req.send().await.expect("request to Stalwart");
-        let status = resp.status().as_u16();
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        (status, resp.text().await.unwrap_or_default(), etag)
+        panic!("Stalwart concurrency limit still reached after retries");
     }
 
     /// One JMAP request (`/jmap/`) with the given credentials.

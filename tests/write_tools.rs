@@ -451,3 +451,271 @@ async fn upstream_auth_failure_stops_further_requests() {
         "only the first call reaches the server"
     );
 }
+
+// ---- updates ---------------------------------------------------------------
+
+/// Stores `fixture` (account password) in `work/` under `name`; returns the
+/// tool id and the stored text.
+async fn stored(s: &TestStalwart, name: &str, fixture: &str) -> (String, String) {
+    use base64::Engine;
+    let path = format!("{}work/{name}", s.calendar_home());
+    let (status, body, _) = s
+        .raw(
+            Creds::Account,
+            "PUT",
+            &path,
+            Some(fixture),
+            &[("Content-Type", "text/calendar")],
+        )
+        .await;
+    assert!(
+        status == 201 || status == 204,
+        "PUT {name}: {status} {body}"
+    );
+    let (_, text, _) = s.raw(Creds::Account, "GET", &path, None, &[]).await;
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("work/{name}"));
+    (id, text)
+}
+
+async fn etag_of(c: &McpClient, id: &str) -> String {
+    ok(c, "get_item", json!({"id": id})).await["etag"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn unfolded(text: &str) -> Vec<String> {
+    text.replace("\r\n ", "")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn update_event_summary() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(
+        s,
+        "upd-summary.ics",
+        &ics("upd-summary", "Old title").replace("20270401", "20270501"),
+    )
+    .await;
+    let etag = etag_of(&c, &id).await;
+    let out = ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "summary": "New title"}),
+    )
+    .await;
+    assert_eq!(out["summary"], "New title");
+    assert_ne!(out["etag"].as_str().unwrap(), etag);
+}
+
+#[tokio::test]
+async fn update_with_stale_etag_conflicts() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(s, "upd-stale.ics", &ics("upd-stale", "v1")).await;
+    let etag = etag_of(&c, &id).await;
+    // The phone changes it after the agent's read.
+    stored(s, "upd-stale.ics", &ics("upd-stale", "v2 from phone")).await;
+    let (err, out) = call(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "summary": "agent"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "conflict");
+    let (_, text, _) = s
+        .raw(
+            Creds::Account,
+            "GET",
+            &format!("{}work/upd-stale.ics", s.calendar_home()),
+            None,
+            &[],
+        )
+        .await;
+    assert!(
+        text.contains("SUMMARY:v2 from phone"),
+        "phone's version kept"
+    );
+}
+
+#[tokio::test]
+async fn update_preserves_stored_lines_end_to_end() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    for (name, fixture) in [
+        ("upd-tb.ics", include_str!("fixtures/write/thunderbird.ics")),
+        ("upd-uris.ics", include_str!("fixtures/write/uris.ics")),
+    ] {
+        let (id, before) = stored(s, name, fixture).await;
+        let etag = etag_of(&c, &id).await;
+        ok(
+            &c,
+            "update_event",
+            json!({"id": id, "etag": etag, "summary": "Renamed"}),
+        )
+        .await;
+        let (_, after, _) = s
+            .raw(
+                Creds::Account,
+                "GET",
+                &format!("{}work/{name}", s.calendar_home()),
+                None,
+                &[],
+            )
+            .await;
+        let kept = unfolded(&after);
+        for line in unfolded(&before) {
+            let prop = line.split([':', ';']).next().unwrap_or("");
+            if ["SUMMARY", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE"].contains(&prop) {
+                continue;
+            }
+            assert!(
+                kept.contains(&line),
+                "{name}: stored line changed: {line:?}\n--- after:\n{after}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn update_invitation_refused() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(
+        s,
+        "upd-invite.ics",
+        include_str!("fixtures/event-invite.ics"),
+    )
+    .await;
+    let etag = etag_of(&c, &id).await;
+    let (err, out) = call(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "summary": "x"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "refused");
+    assert_eq!(out["reason"], "has_attendees");
+}
+
+#[tokio::test]
+async fn update_series_time_is_guarded() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(
+        s,
+        "upd-weekly.ics",
+        include_str!("fixtures/event-weekly.ics"),
+    )
+    .await;
+    let etag = etag_of(&c, &id).await;
+    let (_, out) = call(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "start": "2026-04-06T10:00", "whole_series": true}),
+    )
+    .await;
+    assert_eq!(out["reason"], "series_has_exceptions");
+    let plain =
+        ics("upd-plain-series", "Gym").replace("SUMMARY:Gym", "SUMMARY:Gym\r\nRRULE:FREQ=WEEKLY");
+    let (id, _) = stored(s, "upd-plain-series.ics", &plain).await;
+    let etag = etag_of(&c, &id).await;
+    let (_, out) = call(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00"}),
+    )
+    .await;
+    assert_eq!(out["reason"], "recurring_series");
+    let moved = ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00", "whole_series": true}),
+    )
+    .await;
+    assert_eq!(
+        moved["start"], "2027-04-01T10:00:00Z",
+        "read in the event's own zone (UTC)"
+    );
+}
+
+#[tokio::test]
+async fn etag_accepted_without_quotes() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(s, "upd-quotes.ics", &ics("upd-quotes", "x")).await;
+    let etag = etag_of(&c, &id).await;
+    let bare = etag.trim_matches('"').to_string();
+    ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": bare, "summary": "y"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn null_is_unchanged_and_clear_removes() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let with_location = ics("upd-null", "x").replace("SUMMARY:x", "SUMMARY:x\r\nLOCATION:Room 1");
+    let (id, _) = stored(s, "upd-null.ics", &with_location).await;
+    let etag = etag_of(&c, &id).await;
+    let out = ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": etag, "summary": "y", "location": null, "description": null}),
+    )
+    .await;
+    assert_eq!(out["location"], "Room 1", "null leaves a field alone");
+    let out = ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": out["etag"], "clear": ["location"]}),
+    )
+    .await;
+    assert_eq!(out["location"], Value::Null);
+}
+
+#[tokio::test]
+async fn complete_task_sets_completed() {
+    let (_srv, c) = connect().await;
+    let chores = collection_id(&c, "Chores").await;
+    let t = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "File taxes", "due": "2027-04-30"}),
+    )
+    .await;
+    let done = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": t["etag"], "status": "completed"}),
+    )
+    .await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["percent_complete"], 100);
+    assert!(done["completed"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn update_task_with_event_id_is_invalid_argument() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(s, "upd-kind.ics", &ics("upd-kind", "x")).await;
+    let etag = etag_of(&c, &id).await;
+    let (err, out) = call(
+        &c,
+        "update_task",
+        json!({"id": id, "etag": etag, "summary": "y"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}
