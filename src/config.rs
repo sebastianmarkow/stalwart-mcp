@@ -204,7 +204,8 @@ struct RawMail {
 pub struct Limits {
     /// Tool requests per key per minute.
     pub calls_per_minute: u32,
-    /// Deletions (delete_item, delete_draft) per key per UTC day.
+    /// Deletions (delete_item, delete_draft, update_email with
+    /// move_to_trash) per key per UTC day.
     pub deletes_per_day: u32,
     /// Time a client has to send its request headers.
     pub header_timeout_secs: u64,

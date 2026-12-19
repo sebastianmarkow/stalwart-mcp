@@ -108,7 +108,15 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "update_email",
             title: "Organise a message",
             description: concat!(
-                "Change a message's state by its id: mark it read or unread (unread), flag or                  unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id                  from list_mailboxes) or to the trash (move_to_trash). A move takes the                  message out of every mailbox it was in; nothing is deleted, and a message in                  the trash can be moved back. Give at least one change. Drafts are not changed                  here (is_draft; use delete_draft), and nothing is moved into the Drafts                  mailbox (drafts_mailbox). Returns the message's id, mailbox_ids, unread and                  flagged after the change. ",
+                "Change a message's state by its id: mark it read or unread (unread), flag or \
+                 unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id \
+                 from list_mailboxes) or to the trash (move_to_trash). A move takes the \
+                 message out of every mailbox it was in; nothing is deleted, and a message in \
+                 the trash can be moved back while the mail server keeps it there. A move to \
+                 the trash counts toward the key's deletions per day. Give at least one \
+                 change. Drafts are not changed here (is_draft; use delete_draft), and \
+                 nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
+                 message's id, mailbox_ids, unread and flagged after the change. ",
                 untrusted!()
             ),
             input_schema: schema::<UpdateEmailArgs>(),

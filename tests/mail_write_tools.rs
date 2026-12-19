@@ -993,3 +993,104 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
     .await;
     assert_eq!(out["mailbox_ids"], json!([fresh]));
 }
+
+// ---- the daily deletions under load, and the trash --------------------------
+
+/// M1: the cap holds when the calls come at once.
+#[tokio::test]
+async fn concurrent_deletes_stay_within_the_daily_cap() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 2 }").await;
+    let mut ids = Vec::new();
+    for n in 0..8 {
+        let d = ok(
+            &c,
+            "create_draft",
+            json!({"to": bob(), "subject": format!("Cap under load {n}"), "body": "x"}),
+        )
+        .await;
+        ids.push(d["id"].as_str().unwrap().to_string());
+    }
+    // A call that fails gives its place back.
+    assert_eq!(
+        fails(&c, "delete_draft", json!({"id": "zzzzzzzzzz"})).await["error"],
+        "not_found"
+    );
+    let results = futures::future::join_all(
+        ids.iter()
+            .map(|id| call(&c, "delete_draft", json!({"id": id}))),
+    )
+    .await;
+    let deleted = results.iter().filter(|(err, _)| !err).count();
+    assert_eq!(deleted, 2, "{results:?}");
+    for (_, out) in results.iter().filter(|(err, _)| *err) {
+        assert_eq!(out["reason"], "delete_limit_reached", "{out}");
+    }
+    let mut left = 0;
+    for id in &ids {
+        if !s.email(id, &["id"]).await.is_null() {
+            left += 1;
+        }
+    }
+    assert_eq!(left, 6, "six drafts survive");
+}
+
+/// Moving to the trash counts as a deletion (Stalwart may empty the trash
+/// by itself); other changes do not.
+#[tokio::test]
+async fn move_to_trash_counts_toward_the_daily_deletions() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 1 }").await;
+    let first = inbox_message(s).await;
+    let second = inbox_message(s).await;
+    // Not counted: flags, a move elsewhere, and a refused or failed call.
+    ok(&c, "update_email", json!({"id": first, "flagged": true})).await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": first, "move_to_mailbox_id": mail.archive}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": first, "move_to_trash": false, "unread": false}),
+    )
+    .await;
+    fails(
+        &c,
+        "update_email",
+        json!({"id": "zzzzzzzzzz", "move_to_trash": true}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": first, "move_to_trash": true}),
+    )
+    .await;
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": second, "move_to_trash": true})
+        )
+        .await,
+        "delete_limit_reached"
+    );
+    let stored = s.email(&second, &["mailboxIds"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
+    // Still possible once the deletions are used up.
+    ok(&c, "update_email", json!({"id": second, "flagged": true})).await;
+    // One count for both kinds.
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Trash quota", "body": "x"}),
+    )
+    .await;
+    assert_eq!(
+        refused(&c, "delete_draft", json!({"id": draft["id"]})).await,
+        "delete_limit_reached"
+    );
+}

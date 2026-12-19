@@ -24,7 +24,7 @@ use crate::jmap::Jmap;
 /// clients, each connected on first use and retried after a failed
 /// discovery. Both stop calling Stalwart while `latch` is tripped.
 pub struct Ctx {
-    /// Successful deletions per client and UTC day.
+    /// Deletions per client and UTC day: successful ones and those running.
     deletes: std::sync::Mutex<std::collections::HashMap<String, (chrono::NaiveDate, u32)>>,
     pub cfg: Arc<Config>,
     dav: OnceCell<CalDav>,
@@ -49,26 +49,34 @@ pub struct Caller<'a> {
 }
 
 impl Ctx {
-    /// Whether `client` may delete another item today.
-    pub fn delete_allowed(&self, client: &str) -> bool {
+    /// Takes one of `client`'s deletions for today, if one is left. Taken
+    /// before the call runs, so calls at the same time cannot all pass a
+    /// check that none of them has counted for yet; a call that fails
+    /// gives it back with `refund_delete`.
+    pub fn reserve_delete(&self, client: &str) -> bool {
         let today = chrono::Utc::now().date_naive();
-        let Ok(counts) = self.deletes.lock() else {
+        let Ok(mut counts) = self.deletes.lock() else {
             return false;
         };
-        match counts.get(client) {
-            Some((day, n)) if *day == today => *n < self.cfg.limits.deletes_per_day,
-            _ => self.cfg.limits.deletes_per_day > 0,
+        let entry = counts.entry(client.to_string()).or_insert((today, 0));
+        if entry.0 != today {
+            *entry = (today, 0);
         }
+        if entry.1 >= self.cfg.limits.deletes_per_day {
+            return false;
+        }
+        entry.1 += 1;
+        true
     }
 
-    pub fn count_delete(&self, client: &str) {
+    /// Gives back a deletion taken with `reserve_delete`.
+    pub fn refund_delete(&self, client: &str) {
         let today = chrono::Utc::now().date_naive();
-        if let Ok(mut counts) = self.deletes.lock() {
-            let entry = counts.entry(client.to_string()).or_insert((today, 0));
-            if entry.0 != today {
-                *entry = (today, 0);
-            }
-            entry.1 += 1;
+        if let Ok(mut counts) = self.deletes.lock()
+            && let Some(entry) = counts.get_mut(client)
+            && entry.0 == today
+        {
+            entry.1 = entry.1.saturating_sub(1);
         }
     }
 

@@ -23,7 +23,8 @@ allowed_hosts = ["mcp.example.com"]
 # any other Origin are refused. Whether claude.ai sends one is not verified.
 allowed_origins = ["https://claude.ai"]
 
-# Per-key limits and server timeouts (defaults shown).
+# Per-key limits and server timeouts (defaults shown). deletes_per_day counts
+# delete_item, delete_draft and moves to the trash (update_email).
 # limits = { calls_per_minute = 120, deletes_per_day = 50, header_timeout_secs = 10 }
 
 [stalwart]

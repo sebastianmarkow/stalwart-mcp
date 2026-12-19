@@ -21,6 +21,15 @@ use crate::tools::{self, Ctx};
 /// Tools whose successful calls count toward `limits.deletes_per_day`.
 const DELETE_TOOLS: &[&str] = &["delete_item", "delete_draft"];
 
+/// Whether a successful call counts toward `limits.deletes_per_day`: the
+/// delete tools, and `update_email` when it moves a message to the trash
+/// (which Stalwart may empty by itself).
+fn counts_as_delete(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> bool {
+    DELETE_TOOLS.contains(&tool)
+        || (tool == "update_email"
+            && args.and_then(|a| a.get("move_to_trash")) == Some(&Value::Bool(true)))
+}
+
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -104,10 +113,12 @@ impl ServerHandler for McpHandler {
             .iter()
             .find(|t| t.name == request.name)
             .and_then(|t| tools::refusal(t, access, mail));
-        let deleting = DELETE_TOOLS.contains(&request.name.as_ref());
+        let deleting = counts_as_delete(&request.name, request.arguments.as_ref());
+        // The deletion is taken before the call and given back if it fails.
+        let reserved = refused.is_none() && deleting && self.ctx.reserve_delete(&name);
         let out: Result<Value, ToolError> = if let Some(e) = refused {
             Err(e)
-        } else if deleting && !self.ctx.delete_allowed(&name) {
+        } else if deleting && !reserved {
             Err(ToolError::refused(
                 "delete_limit_reached",
                 "this key reached its deletions for today (limits.deletes_per_day)",
@@ -124,8 +135,8 @@ impl ServerHandler for McpHandler {
                 }
             }
         };
-        if deleting && out.is_ok() {
-            self.ctx.count_delete(&name);
+        if reserved && out.is_err() {
+            self.ctx.refund_delete(&name);
         }
         tracing::info!(client = name, tool = %request.name, ok = out.is_ok(), "tool call");
         Ok(result(out))
