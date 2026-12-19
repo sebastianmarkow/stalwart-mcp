@@ -135,3 +135,32 @@ async fn log_does_not_contain_key() {
         "presented key leaked into logs"
     );
 }
+
+#[tokio::test]
+async fn raw_key_in_authorization_accepted() {
+    let s = server().await;
+    let r = post(&s, &s.url(), &[("Authorization", &s.key)]).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn x_auth_token_accepted() {
+    let s = server().await;
+    let r = post(&s, &s.url(), &[("X-Auth-Token", &s.key)]).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn other_authorization_does_not_hide_x_api_key() {
+    let s = server().await;
+    let r = post(
+        &s,
+        &s.url(),
+        &[
+            ("Authorization", "Basic dXNlcjpwYXNz"),
+            ("X-Api-Key", &s.key),
+        ],
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+}

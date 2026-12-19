@@ -6,6 +6,7 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -17,6 +18,9 @@ use crate::config::Config;
 use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
+
+/// Longest a tool call may take; claude.ai gives up after 240 s.
+const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Maximum request body accepted on `/mcp`.
 pub const BODY_LIMIT: usize = 256 * 1024;
@@ -56,7 +60,17 @@ impl ServerHandler for McpHandler {
         let access = client(&context).map_or(Access::Read, |c| c.access);
         let tools: Vec<Tool> = tools::visible(tools::specs(), access)
             .into_iter()
-            .map(|t| Tool::new(t.name, t.description, Arc::new(t.input_schema)))
+            .map(|t| {
+                let mut hints = ToolAnnotations::new();
+                hints.read_only_hint = Some(t.hints.read_only);
+                hints.destructive_hint = Some(t.hints.destructive);
+                hints.idempotent_hint = Some(t.hints.idempotent);
+                hints.open_world_hint = Some(false);
+                let mut tool = Tool::new(t.name, t.description, Arc::new(t.input_schema));
+                tool.title = Some(t.title.to_string());
+                tool.annotations = Some(hints);
+                tool
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -76,7 +90,15 @@ impl ServerHandler for McpHandler {
             Err(ToolError::ReadOnlyKey)
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
-            tools::call(&self.ctx, &request.name, args).await
+            match tokio::time::timeout(CALL_DEADLINE, tools::call(&self.ctx, &request.name, args))
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!(tool = %request.name, "tool call timed out");
+                    Err(ToolError::Upstream)
+                }
+            }
         };
         tracing::info!(client = name, tool = %request.name, ok = out.is_ok(), "tool call");
         Ok(result(out))

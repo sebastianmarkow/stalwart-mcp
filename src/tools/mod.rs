@@ -2,8 +2,9 @@
 
 mod collections;
 mod events;
-mod item;
+pub(crate) mod item;
 mod tasks;
+mod write;
 
 use std::sync::Arc;
 
@@ -38,9 +39,27 @@ impl Ctx {
 
 pub struct ToolSpec {
     pub name: &'static str,
+    pub title: &'static str,
     pub description: &'static str,
     pub input_schema: Map<String, Value>,
     pub access: Access,
+    pub hints: Hints,
+}
+
+/// MCP tool annotations: what a call does to the user's data.
+#[derive(Clone, Copy, Debug)]
+pub struct Hints {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+}
+
+impl Hints {
+    pub const READ: Hints = Hints {
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+    };
 }
 
 /// The tools a key with `access` may see and call.
@@ -91,6 +110,9 @@ pub fn specs() -> Vec<ToolSpec> {
         tasks::spec(),
         item::spec(),
     ]
+    .into_iter()
+    .chain(write::specs())
+    .collect()
 }
 
 pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError> {
@@ -99,6 +121,8 @@ pub async fn call(ctx: &Ctx, name: &str, args: Value) -> Result<Value, ToolError
         "list_events" => events::call(ctx, args).await,
         "list_tasks" => tasks::call(ctx, args).await,
         "get_item" => item::call(ctx, args).await,
+        "create_event" => write::create_event(ctx, args).await,
+        "create_task" => write::create_task(ctx, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
         ))),
@@ -113,9 +137,11 @@ mod tests {
     fn spec(name: &'static str, access: Access) -> ToolSpec {
         ToolSpec {
             name,
+            title: "",
             description: "",
             input_schema: Map::new(),
             access,
+            hints: Hints::READ,
         }
     }
 

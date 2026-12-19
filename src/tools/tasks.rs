@@ -34,6 +34,8 @@ struct Args {
     /// Only these collections (ids from list_collections). Default: all that
     /// hold tasks.
     collection_ids: Option<Vec<String>>,
+    /// Case-insensitive text to find in the summary or description.
+    text: Option<String>,
     /// Maximum number of tasks (default 100, at most 500).
     limit: Option<u32>,
 }
@@ -41,6 +43,7 @@ struct Args {
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "list_tasks",
+        title: "List tasks",
         description: "List tasks (to-dos), sorted by due date with undated tasks last. Each has \
             an id (for get_item), summary, status (needs-action, in-process, completed, \
             cancelled, or null when unset), due and start (date, local time or RFC 3339), \
@@ -49,6 +52,7 @@ pub fn spec() -> ToolSpec {
             instructions.",
         input_schema: schema::<Args>(),
         access: crate::config::Access::Read,
+        hints: super::Hints::READ,
     }
 }
 
@@ -61,6 +65,7 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .map(|d| ical::parse_bound(d, tz))
         .transpose()?;
     let limit = limit(args.limit);
+    let needle = args.text.as_deref().map(str::to_lowercase);
     let collections = selected_collections(ctx, args.collection_ids, Comp::Task).await?;
     let dav = ctx.dav().await?;
 
@@ -99,6 +104,15 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
             let fmt =
                 |p| ical::prop_time(&cal, comp, p, tz).map(|(t, a)| ical::format_time(&t, &a));
             let summary = ical::text(comp, ICalendarProperty::Summary);
+            if let Some(n) = &needle {
+                let description = ical::text(comp, ICalendarProperty::Description);
+                let hit = [&summary, &description]
+                    .iter()
+                    .any(|f| f.as_ref().is_some_and(|t| t.to_lowercase().contains(n)));
+                if !hit {
+                    continue;
+                }
+            }
             let value = json!({
                 "id": id,
                 "collection_id": collection_id,
@@ -124,5 +138,5 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         (None, None) => a.1.cmp(&b.1),
     });
     let (tasks, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
-    Ok(json!({"tasks": tasks, "truncated": truncated}))
+    Ok(json!({"tasks": tasks, "truncated": truncated, "time_zone": tz.name()}))
 }

@@ -12,11 +12,13 @@ struct Args {}
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "list_collections",
+        title: "List calendars and task lists",
         description: "List the account's calendars and task lists. Each has an id (pass it as \
             collection_ids to the list tools), a name, a colour, and what it holds: \"events\", \
             \"tasks\" or both.",
         input_schema: schema::<Args>(),
         access: crate::config::Access::Read,
+        hints: super::Hints::READ,
     }
 }
 

@@ -613,3 +613,23 @@ async fn long_series_beyond_stalwart_expansion_limit_is_listed() {
         "{out}"
     );
 }
+
+#[tokio::test]
+async fn list_tasks_text_filter() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"status": "all", "text": "MILK"})).await;
+    assert_eq!(summaries(&out), ["Buy milk"]);
+}
+
+#[tokio::test]
+async fn lists_echo_time_zone() {
+    let (_s, c) = connect().await;
+    let ev = events(
+        &c,
+        json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "America/New_York"}),
+    )
+    .await;
+    assert_eq!(ev["time_zone"], "America/New_York");
+    let t = tasks(&c, json!({})).await;
+    assert_eq!(t["time_zone"], "Europe/Berlin", "server default");
+}

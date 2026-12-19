@@ -81,6 +81,10 @@ pub struct Config {
     /// names, the listen address, and the configured public host names.
     pub allowed_hosts: Vec<String>,
     pub default_timezone: chrono_tz::Tz,
+    /// Collection (display name or id) new events go to when none is given.
+    pub default_event_collection: Option<String>,
+    /// Collection (display name or id) new tasks go to when none is given.
+    pub default_task_collection: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -92,6 +96,8 @@ struct RawConfig {
     allowed_origins: Vec<String>,
     #[serde(default)]
     allowed_hosts: Vec<String>,
+    default_event_collection: Option<String>,
+    default_task_collection: Option<String>,
     stalwart: RawStalwart,
     #[serde(default)]
     keys: Vec<RawKey>,
@@ -221,6 +227,8 @@ impl Config {
             allowed_origins: raw.allowed_origins,
             allowed_hosts,
             default_timezone,
+            default_event_collection: raw.default_event_collection,
+            default_task_collection: raw.default_task_collection,
         })
     }
 }

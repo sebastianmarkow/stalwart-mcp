@@ -6,6 +6,13 @@ listen = "127.0.0.1:8080"
 # Time zone for tool inputs that name none.
 default_timezone = "Europe/Berlin"
 
+# Where create_event and create_task put new items when the caller names no
+# collection (display name or id from list_collections). Without these, the
+# only collection holding events (or tasks) is used; with several, the call
+# asks for a collection_id.
+# default_event_collection = "Calendar"
+# default_task_collection = "Reminders"
+
 # Public host names clients use to reach the server (the Host header the
 # reverse proxy passes on). Loopback names and the listen address are always
 # allowed; anything else is refused (DNS rebinding protection).

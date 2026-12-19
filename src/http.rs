@@ -24,18 +24,27 @@ pub fn router(cfg: Arc<Config>) -> Router {
         .layer(middleware::from_fn_with_state(cfg, authenticate))
 }
 
-fn presented_key(headers: &HeaderMap) -> Option<&str> {
+/// Every value a client may have put its key in: `Authorization` (with or
+/// without `Bearer`), `X-Api-Key` and `X-Auth-Token`.
+fn presented_keys(headers: &HeaderMap) -> Vec<&str> {
+    let mut out = Vec::new();
     if let Some(v) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        let (scheme, rest) = v.split_once(' ')?;
-        return scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim());
+        let v = v.trim();
+        match v.split_once(' ') {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => out.push(rest.trim()),
+            Some(_) => {}
+            None => out.push(v),
+        }
     }
-    headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+    for name in ["x-api-key", "x-auth-token"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            out.push(v.trim());
+        }
+    }
+    out
 }
 
 /// Compares the key's digest with every configured digest without stopping
@@ -57,7 +66,9 @@ fn match_key<'a>(keys: &'a [KeyConfig], presented: &str) -> Option<&'a KeyConfig
 }
 
 async fn authenticate(State(cfg): State<Arc<Config>>, mut req: Request, next: Next) -> Response {
-    let client = presented_key(req.headers()).and_then(|k| match_key(&cfg.keys, k));
+    let client = presented_keys(req.headers())
+        .into_iter()
+        .find_map(|k| match_key(&cfg.keys, k));
     match client {
         Some(key) => {
             tracing::info!(client = key.name, method = %req.method(), "request");

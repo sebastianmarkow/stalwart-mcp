@@ -2,10 +2,12 @@
 
 mod support;
 
+use serde_json::{Value, json};
 use stalwart_mcp::caldav::{CalDav, Precondition};
 use stalwart_mcp::config::{Secret, StalwartConfig};
 use stalwart_mcp::error::ToolError;
-use support::stalwart::{TestStalwart, shared};
+use support::server::{McpClient, TestServer, call, client, spawn};
+use support::stalwart::{Creds, TestStalwart, shared};
 
 async fn dav(s: &TestStalwart) -> CalDav {
     let cfg = StalwartConfig {
@@ -103,4 +105,272 @@ async fn delete_then_get_is_not_found() {
         .unwrap();
     d.delete(&href, &etag).await.unwrap();
     assert_eq!(d.get(&href).await.err(), Some(ToolError::NotFound));
+}
+
+// ---- tools ----------------------------------------------------------------
+
+static COLLECTIONS: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+/// `default/` (Stalwart's, events and tasks), `chores/` (tasks only) and
+/// `work/` (events only).
+async fn stalwart() -> &'static TestStalwart {
+    let s = shared().await;
+    COLLECTIONS
+        .get_or_init(|| async {
+            for (dir, name, comp) in [("chores", "Chores", "VTODO"), ("work", "Work", "VEVENT")] {
+                let body = format!(
+                    r#"<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop><D:displayname>{name}</D:displayname><C:supported-calendar-component-set><C:comp name="{comp}"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>"#
+                );
+                let path = format!("{}{dir}/", s.calendar_home());
+                let (status, _, _) = s.raw(Creds::Account, "MKCALENDAR", &path, Some(&body), &[]).await;
+                assert_eq!(status, 201, "MKCALENDAR {dir}");
+            }
+        })
+        .await;
+    s
+}
+
+async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
+    let s = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, extra_toml).await;
+    let c = client(&server, &server.key).await;
+    (server, c)
+}
+
+async fn connect() -> (TestServer, McpClient) {
+    connect_with("").await
+}
+
+async fn collection_id(c: &McpClient, name: &str) -> String {
+    let (_, out) = call(c, "list_collections", json!({})).await;
+    out["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == name)
+        .unwrap_or_else(|| panic!("no collection {name}: {out}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(!err, "{tool}: {out}");
+    out
+}
+
+#[tokio::test]
+async fn create_event_then_list_and_get() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let created = ok(
+        &c,
+        "create_event",
+        json!({
+            "collection_id": work, "summary": "Design review", "start": "2027-02-01T14:00",
+            "duration_minutes": 45, "location": "Room 2", "alarms": [10]
+        }),
+    )
+    .await;
+    assert_eq!(created["summary"], "Design review");
+    assert_eq!(created["start"], "2027-02-01T14:00:00+01:00");
+    assert_eq!(created["end"], "2027-02-01T14:45:00+01:00");
+    assert_eq!(created["collection_name"], "Work");
+    assert_eq!(created["existing"], false);
+    assert_eq!(
+        created["alarms"],
+        json!([{"action": "display", "trigger": "-PT10M"}])
+    );
+    let listed = ok(
+        &c,
+        "list_events",
+        json!({"from": "2027-02-01", "to": "2027-02-02"}),
+    )
+    .await;
+    let e = listed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["summary"] == "Design review")
+        .expect("listed");
+    assert_eq!(e["id"], created["id"]);
+    assert_eq!(e["etag"], created["etag"]);
+}
+
+#[tokio::test]
+async fn create_all_day_event() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let out = ok(&c, "create_event", json!({"collection_id": work, "summary": "Offsite", "start": "2027-03-01", "end": "2027-03-03"})).await;
+    assert_eq!(out["all_day"], true);
+    assert_eq!(out["start"], "2027-03-01");
+    assert_eq!(out["end"], "2027-03-03");
+}
+
+#[tokio::test]
+async fn weekly_event_keeps_local_time_across_dst() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    ok(
+        &c,
+        "create_event",
+        json!({
+            "collection_id": work, "summary": "Gym", "start": "2026-10-19T09:00",
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=3", "time_zone": "Europe/Berlin"
+        }),
+    )
+    .await;
+    let out = ok(
+        &c,
+        "list_events",
+        json!({"from": "2026-10-19", "to": "2026-11-03", "text": "Gym"}),
+    )
+    .await;
+    let starts: Vec<_> = out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["start"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            "2026-10-19T09:00:00+02:00",
+            "2026-10-26T09:00:00+01:00",
+            "2026-11-02T09:00:00+01:00"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn create_task_in_task_collection() {
+    let (_s, c) = connect().await;
+    let chores = collection_id(&c, "Chores").await;
+    let out = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Buy milk", "due": "2027-01-10", "priority": 1}),
+    )
+    .await;
+    assert_eq!(out["kind"], "task");
+    assert_eq!(out["due"], "2027-01-10");
+    assert_eq!(out["status"], "needs-action");
+    assert_eq!(out["collection_name"], "Chores");
+}
+
+#[tokio::test]
+async fn create_task_in_event_only_collection_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let (err, out) = call(
+        &c,
+        "create_task",
+        json!({"collection_id": work, "summary": "x"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+}
+
+#[tokio::test]
+async fn create_without_collection_lists_candidates() {
+    let (_s, c) = connect().await;
+    let (err, out) = call(&c, "create_task", json!({"summary": "Where does this go"})).await;
+    assert!(err);
+    assert_eq!(out["error"], "invalid_argument");
+    let msg = out["message"].as_str().unwrap();
+    assert!(
+        msg.contains("Chores") && msg.contains("collection_id"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn configured_default_collection_is_used() {
+    let (_s, c) = connect_with("default_task_collection = \"Chores\"").await;
+    let out = ok(&c, "create_task", json!({"summary": "Water plants"})).await;
+    assert_eq!(out["collection_name"], "Chores");
+}
+
+#[tokio::test]
+async fn create_with_same_idempotency_key_returns_existing() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let args = json!({"collection_id": work, "summary": "Retry me", "start": "2027-04-01T10:00", "idempotency_key": "abc-123"});
+    let first = ok(&c, "create_event", args.clone()).await;
+    let second = ok(&c, "create_event", args).await;
+    assert_eq!(first["id"], second["id"]);
+    assert_eq!(second["existing"], true);
+}
+
+#[tokio::test]
+async fn retried_create_without_key_returns_existing() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let args = json!({"collection_id": work, "summary": "Same twice", "start": "2027-04-02T10:00"});
+    let first = ok(&c, "create_event", args.clone()).await;
+    let second = ok(&c, "create_event", args).await;
+    assert_eq!(first["id"], second["id"]);
+    assert_eq!(second["existing"], true);
+}
+
+#[tokio::test]
+async fn read_key_does_not_list_write_tools() {
+    let s = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let reader = client(&server, &server.read_key).await;
+    let names = support::server::tool_names(&reader).await;
+    assert_eq!(
+        names,
+        ["get_item", "list_collections", "list_events", "list_tasks"]
+    );
+    let writer = client(&server, &server.key).await;
+    assert!(
+        support::server::tool_names(&writer)
+            .await
+            .contains(&"create_event".to_string())
+    );
+}
+
+#[tokio::test]
+async fn read_key_calling_create_is_read_only_key() {
+    let s = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let reader = client(&server, &server.read_key).await;
+    let (err, out) = call(
+        &reader,
+        "create_event",
+        json!({"summary": "x", "start": "2027-01-01"}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(out["error"], "read_only_key");
+}
+
+#[tokio::test]
+async fn every_tool_has_title_and_hints() {
+    let (_s, c) = connect().await;
+    for t in c.list_all_tools().await.unwrap() {
+        assert!(
+            t.title.as_deref().is_some_and(|x| !x.is_empty()),
+            "{} has no title",
+            t.name
+        );
+        let a = t
+            .annotations
+            .unwrap_or_else(|| panic!("{} has no annotations", t.name));
+        assert!(
+            a.read_only_hint.is_some() && a.open_world_hint == Some(false),
+            "{}",
+            t.name
+        );
+        if a.read_only_hint == Some(false) {
+            assert!(
+                a.destructive_hint.is_some() && a.idempotent_hint.is_some(),
+                "{}",
+                t.name
+            );
+        }
+    }
 }
