@@ -390,3 +390,46 @@ async fn calendar_password_still_cannot_read_mail() {
     .await;
     assert_all_forbidden(&out);
 }
+
+/// `get_thread` takes the last 50 of a thread's `emailIds` as its newest
+/// messages. RFC 8621 has them oldest first by time of receipt; this checks
+/// that Stalwart does so whatever the order the messages arrived in.
+#[tokio::test]
+async fn thread_email_ids_are_oldest_first_whatever_the_import_order() {
+    let (s, t) = setup().await;
+    let message = |n: u8, references: &str| {
+        format!(
+            "From: Order Test <order@example.org>\r\nTo: Alice Example <alice@example.com>\r\n\
+             Subject: Re: Import order\r\nMessage-ID: <order-{n}@example.org>\r\n{references}\
+             MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nmessage {n}\r\n"
+        )
+        .into_bytes()
+    };
+    let refs_1 = "In-Reply-To: <order-1@example.org>\r\nReferences: <order-1@example.org>\r\n";
+    let refs_2 = "In-Reply-To: <order-2@example.org>\r\n\
+                  References: <order-1@example.org> <order-2@example.org>\r\n";
+    // Newest first, then the oldest, then the one in between.
+    let third = s
+        .import_email(&message(3, refs_2), "inbox", &[], "2026-11-03T12:00:00Z")
+        .await;
+    let first = s
+        .import_email(&message(1, ""), "inbox", &[], "2026-11-03T10:00:00Z")
+        .await;
+    let second = s
+        .import_email(&message(2, refs_1), "inbox", &[], "2026-11-03T11:00:00Z")
+        .await;
+    assert_eq!(first.thread_id, second.thread_id, "one thread");
+    assert_eq!(first.thread_id, third.thread_id, "one thread");
+    let out = run(
+        s,
+        t,
+        Who::Password(&t.password),
+        &[("Thread/get", json!({"ids": [first.thread_id]}))],
+    )
+    .await;
+    assert_eq!(out[0].error, None);
+    assert_eq!(
+        out[0].args["list"][0]["emailIds"],
+        json!([first.id, second.id, third.id])
+    );
+}

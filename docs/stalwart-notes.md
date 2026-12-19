@@ -139,8 +139,8 @@ use JMAP (RFC 8620/8621) with the same app password as CalDAV. They only read.
 ### Session
 
 - `GET /jmap/session` with Basic auth. stalwart-mcp keeps
-  `primaryAccounts["urn:ietf:params:jmap:mail"]` (the account id), the **path**
-  of `apiUrl` and `maxObjectsInGet` [T]. Core limits on a fresh server:
+  `primaryAccounts["urn:ietf:params:jmap:mail"]` (the account id) and the
+  **path** of `apiUrl` [T]. Core limits on a fresh server:
   `maxObjectsInGet` 500, `maxCallsInRequest` 16, `maxConcurrentRequests` 4,
   `maxSizeRequest` 10,000,000 [O].
 - `apiUrl` names the host the server calls itself (in a container, its id),
@@ -153,8 +153,10 @@ use JMAP (RFC 8620/8621) with the same app password as CalDAV. They only read.
   mail account, so stalwart-mcp reports `upstream_auth` ("missing a
   permission") before any mail method is called. `capabilities` at the top
   level lists everything regardless.
-- A 401 trips the same pause as for CalDAV (above): no JMAP request is sent
-  while it lasts [T].
+- A 401 or 403 trips the same pause as for CalDAV (above): no JMAP request is
+  sent while it lasts [T]. A method refused as `forbidden` and a session
+  without a mail account do not: those are successful logins [T].
+- Response bodies are read up to 32 MiB, like CalDAV's [T].
 - JMAP sends one request at a time and retries the `maxConcurrentRequests`
   refusal like CalDAV, so the server uses at most 3 of the account's 4 slots
   [T].
@@ -181,6 +183,14 @@ and with 403 for `PROPFIND` on the CalDAV, CardDAV and file homes. The
 account password runs the same calls without being refused (the control), and
 the calendar-only password is `forbidden` for `Email/get`. Result: **go**.
 
+**Limit of this proof:** it covers JMAP and DAV over HTTP. Whether a password
+with these permissions is refused on IMAP, POP3, ManageSieve and SMTP
+submission is **not tested here** (the test container opens only the HTTP
+listener). The list holds none of the permissions those protocols have of
+their own (`imapAuthenticate`, `pop3Authenticate`, `sieveAuthenticate`,
+`emailSend`, …) [R], so a refusal is expected; treat it as unverified until a
+test or a manual check against a server with those listeners confirms it.
+
 **Blob endpoints are not covered by permissions** [T]:
 `GET /jmap/download/{accountId}/{blobId}/{name}` and
 `POST /jmap/upload/{accountId}/` answer 200 for the mail password and for the
@@ -200,7 +210,10 @@ without `Email/import` or `Email/set`.
   `notKeyword`, under `AND`; `sort` by `receivedAt`, `collapseThreads`,
   `position`, `limit`, `calculateTotal`; `Email/get` chained with a
   back-reference in the same request [T]. With `collapseThreads`, `total`
-  counts threads [T].
+  counts threads [T]. `inMailboxOtherThan` with the Junk mailbox's id keeps
+  Junk out of a search [T]; `search_emails` does that unless asked otherwise,
+  and marks Junk messages `in_junk`. The mailbox roles are read with a
+  `Mailbox/get` of their own and kept for a minute.
 - **Search lags behind delivery** [T: the test setup has to wait]: Stalwart
   indexes a new message for search in the background. Right after an import,
   filters on `text`, `from`, `to` and `subject` missed it (about 100 ms
@@ -215,17 +228,23 @@ without `Email/import` or `Email/set`.
   `notFound`. `get_thread` checks the `threadId` of the messages it gets and
   returns `not_found` otherwise [T].
 - Messages imported with `Email/import` are threaded by `References` /
-  `In-Reply-To` [T]. RFC 8621 has a thread's `emailIds` oldest first;
-  `get_thread` relies on that only to pick the newest 50 of a longer thread
-  and sorts what it returns by time of receipt itself.
+  `In-Reply-To`, also when a reply is stored before the message it answers,
+  and a thread's `emailIds` are oldest first by `receivedAt` whatever the
+  order of import [T]. `get_thread` relies on that to pick the newest 50 of a
+  longer thread and sorts what it returns by time of receipt itself.
 - Bodies: with `fetchTextBodyValues`, a message that has only an HTML part
   gets that part in `textBody`, and its body value is the **raw HTML**; a
   `multipart/alternative` message gets its plain part [T]. Stalwart turns HTML
   into text only for `preview` (at most 256 characters), and that preview
-  includes text hidden with CSS (`display:none`) [T: the preview has no tags;
-  O: the hidden text]. Body values arrive with LF line ends [T].
-  `maxBodyValueBytes` cuts a value and sets `isTruncated`; stalwart-mcp asks
-  for 1,000,000 bytes per part and cuts after converting.
+  includes text hidden with CSS (`display:none`) [O]. stalwart-mcp therefore
+  does not pass that preview on: `search_emails` fetches the first 32,768
+  bytes of each text part and makes its own from the visible text [T]. Body
+  values arrive with LF line ends [T]. `maxBodyValueBytes` cuts a value and
+  sets `isTruncated`; stalwart-mcp asks for 1,000,000 bytes per part in
+  `get_email` and 128,000 in `get_thread`, and cuts after converting.
+- `header:Authentication-Results:asRaw:all` returns every such header of a
+  message as stored, topmost first, still folded; an imported message keeps
+  the headers it came with [T].
 - Encoded-word headers (subject, display names) arrive decoded [T].
 - Attachments are listed in `attachments` with `name`, `type`, `size` and a
   `blobId`; stalwart-mcp passes on the first three [T].
@@ -241,10 +260,45 @@ stalwart-mcp converts HTML bodies with `mail-parser` 0.11.9
 - **Link targets are dropped**: of `<a href="…">text</a>` only `text` stays.
 - Entities are decoded; `<br>` and `</p>` become line breaks; other white
   space collapses.
-- **Text hidden with CSS stays.** Nothing detects it; the agent reads what a
-  mail program would not show.
 - A `<` in running text starts a "tag" up to the next `>`; that text is lost
   [R: the library's source].
+- It keeps text hidden with CSS. So stalwart-mcp removes hidden elements
+  first (below).
+
+### Text a reader cannot see
+
+Before conversion, stalwart-mcp removes elements with the `hidden` attribute
+or an inline `style` of `display:none`, `visibility:hidden`, or a `font-size`,
+`max-height` or `opacity` of zero (read through entities and CSS comments),
+with everything inside them; one without an end tag hides the rest, as in a
+browser [T]. From every mail text and from calendar text it removes zero-width
+characters (U+200B to U+200F, U+2060, U+FEFF) and Unicode tag characters
+(U+E0000 to U+E007F) [T].
+
+**Not detected:** text hidden by a style sheet or class, by a colour equal to
+the background, by position or clipping, by a tiny non-zero size, or in
+images. The removal lowers the risk; it is no guarantee, and the tools say so.
+Removing U+200C/U+200D also breaks emoji joined with them and some Persian and
+Indic shaping in what the agent reads.
+
+### Where a message comes from
+
+`get_email` and `get_thread` give each message `provenance`: `trusted` is
+always false; `mailbox_role`; and `sender_authentication` (SPF, DKIM, DMARC).
+
+- The values come only from the **topmost** `Authentication-Results` header,
+  and only when its authserv-id is the configured `mail.authserv_id` (default:
+  the host of `stalwart.url`) [T]. Every other such header arrived with the
+  message and can be forged (RFC 8601).
+- **Not verified:** what Stalwart does on SMTP delivery. The tests import
+  messages; they do not show that Stalwart adds such a header with its host
+  name on receipt, puts it on top, or removes incoming headers that claim its
+  name. If it adds none for some message and leaves a forged one in place,
+  that forged header is topmost and is believed. Check against real delivery
+  before relying on `sender_authentication`, and set `mail.authserv_id` to
+  the name seen there.
+- A `pass` says which domain sent the message. It says nothing about whether
+  the content is safe to act on.
 
 ### Fixtures for tests
 
@@ -252,7 +306,8 @@ stalwart-mcp converts HTML bodies with `mail-parser` 0.11.9
 /jmap/upload/{accountId}/` (`Content-Type: message/rfc822`) returns a
 `blobId`; `Email/import` with `mailboxIds`, `keywords` and `receivedAt` stores
 it and returns the message's `id`, `threadId` and `blobId`. No SMTP is
-involved. `wait_until_searchable` then polls a text search until the message
+involved, so nothing here says how Stalwart treats mail on delivery (spam
+filing, the headers it adds). `wait_until_searchable` then polls a text search until the message
 is indexed.
 
 ## Concurrency and rate limits
@@ -311,5 +366,7 @@ feature (licence plus setting) and is `null` by default; a deleted item answers
 | PUT with attendees | Accepted; nothing sent with the app password; tools refuse such items. |
 | Retention of deleted events | None without Enterprise archiving. |
 | Mail-read app password (email design) | Go: five permissions read mail and nothing else; blob endpoints are not gated. |
-| HTML bodies (email design) | Raw HTML from Stalwart; converted here; link targets lost, hidden text kept. |
+| HTML bodies (email design) | Raw HTML from Stalwart; converted here; link targets lost; elements hidden inline removed, other hidden text not detected. |
+| Mail password on IMAP/POP3/SMTP | Not tested (HTTP only in the test container). |
+| `Authentication-Results` on delivery | Not tested (fixtures are imported). |
 | Search directly after import (email design) | Not immediate: indexed in the background. |
