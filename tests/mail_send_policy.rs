@@ -29,6 +29,10 @@ struct State {
     submission: Submission,
     /// Whether `Email/set` updates are applied.
     updates_work: bool,
+    /// Whether a destroy is refused because the account's mail changed.
+    destroy_mismatch: bool,
+    /// Whether the draft was destroyed.
+    destroyed: bool,
     /// The draft's `from`, `to`, `cc`, `bcc`.
     draft: Value,
     /// Whether the draft was moved to Sent.
@@ -67,7 +71,10 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
             } else {
                 json!({"$draft": true})
             };
-            one(json!({"list": [email], "notFound": []}))
+            if state.destroyed {
+                return one(json!({"state": "st1", "list": [], "notFound": [DRAFT]}));
+            }
+            one(json!({"state": "st1", "list": [email], "notFound": []}))
         }
         "EmailSubmission/set" => {
             state.submissions.push(args.clone());
@@ -90,6 +97,13 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
         }
         "Email/set" => {
             state.email_sets.push(args.clone());
+            if args["destroy"].is_array() {
+                if state.destroy_mismatch {
+                    return Ok(vec![json!(["error", {"type": "stateMismatch"}, id])]);
+                }
+                state.destroyed = true;
+                return one(json!({"destroyed": [DRAFT]}));
+            }
             if state.updates_work {
                 state.moved = true;
                 one(json!({"updated": {DRAFT: null}}))
@@ -106,6 +120,8 @@ async fn stand_in() -> (String, Shared) {
     let state: Shared = Arc::new(Mutex::new(State {
         submission: Submission::Created { moves_draft: true },
         updates_work: true,
+        destroy_mismatch: false,
+        destroyed: false,
         draft: json!({
             "from": [{"name": "Alice", "email": "alice@example.com"}],
             "to": [{"name": null, "email": "bob@example.com"}],
@@ -365,4 +381,28 @@ async fn sent_draft_that_cannot_be_moved_is_reported() {
     assert!(err, "{out}");
     assert_eq!(out["reason"], "already_sent");
     assert_eq!(state.lock().unwrap().submissions.len(), 1);
+}
+
+/// I1: the destroy is conditional on the state the draft was checked in,
+/// so a change by any other mail client in between stops it.
+#[tokio::test]
+async fn delete_draft_is_conditional_on_the_state_it_checked() {
+    let (state, c, _server) = connect("").await;
+    set(&state, |s| s.destroy_mismatch = true);
+    let (err, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "conflict");
+    {
+        let state = state.lock().unwrap();
+        assert!(!state.destroyed);
+        assert_eq!(state.email_sets.len(), 3, "checked again and retried");
+        for args in &state.email_sets {
+            assert_eq!(args["ifInState"], "st1");
+            assert_eq!(args["destroy"], json!([DRAFT]));
+        }
+    }
+    set(&state, |s| s.destroy_mismatch = false);
+    let (err, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert!(!err, "{out}");
+    assert!(state.lock().unwrap().destroyed);
 }

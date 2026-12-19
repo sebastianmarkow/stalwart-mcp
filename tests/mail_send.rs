@@ -844,3 +844,42 @@ async fn logs_hold_no_mail_content() {
         assert!(!logs.contains(secret), "the log holds {secret:?}");
     }
 }
+
+// ---- review fixes -----------------------------------------------------------
+
+/// I1: `delete_draft` racing `send_draft` must not destroy the message
+/// that was just sent.
+#[tokio::test]
+async fn delete_racing_a_send_never_destroys_the_sent_message() {
+    let (s, mail) = stalwart().await;
+    let (server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let deleter = client(&server, &server.mail_send_key).await;
+    for round in 0..12u64 {
+        let subject = format!("Send: racing a delete {round}");
+        let id = draft_to_bob(&writer, &subject).await;
+        let delete = async {
+            tokio::time::sleep(Duration::from_micros(round * 250)).await;
+            call(&deleter, "delete_draft", json!({"id": id})).await
+        };
+        let ((send_err, sent), (delete_err, deleted)) =
+            tokio::join!(call(&sender, "send_draft", json!({"id": id})), delete);
+        let stored = s.email(&id, &["mailboxIds"]).await;
+        if send_err {
+            // The delete won: nothing was sent.
+            assert!(!delete_err, "round {round}: {sent} {deleted}");
+            assert!(stored.is_null());
+            assert_eq!(bob_has(s, &subject, 1, 1).await, 0, "round {round}");
+        } else {
+            assert!(
+                delete_err,
+                "round {round}: both succeeded: {sent} {deleted}"
+            );
+            assert_eq!(deleted["reason"], "not_a_draft", "round {round}");
+            assert_eq!(
+                stored["mailboxIds"],
+                json!({&mail.sent: true}),
+                "round {round}: the sent message is in Sent"
+            );
+        }
+    }
+}

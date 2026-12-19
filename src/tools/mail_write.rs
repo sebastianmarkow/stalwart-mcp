@@ -8,7 +8,7 @@ use super::mail::{DEFAULT_BODY_CHARS, Mailboxes, email_result, fetch_email, has_
 use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
-use crate::jmap::{Jmap, loggable_type, valid_id};
+use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
 use crate::text::is_address;
 
 /// Recipients of one message: `to`, `cc` and `bcc` together.
@@ -490,47 +490,68 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     Ok(Value::Object(out))
 }
 
+/// Times `delete_draft` checks the draft and tries to destroy it before it
+/// gives up because the account's mail keeps changing.
+const DESTROY_ATTEMPTS: usize = 3;
+
 pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: IdArgs = parse(args)?;
     let id = valid_id(&a.id)?;
     let jmap = ctx.jmap().await?;
     let boxes = Mailboxes::of(ctx).await?;
-    let responses = jmap
-        .call(vec![(
-            "Email/get",
-            json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
-        )])
-        .await?;
-    let email = list(&responses[0], "list")?
-        .first()
-        .ok_or(ToolError::NotFound)?;
-    if !boxes.is_draft(email) {
-        return Err(ToolError::refused(
-            "not_a_draft",
-            "only drafts can be deleted; this message is none",
-        ));
+    // Not while a send runs: a draft checked here could be sent and moved
+    // to Sent before the destroy, which would then remove sent mail.
+    let _no_send_meanwhile = ctx.sending.lock().await;
+    for _ in 0..DESTROY_ATTEMPTS {
+        let responses = jmap
+            .call(vec![(
+                "Email/get",
+                json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+            )])
+            .await?;
+        let email = list(&responses[0], "list")?
+            .first()
+            .ok_or(ToolError::NotFound)?;
+        if !boxes.is_draft(email) {
+            return Err(ToolError::refused(
+                "not_a_draft",
+                "only drafts can be deleted; this message is none",
+            ));
+        }
+        // Destroyed only if no mail changed since the check, whoever
+        // changed it (another mail client can send the draft too).
+        let state = responses[0]["state"].as_str().ok_or(ToolError::Upstream)?;
+        let answer = jmap
+            .request(vec![(
+                "Email/set",
+                json!({"ifInState": state, "destroy": [id]}),
+            )])
+            .await?;
+        let first = &answer["methodResponses"][0];
+        if first[0] == "error" && first[1]["type"] == "stateMismatch" {
+            continue;
+        }
+        let responses = method_results(&answer, 1)?;
+        let destroyed = responses[0]["destroyed"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|d| d == id));
+        if !destroyed {
+            let kind = responses[0]["notDestroyed"][id]["type"]
+                .as_str()
+                .unwrap_or_default();
+            return Err(if kind == "notFound" {
+                ToolError::NotFound
+            } else {
+                tracing::warn!(
+                    error_type = loggable_type(kind),
+                    "Stalwart did not destroy the draft"
+                );
+                ToolError::Upstream
+            });
+        }
+        return Ok(json!({"id": id, "deleted": true}));
     }
-    let responses = jmap
-        .call(vec![("Email/set", json!({"destroy": [id]}))])
-        .await?;
-    let destroyed = responses[0]["destroyed"]
-        .as_array()
-        .is_some_and(|d| d.iter().any(|d| d == id));
-    if !destroyed {
-        let kind = responses[0]["notDestroyed"][id]["type"]
-            .as_str()
-            .unwrap_or_default();
-        return Err(if kind == "notFound" {
-            ToolError::NotFound
-        } else {
-            tracing::warn!(
-                error_type = loggable_type(kind),
-                "Stalwart did not destroy the draft"
-            );
-            ToolError::Upstream
-        });
-    }
-    Ok(json!({"id": id, "deleted": true}))
+    Err(ToolError::Conflict)
 }
 
 pub async fn update_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
