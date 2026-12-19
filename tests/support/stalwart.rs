@@ -40,6 +40,35 @@ pub const MAIL_READ_PERMISSIONS: &[&str] = &[
     "jmapThreadGet",
 ];
 
+/// Permissions for the mail level `write`: reading, plus drafts and
+/// organising mail.
+pub const MAIL_WRITE_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "jmapMailboxGet",
+    "jmapEmailGet",
+    "jmapEmailQuery",
+    "jmapThreadGet",
+    "jmapEmailCreate",
+    "jmapEmailUpdate",
+    "jmapEmailDestroy",
+    "jmapIdentityGet",
+];
+
+/// Permissions for the mail level `send`: the `write` set, plus sending.
+pub const MAIL_SEND_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "jmapMailboxGet",
+    "jmapEmailGet",
+    "jmapEmailQuery",
+    "jmapThreadGet",
+    "jmapEmailCreate",
+    "jmapEmailUpdate",
+    "jmapEmailDestroy",
+    "jmapIdentityGet",
+    "emailSend",
+    "jmapEmailSubmissionCreate",
+];
+
 /// A message stored with `import_email`.
 #[derive(Clone, Debug)]
 pub struct Imported {
@@ -209,6 +238,84 @@ impl TestStalwart {
     /// JMAP account id of the test account.
     pub fn account_id(&self) -> &str {
         &self.account_id
+    }
+
+    /// One JMAP request for the second account (`bob@example.com`) with
+    /// its password; `accountId` is added to each call. Returns each
+    /// call's response arguments.
+    pub async fn other_jmap(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let session = self.session(Creds::Other).await;
+        let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+            .as_str()
+            .expect("mail account of the second user")
+            .to_string();
+        let method_calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                let mut args = args.clone();
+                args["accountId"] = json!(account);
+                json!([name, args, i.to_string()])
+            })
+            .collect();
+        let (status, resp) = self
+            .jmap(
+                Creds::Other,
+                json!({
+                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                    "methodCalls": method_calls
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "JMAP request of the second account");
+        (0..calls.len())
+            .map(|i| {
+                let r = &resp["methodResponses"][i];
+                assert_ne!(r[0], "error", "{}", redact(r));
+                r[1].clone()
+            })
+            .collect()
+    }
+
+    /// The second account's messages whose subject is exactly `subject`,
+    /// with the properties asked for, waiting up to `wait` for `count` of
+    /// them (mail is delivered through Stalwart's queue).
+    pub async fn other_inbox(
+        &self,
+        subject: &str,
+        count: usize,
+        wait: Duration,
+        properties: &[&str],
+    ) -> Vec<Value> {
+        let deadline = Instant::now() + wait;
+        let properties = [["subject"].as_slice(), properties].concat();
+        loop {
+            let out = self
+                .other_jmap(&[
+                    ("Email/query", json!({})),
+                    (
+                        "Email/get",
+                        json!({
+                            "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                            "properties": properties
+                        }),
+                    ),
+                ])
+                .await;
+            let found: Vec<Value> = out[1]["list"]
+                .as_array()
+                .map(|l| {
+                    l.iter()
+                        .filter(|e| e["subject"] == subject)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if found.len() >= count || Instant::now() >= deadline {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// One HTTP request to Stalwart with the given credentials. Returns status,
