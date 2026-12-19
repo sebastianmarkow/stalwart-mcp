@@ -883,3 +883,21 @@ async fn delete_rdate_series_needs_whole_series() {
     let (_, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
     assert_eq!(out["reason"], "recurring_series");
 }
+
+#[tokio::test]
+async fn empty_etag_is_invalid_argument() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let (id, _) = stored(s, "empty-etag.ics", &ics("empty-etag", "x")).await;
+    for (tool, args) in [
+        (
+            "update_event",
+            json!({"id": id, "etag": "  ", "summary": "y"}),
+        ),
+        ("delete_item", json!({"id": id, "etag": ""})),
+    ] {
+        let (err, out) = call(&c, tool, args).await;
+        assert!(err, "{tool}");
+        assert_eq!(out["error"], "invalid_argument", "{tool}: {out}");
+    }
+}

@@ -39,8 +39,7 @@ pub fn parse_bound(s: &str, tz: chrono_tz::Tz) -> Result<DateTime<Utc>, ToolErro
             .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
             .map_err(|_| bad())?
     };
-    tz.from_local_datetime(&naive)
-        .earliest()
+    resolve_local(Tz::from(tz), naive)
         .map(|d| d.with_timezone(&Utc))
         .ok_or_else(bad)
 }
@@ -477,6 +476,13 @@ mod tests {
             "2026-07-01T10:00:00+00:00"
         );
         assert!(parse_bound("tomorrow", berlin).is_err());
+        // 02:30 does not exist in Berlin on 2027-03-28: read as 03:30 CEST.
+        assert_eq!(
+            parse_bound("2027-03-28T02:30", berlin)
+                .unwrap()
+                .to_rfc3339(),
+            "2027-03-28T01:30:00+00:00"
+        );
     }
 
     #[test]

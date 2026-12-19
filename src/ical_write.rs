@@ -366,11 +366,13 @@ fn line_name(text: &str) -> String {
 }
 
 fn is_begin(text: &str) -> bool {
-    text.len() >= 6 && text[..6].eq_ignore_ascii_case("BEGIN:")
+    text.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("BEGIN:"))
 }
 
 fn is_end(text: &str) -> bool {
-    text.len() >= 4 && text[..4].eq_ignore_ascii_case("END:")
+    text.get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("END:"))
 }
 
 impl Doc {
@@ -1668,5 +1670,11 @@ mod tests {
             "{out}"
         );
         assert!(has(&out, "DESCRIPTION:new"));
+    }
+    #[test]
+    fn non_ascii_line_start_does_not_panic() {
+        let odd = URIS.replace("X-CUSTOM-PROP", "XÄÄÄ:1\r\nX-CUSTOM-PROP");
+        let out = patch_event(&odd, &rename("Renamed"), false, BERLIN, now()).unwrap();
+        assert!(out.contains("XÄÄÄ:1"), "{out}");
     }
 }

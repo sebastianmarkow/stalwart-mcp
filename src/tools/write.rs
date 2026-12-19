@@ -401,6 +401,11 @@ async fn change(
     if href.ends_with('/') {
         return Err(ToolError::InvalidId);
     }
+    if etag.trim().is_empty() {
+        return Err(ToolError::InvalidArgument(
+            "etag is required: pass the etag from your read".into(),
+        ));
+    }
     let current = dav.get(&href).await?;
     let wanted = normalised_etag(etag);
     if normalised_etag(&current.etag) != wanted {
@@ -463,6 +468,11 @@ pub async fn update_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
 
 pub async fn delete_item(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
+    if a.etag.trim().is_empty() {
+        return Err(ToolError::InvalidArgument(
+            "etag is required: pass the etag from your read".into(),
+        ));
+    }
     let dav = ctx.dav().await?;
     let href = ids::decode(dav.home(), &a.id)?;
     if href.ends_with('/') {
