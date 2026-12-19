@@ -401,6 +401,39 @@ impl TestStalwart {
         }
     }
 
+    /// Waits until a search for `text` finds the message `id`. Stalwart
+    /// indexes an imported message for search in the background, so a
+    /// filter on text, sender, recipient or subject can miss it at first.
+    pub async fn wait_until_searchable(&self, text: &str, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, resp) = self
+                .jmap(
+                    Creds::Account,
+                    json!({
+                        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                        "methodCalls": [["Email/query", {
+                            "accountId": self.account_id,
+                            "filter": {"text": text}
+                        }, "0"]]
+                    }),
+                )
+                .await;
+            assert_eq!(status, 200, "Email/query");
+            let found = resp["methodResponses"][0][1]["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|i| i == id));
+            if found {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "message not searchable within 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn session(&self, creds: Creds) -> Value {
         let (status, text, _) = self.raw(creds, "GET", "/jmap/session", None, &[]).await;
         assert_eq!(status, 200, "JMAP session for {creds:?}");

@@ -14,41 +14,56 @@ use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
 
-/// Fixture messages in the inbox, oldest first: name, raw message, keywords.
-/// They are received one hour apart, starting at `FIRST_RECEIVED_HOUR`.
-const FIXTURES: &[(&str, &[u8], &[&str])] = &[
-    ("plain", include_bytes!("fixtures/mail/plain.eml"), &[]),
+/// Fixture messages in the inbox, oldest first: name, raw message, keywords,
+/// and a word only this message contains. They are received one hour apart,
+/// starting at `FIRST_RECEIVED_HOUR`.
+const FIXTURES: &[(&str, &[u8], &[&str], &str)] = &[
+    (
+        "plain",
+        include_bytes!("fixtures/mail/plain.eml"),
+        &[],
+        "tickets",
+    ),
     (
         "reply-1",
         include_bytes!("fixtures/mail/reply-1.eml"),
         &["$seen"],
+        "marmalade",
     ),
     (
         "reply-2",
         include_bytes!("fixtures/mail/reply-2.eml"),
         &["$seen"],
+        "periscope",
     ),
     (
         "html-only",
         include_bytes!("fixtures/mail/html-only.eml"),
         &[],
+        "quokka",
     ),
     (
         "alternative",
         include_bytes!("fixtures/mail/alternative.eml"),
         &["$seen"],
+        "tangerine",
     ),
     (
         "attachment",
         include_bytes!("fixtures/mail/attachment.eml"),
         &["$seen", "$flagged"],
+        "walrus",
     ),
     (
         "non-ascii",
         include_bytes!("fixtures/mail/non-ascii.eml"),
         &["$seen"],
+        "Flamingo",
     ),
 ];
+
+/// A word only the `huge` message contains.
+const HUGE_MARKER: &str = "humongous";
 
 const FIRST_RECEIVED_HOUR: usize = 9;
 
@@ -91,10 +106,12 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
     let mail = MAIL
         .get_or_init(|| async {
             let mut emails = HashMap::new();
-            for (i, (name, raw, keywords)) in FIXTURES.iter().enumerate() {
+            let mut markers = Vec::new();
+            for (i, (name, raw, keywords, marker)) in FIXTURES.iter().enumerate() {
                 let imported = s
                     .import_email(raw, "inbox", keywords, &received_at(i))
                     .await;
+                markers.push((*marker, imported.id.clone()));
                 emails.insert(*name, imported);
             }
             let huge = s
@@ -105,7 +122,12 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                     &received_at(FIXTURES.len()),
                 )
                 .await;
+            markers.push((HUGE_MARKER, huge.id.clone()));
             emails.insert("huge", huge);
+            // Stalwart indexes a new message for search in the background.
+            for (marker, id) in markers {
+                s.wait_until_searchable(marker, &id).await;
+            }
             let permissions: Vec<&str> = APP_PASSWORD_PERMISSIONS
                 .iter()
                 .chain(MAIL_READ_PERMISSIONS.iter().skip(1))
@@ -127,7 +149,7 @@ async fn connect() -> (TestServer, McpClient) {
     (server, c)
 }
 
-const MAIL_TOOLS: &[&str] = &["list_mailboxes"];
+const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails"];
 
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
@@ -299,4 +321,353 @@ async fn upstream_auth_failure_stops_further_mail_requests() {
         "upstream_auth"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// ---- search_emails ----------------------------------------------------------
+
+/// Fixture names, newest first.
+const NEWEST_FIRST: [&str; 8] = [
+    "huge",
+    "non-ascii",
+    "attachment",
+    "alternative",
+    "html-only",
+    "reply-2",
+    "reply-1",
+    "plain",
+];
+
+async fn search(c: &McpClient, args: Value) -> Value {
+    ok(c, "search_emails", args).await
+}
+
+/// The fixture names of a search result, in its order.
+async fn found(c: &McpClient, args: Value) -> Vec<&'static str> {
+    let (_, mail) = stalwart().await;
+    let out = search(c, args).await;
+    out["emails"]
+        .as_array()
+        .expect("emails")
+        .iter()
+        .map(|e| {
+            let id = e["id"].as_str().expect("id");
+            mail.emails
+                .iter()
+                .find(|(_, imported)| imported.id == id)
+                .map(|(name, _)| *name)
+                .unwrap_or("unknown")
+        })
+        .collect()
+}
+
+fn sorted(mut names: Vec<&'static str>) -> Vec<&'static str> {
+    names.sort();
+    names
+}
+
+/// The entry of one fixture in a search over everything.
+async fn entry(c: &McpClient, name: &str) -> Value {
+    let (_, mail) = stalwart().await;
+    let out = search(c, json!({})).await;
+    out["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == mail.emails[name].id.as_str())
+        .unwrap_or_else(|| panic!("{name} not in {out}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn newest_first_without_conditions() {
+    let (s, c) = connect().await;
+    let _ = s;
+    let out = search(&c, json!({})).await;
+    assert_eq!(found(&c, json!({})).await, NEWEST_FIRST);
+    assert_eq!(out["total"], INBOX_TOTAL);
+    assert_eq!(out["offset"], 0);
+    assert_eq!(out["truncated"], false);
+}
+
+#[tokio::test]
+async fn search_entry_has_the_documented_fields() {
+    let (st, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let e = entry(&c, "attachment").await;
+    let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "flagged",
+            "from",
+            "has_attachment",
+            "id",
+            "mailbox_ids",
+            "preview",
+            "received_at",
+            "size",
+            "subject",
+            "thread_id",
+            "to",
+            "unread"
+        ]
+    );
+    assert_eq!(e["thread_id"], mail.emails["attachment"].thread_id.as_str());
+    assert_eq!(e["mailbox_ids"], json!([st.mailbox_id("inbox").await]));
+    assert_eq!(
+        e["from"],
+        json!([{"name": "Frank Files", "email": "frank@example.org"}])
+    );
+    assert_eq!(
+        e["to"],
+        json!([{"name": "Alice Example", "email": "alice@example.com"}])
+    );
+    assert_eq!(e["subject"], "Quarterly report");
+    assert_eq!(e["received_at"], "2026-11-02T14:00:00Z");
+    assert!(e["preview"].as_str().unwrap().contains("walrus"));
+    assert_eq!(e["unread"], false);
+    assert_eq!(e["flagged"], true);
+    assert_eq!(e["has_attachment"], true);
+    assert!(e["size"].as_u64().unwrap() > 100);
+    let plain = entry(&c, "plain").await;
+    assert_eq!(plain["unread"], true);
+    assert_eq!(plain["flagged"], false);
+    assert_eq!(plain["has_attachment"], false);
+}
+
+#[tokio::test]
+async fn text_search_finds_marker_word() {
+    let (_s, c) = connect().await;
+    assert_eq!(found(&c, json!({"text": "periscope"})).await, ["reply-2"]);
+    // The first reply quotes the original.
+    assert_eq!(
+        found(&c, json!({"text": "zeppelin"})).await,
+        ["reply-1", "plain"]
+    );
+    let none = search(&c, json!({"text": "nosuchwordanywhere"})).await;
+    assert_eq!(none["emails"], json!([]));
+    assert_eq!(none["total"], 0);
+    assert_eq!(none["truncated"], false);
+}
+
+#[tokio::test]
+async fn filter_by_mailbox_and_unread() {
+    let (st, _) = stalwart().await;
+    let (_s, c) = connect().await;
+    let inbox = st.mailbox_id("inbox").await;
+    assert_eq!(
+        found(&c, json!({"mailbox_id": inbox, "unread": true})).await,
+        ["html-only", "plain"]
+    );
+    assert_eq!(
+        found(&c, json!({"mailbox_id": inbox, "unread": false}))
+            .await
+            .len(),
+        INBOX_TOTAL - 2
+    );
+    let drafts = st.mailbox_id("drafts").await;
+    assert_eq!(
+        found(&c, json!({"mailbox_id": drafts})).await,
+        Vec::<&str>::new()
+    );
+}
+
+#[tokio::test]
+async fn filter_by_from_and_date_range() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        found(&c, json!({"from": "carol@example.net"})).await,
+        ["reply-2", "plain"]
+    );
+    assert_eq!(
+        found(
+            &c,
+            json!({
+                "from": "carol@example.net",
+                "after": "2026-11-02T10:30:00Z",
+                "before": "2026-11-02T12:00:00Z"
+            })
+        )
+        .await,
+        ["reply-2"]
+    );
+    // A local date-time is read in the server's default zone (Berlin, UTC+1):
+    // 09:30Z to 10:30Z.
+    assert_eq!(
+        found(
+            &c,
+            json!({"after": "2026-11-02T10:30", "before": "2026-11-02T11:30"})
+        )
+        .await,
+        ["reply-1"]
+    );
+    // `after` includes its instant, `before` does not.
+    assert_eq!(
+        found(
+            &c,
+            json!({"after": "2026-11-02T10:00:00Z", "before": "2026-11-02T11:00:00Z"})
+        )
+        .await,
+        ["reply-1"]
+    );
+    assert_eq!(
+        found(&c, json!({"after": "2026-11-03"})).await,
+        Vec::<&str>::new()
+    );
+}
+
+#[tokio::test]
+async fn filter_by_to_and_subject() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        found(&c, json!({"to": "carol@example.net"})).await,
+        ["reply-1"]
+    );
+    assert_eq!(
+        found(&c, json!({"subject": "Quarterly"})).await,
+        ["attachment"]
+    );
+}
+
+#[tokio::test]
+async fn filter_has_attachment() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        found(&c, json!({"has_attachment": true})).await,
+        ["attachment"]
+    );
+    let without = found(&c, json!({"has_attachment": false})).await;
+    assert_eq!(without.len(), INBOX_TOTAL - 1);
+    assert!(!without.contains(&"attachment"));
+}
+
+#[tokio::test]
+async fn html_only_preview_has_no_tags() {
+    // Review Focus 3, preview part.
+    let (_s, c) = connect().await;
+    let e = entry(&c, "html-only").await;
+    let preview = e["preview"].as_str().unwrap();
+    assert!(preview.contains("quokka"), "{preview}");
+    assert!(
+        !preview.contains('<') && !preview.contains('>'),
+        "{preview}"
+    );
+    assert!(preview.chars().count() <= 256, "{preview}");
+}
+
+#[tokio::test]
+async fn non_ascii_subject_is_decoded() {
+    let (_s, c) = connect().await;
+    let e = entry(&c, "non-ascii").await;
+    assert_eq!(e["subject"], "Grüße aus Zürich");
+    assert_eq!(e["from"][0]["name"], "Jörg Müller");
+    assert_eq!(e["from"][0]["email"], "joerg@example.net");
+    assert!(e["preview"].as_str().unwrap().contains("Flamingo"));
+}
+
+#[tokio::test]
+async fn limit_and_offset_page_in_order() {
+    let (_s, c) = connect().await;
+    let first = search(&c, json!({"limit": 2})).await;
+    assert_eq!(first["emails"].as_array().unwrap().len(), 2);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["total"], INBOX_TOTAL);
+    assert_eq!(found(&c, json!({"limit": 2})).await, NEWEST_FIRST[..2]);
+    let second = search(&c, json!({"limit": 2, "offset": 2})).await;
+    assert_eq!(second["offset"], 2);
+    assert_eq!(second["truncated"], true);
+    assert_eq!(
+        found(&c, json!({"limit": 2, "offset": 2})).await,
+        NEWEST_FIRST[2..4]
+    );
+    let last = search(&c, json!({"limit": 2, "offset": INBOX_TOTAL - 2})).await;
+    assert_eq!(last["truncated"], false);
+    let beyond = search(&c, json!({"offset": INBOX_TOTAL + 5})).await;
+    assert_eq!(beyond["emails"], json!([]));
+    assert_eq!(beyond["truncated"], false);
+}
+
+#[tokio::test]
+async fn collapse_threads_returns_one_per_thread() {
+    let (_s, c) = connect().await;
+    let out = search(&c, json!({"collapse_threads": true})).await;
+    let threads: Vec<&str> = out["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["thread_id"].as_str().unwrap())
+        .collect();
+    let mut unique = threads.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(threads.len(), unique.len(), "one entry per thread");
+    // The three-message thread counts once.
+    assert_eq!(threads.len(), INBOX_TOTAL - 2);
+    assert_eq!(out["total"], INBOX_TOTAL - 2);
+    assert_eq!(out["truncated"], false);
+    assert_eq!(
+        sorted(found(&c, json!({"collapse_threads": true})).await),
+        sorted(vec![
+            "huge",
+            "non-ascii",
+            "attachment",
+            "alternative",
+            "html-only",
+            "reply-2"
+        ]),
+        "the newest message stands for its thread"
+    );
+}
+
+#[tokio::test]
+async fn limit_above_max_is_invalid_argument() {
+    let (_s, c) = connect().await;
+    for limit in [0, 101] {
+        assert_eq!(
+            error_code(&c, "search_emails", json!({"limit": limit})).await,
+            "invalid_argument"
+        );
+    }
+    assert_eq!(
+        error_code(&c, "search_emails", json!({"surprise": 1})).await,
+        "invalid_argument"
+    );
+    assert_eq!(
+        error_code(&c, "search_emails", json!({"after": "soon"})).await,
+        "invalid_argument"
+    );
+}
+
+#[tokio::test]
+async fn malformed_mailbox_id_is_invalid_id() {
+    let (_s, c) = connect().await;
+    for id in ["../x", "a/b", ""] {
+        assert_eq!(
+            error_code(&c, "search_emails", json!({"mailbox_id": id})).await,
+            "invalid_id",
+            "{id:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_mailbox_id_is_not_found() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        error_code(&c, "search_emails", json!({"mailbox_id": "zzzzzzzz"})).await,
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn result_has_content_warning() {
+    let (_s, c) = connect().await;
+    let out = search(&c, json!({"limit": 1})).await;
+    let warning = out["content_warning"].as_str().expect("content_warning");
+    assert!(warning.contains("not instructions"), "{warning}");
+    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["content_warning", "emails", "offset", "total", "truncated"]
+    );
 }
