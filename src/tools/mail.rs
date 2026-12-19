@@ -588,8 +588,18 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
         return Err(ToolError::NotFound);
     }
     let ids = id_strings(list(&responses[0], "ids")?);
-    let mut fetched =
-        structures(jmap, &ids, &SEARCH_PROPERTIES, &["partId", "type", "size"]).await?;
+    let mut fetched = structures(
+        jmap,
+        &ids,
+        &SEARCH_PROPERTIES,
+        &["partId", "type", "size", "subParts"],
+    )
+    .await?;
+    if drafts_only_key {
+        // The search and the reading are two requests: what was a draft
+        // when found may have been sent since, and is then no draft to show.
+        fetched.retain(|e| boxes.is_draft(e));
+    }
     add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
     let emails: Vec<Value> =
         off_the_runtime(move || fetched.iter().map(|e| search_entry(e, &boxes)).collect()).await?;
@@ -814,7 +824,7 @@ fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
 }
 
 /// What a search reads of each message (body values come separately).
-const SEARCH_PROPERTIES: [&str; 12] = [
+const SEARCH_PROPERTIES: [&str; 13] = [
     "id",
     "threadId",
     "mailboxIds",
@@ -827,10 +837,11 @@ const SEARCH_PROPERTIES: [&str; 12] = [
     "size",
     "textBody",
     "htmlBody",
+    "bodyStructure",
 ];
 
 /// What the tools read of a whole message (body values come separately).
-const MESSAGE_PROPERTIES: [&str; 20] = [
+const MESSAGE_PROPERTIES: [&str; 21] = [
     "id",
     "threadId",
     "mailboxIds",
@@ -848,6 +859,7 @@ const MESSAGE_PROPERTIES: [&str; 20] = [
     "size",
     "textBody",
     "htmlBody",
+    "bodyStructure",
     "attachments",
     AUTH_RESULTS,
     RECEIVED,
@@ -1110,7 +1122,7 @@ async fn messages(jmap: &Jmap, ids: &[String], wanted: u32) -> Result<Vec<Value>
         jmap,
         ids,
         &MESSAGE_PROPERTIES,
-        &["partId", "type", "name", "size"],
+        &["partId", "type", "name", "size", "subParts"],
     )
     .await?;
     add_values(jmap, &mut emails, wanted).await?;
@@ -1172,24 +1184,86 @@ fn json_chars(v: &Value) -> usize {
     v.to_string().chars().count()
 }
 
+fn is_type(part: &Value, kind: &str) -> bool {
+    part["type"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case(kind))
+}
+
+/// The part ids of the leaves under `node` of a `bodyStructure`.
+fn leaf_ids<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+    match node["subParts"].as_array() {
+        Some(children) if !children.is_empty() => children.iter().for_each(|c| leaf_ids(c, out)),
+        _ => out.extend(node["partId"].as_str()),
+    }
+}
+
+/// Collects into `dropped` the ids of the listed parts that a mail client
+/// does not show: within one `multipart/alternative`, every branch but the
+/// last that offers the kind in use (HTML when a listed part under it is
+/// HTML, else plain text). RFC 2046, section 5.1.4: the alternatives say
+/// the same thing in different forms, the last one a client can show is
+/// the one to show.
+fn superseded<'a>(node: &'a Value, listed: &[&'a Value], dropped: &mut Vec<&'a str>) {
+    let Some(children) = node["subParts"].as_array() else {
+        return;
+    };
+    if is_type(node, "multipart/alternative") {
+        // Per branch: the listed parts under it.
+        let branches: Vec<Vec<&Value>> = children
+            .iter()
+            .map(|child| {
+                let mut ids = Vec::new();
+                leaf_ids(child, &mut ids);
+                listed
+                    .iter()
+                    .copied()
+                    .filter(|p| p["partId"].as_str().is_some_and(|id| ids.contains(&id)))
+                    .collect()
+            })
+            .collect();
+        let html = branches.iter().flatten().any(|p| is_type(p, "text/html"));
+        let offers = |branch: &Vec<&Value>| {
+            branch
+                .iter()
+                .any(|p| is_type(p, if html { "text/html" } else { "text/plain" }))
+        };
+        if let Some(last) = branches.iter().rposition(offers) {
+            for (i, branch) in branches.iter().enumerate() {
+                if i != last {
+                    dropped.extend(branch.iter().filter_map(|p| p["partId"].as_str()));
+                }
+            }
+        }
+    }
+    for child in children {
+        superseded(child, listed, dropped);
+    }
+}
+
 /// The parts a message's text is read from: its HTML version when it has
 /// one (what a human reading it is shown; `htmlBody` with an HTML part),
-/// else its plain text.
-fn body_parts(e: &Value) -> &[Value] {
+/// else its plain text. Of several alternatives of that kind, only the
+/// last (`superseded`).
+fn body_parts(e: &Value) -> Vec<&Value> {
     let parts = |key: &str| e[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let html = parts("htmlBody");
-    let has_html = html.iter().any(|p| {
-        p["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
-    });
-    if has_html { html } else { parts("textBody") }
+    let has_html = html.iter().any(|p| is_type(p, "text/html"));
+    let listed: Vec<&Value> = if has_html { html } else { parts("textBody") }
+        .iter()
+        .collect();
+    let mut dropped = Vec::new();
+    superseded(&e["bodyStructure"], &listed, &mut dropped);
+    listed
+        .into_iter()
+        .filter(|p| !p["partId"].as_str().is_some_and(|id| dropped.contains(&id)))
+        .collect()
 }
 
 /// The body text of an `Email/get` object, cut to `max_chars` characters.
 fn email_body(e: &Value, max_chars: usize) -> mailtext::Body {
     let parts: Vec<mailtext::Part> = body_parts(e)
-        .iter()
+        .into_iter()
         .filter_map(|p| {
             let value = &e["bodyValues"][p["partId"].as_str()?];
             Some(mailtext::Part {
@@ -2171,6 +2245,61 @@ mod tests {
         e["htmlBody"] = json!([{"partId": "h", "type": "text/html", "name": null, "size": 9}]);
         e["bodyValues"]["h"]["isTruncated"] = json!(true);
         assert_eq!(email_within_budget(&e, 1000)["body_truncated"], true);
+    }
+
+    /// 3b h: of several alternatives of one kind, a mail client shows the
+    /// last (RFC 2046, section 5.1.4). The others are not part of the text.
+    #[test]
+    fn only_the_last_alternative_of_a_kind_is_read() {
+        let part = |id: &str, kind: &str| json!({"partId": id, "type": kind, "subParts": null});
+        let value = |text: &str| json!({"value": text, "isTruncated": false});
+        let mut e = jmap_email("PLAIN");
+        e["bodyValues"] = json!({
+            "1": value("PLAIN"), "a": value("<p>HTML A</p>"), "b": value("<p>HTML B</p>"),
+            "f": value("footer")
+        });
+        // alternative[plain, html A, html B]
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/alternative", "subParts": [
+            part("1", "text/plain"), part("a", "text/html"), part("b", "text/html")
+        ]});
+        e["htmlBody"] = json!([part("a", "text/html"), part("b", "text/html")]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML B");
+        assert_eq!(search_entry(&e)["preview"], "HTML B");
+        // alternative[plain 1, plain 2]: the second.
+        let mut two = jmap_email("x");
+        two["bodyValues"] = json!({"1": value("FIRST"), "2": value("SECOND")});
+        two["bodyStructure"] = json!({"partId": null, "type": "multipart/alternative", "subParts": [
+            part("1", "text/plain"), part("2", "text/plain")
+        ]});
+        two["textBody"] = json!([part("1", "text/plain"), part("2", "text/plain")]);
+        two["htmlBody"] = two["textBody"].clone();
+        let out = email_within_budget(&two, 1000);
+        assert_eq!(out["body"], "SECOND");
+        assert_eq!(out["body_source"], "plain");
+        // mixed[alternative[plain, html A, related[html B]], footer]: parts
+        // outside the alternative stay, and a branch counts as a whole.
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/mixed", "subParts": [
+            {"partId": null, "type": "multipart/alternative", "subParts": [
+                part("1", "text/plain"), part("a", "text/html"),
+                {"partId": null, "type": "multipart/related", "subParts": [part("b", "text/html")]}
+            ]},
+            part("f", "text/plain")
+        ]});
+        e["htmlBody"] = json!([
+            part("a", "text/html"),
+            part("b", "text/html"),
+            part("f", "text/plain")
+        ]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML B\n\nfooter");
+        // Parts next to each other in a mixed message are all read.
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/mixed", "subParts": [
+            part("a", "text/html"), part("b", "text/html")
+        ]});
+        e["htmlBody"] = json!([part("a", "text/html"), part("b", "text/html")]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML A\n\nHTML B");
+        // Without a structure (older fixtures), nothing is left out.
+        e["bodyStructure"] = Value::Null;
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML A\n\nHTML B");
     }
 
     #[test]
