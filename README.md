@@ -78,14 +78,17 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
 ### 1. Create the Stalwart app password
 
 Create it for the account the agents should use, with `Replace` permissions.
-Pick the rows for the highest levels any of your keys will have:
+The server holds one app password for all keys, so it needs the rows for
+every level any of your keys has. The mail rows add up: a `send` key works
+on drafts and moves them to Sent, so `send` needs the read and write rows
+too.
 
 | For | Permissions |
 | --- | --- |
 | calendars and tasks | `authenticate`, `davCalPropFind`, `davCalGet`, `davCalQuery`, `davCalPut`, `davCalDelete` |
-| mail read | `jmapMailboxGet`, `jmapEmailGet`, `jmapEmailQuery`, `jmapThreadGet` |
-| mail write | `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
-| mail send | `emailSend`, `jmapEmailSubmissionCreate` |
+| mail `read` | `authenticate`, `jmapMailboxGet`, `jmapEmailGet`, `jmapEmailQuery`, `jmapThreadGet` |
+| mail `write` | the `read` row and `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
+| mail `send` | the `read` and `write` rows and `emailSend`, `jmapEmailSubmissionCreate` |
 
 Do **not** add `calendarSchedulingSend`. Give it an expiry (`expiresAt`) and
 put the date in the config (`password_expires`) so the server warns you.
@@ -109,7 +112,9 @@ curl -s -u you@example.com -H 'Content-Type: application/json' \
 chmod 600 stalwart-app-password
 ```
 
-Stalwart shows the secret only once. An account can hold at most five app
+The example grants the calendar row; add the mail permissions you need to
+the same `permissions` object (`"jmapMailboxGet": true`, …). Stalwart shows
+the secret only once. An account can hold at most five app
 passwords, expired ones included: delete old ones when you rotate.
 
 ### 2. Build
@@ -139,7 +144,8 @@ send_limit_per_day = 20
 ```
 
 Entries are exact addresses, `*@domain` (that domain, not its subdomains) or
-`"*"` for anyone; matching ignores case. The daily count is kept in memory:
+`"*"` for anyone; matching ignores ASCII case only, so a look-alike letter
+from another alphabet does not match. The daily count is kept in memory:
 it starts again when the server restarts.
 
 ### 4. Run behind TLS
