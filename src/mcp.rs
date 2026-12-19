@@ -18,17 +18,10 @@ use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
 
-/// Tools whose successful calls count toward `limits.deletes_per_day`.
+/// Tools whose calls count toward `limits.deletes_per_day`. `update_email`
+/// counts its moves into the trash and into Junk itself: only it knows
+/// where a mailbox id leads.
 const DELETE_TOOLS: &[&str] = &["delete_item", "delete_draft"];
-
-/// Whether a successful call counts toward `limits.deletes_per_day`: the
-/// delete tools, and `update_email` when it moves a message to the trash
-/// (which Stalwart may empty by itself).
-fn counts_as_delete(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> bool {
-    DELETE_TOOLS.contains(&tool)
-        || (tool == "update_email"
-            && args.and_then(|a| a.get("move_to_trash")) == Some(&Value::Bool(true)))
-}
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -115,7 +108,7 @@ impl ServerHandler for McpHandler {
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
-        let deleting = counts_as_delete(&request.name, request.arguments.as_ref());
+        let deleting = DELETE_TOOLS.contains(&request.name.as_ref());
         // The deletion is taken before the call and given back if it fails.
         let reserved = refused.is_none() && deleting && self.ctx.reserve_delete(&name);
         let out: Result<Value, ToolError> = if let Some(e) = refused {
@@ -137,7 +130,12 @@ impl ServerHandler for McpHandler {
                 }
             }
         };
-        if reserved && out.is_err() {
+        // Given back only when the error says nothing was deleted: after a
+        // timeout or an upstream error Stalwart may have carried it out.
+        if reserved
+            && let Err(e) = &out
+            && tools::changed_nothing(e)
+        {
             self.ctx.refund_delete(&name);
         }
         tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");

@@ -67,7 +67,7 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   changes drafts nor moves anything into Drafts.
 - **Logs** never contain keys, passwords, or mail content.
 - **Limits per key:** by default a key may make 120 calls a minute (more get
-  HTTP 429) and 50 deletes and moves to Trash a day (more are refused with
+  HTTP 429) and 50 deletes and moves into Trash or Junk a day (more are refused with
   `delete_limit_reached`); set `limits` in the config.
 - **Size:** results stay under about 100,000 characters. claude.ai accepts
   about 150,000 per tool result; Claude Code saves results over 50,000
@@ -235,11 +235,12 @@ is what each key can do:
 
 - **Deletes are permanent.** A Stalwart without the Enterprise archive keeps
   no copy; `delete_item` returns the deleted text as the only undo.
-- **Deletes and moves to Trash are counted** per key and day
+- **Deletes and moves into Trash or Junk are counted** per key and day
   (`limits.deletes_per_day`): `delete_item`, `delete_draft` and
-  `update_email` with `move_to_trash`. Stalwart may empty the Trash by
-  itself, so a move there is treated as a deletion. Other moves are not
-  counted.
+  `update_email` when the destination is the trash or Junk, by
+  `move_to_trash` or by mailbox id. Stalwart may empty both by itself, so a
+  move there is treated as a deletion. Other moves are not counted. A call
+  whose outcome is unknown (a timeout, an upstream error) stays counted.
 - **Invitations are read-only.** Items with attendees are never changed or
   deleted by the tools.
 - **Recurring events:** a single occurrence cannot be edited or skipped; the

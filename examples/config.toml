@@ -24,7 +24,7 @@ allowed_hosts = ["mcp.example.com"]
 allowed_origins = ["https://claude.ai"]
 
 # Per-key limits and server timeouts (defaults shown). deletes_per_day counts
-# delete_item, delete_draft and moves to the trash (update_email).
+# delete_item, delete_draft and moves into the trash or Junk (update_email).
 # limits = { calls_per_minute = 120, deletes_per_day = 50, header_timeout_secs = 10 }
 
 [stalwart]

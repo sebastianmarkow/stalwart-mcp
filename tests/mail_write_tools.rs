@@ -23,6 +23,7 @@ struct Mail {
     inbox: String,
     drafts: String,
     trash: String,
+    junk: String,
     archive: String,
 }
 
@@ -57,6 +58,7 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                 inbox: s.mailbox_id("inbox").await,
                 drafts: s.mailbox_id("drafts").await,
                 trash: s.mailbox_id("trash").await,
+                junk: s.mailbox_id("junk").await,
                 archive: created[0]["created"]["a"]["id"]
                     .as_str()
                     .expect("archive mailbox created")
@@ -1181,4 +1183,106 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
         refused(&c, "delete_draft", json!({"id": draft["id"]})).await,
         "delete_limit_reached"
     );
+}
+
+/// 3b c: it is the destination that counts, not how it is named: a move
+/// into the trash or into Junk by mailbox id is a deletion too.
+#[tokio::test]
+async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 2 }").await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(inbox_message(s).await);
+    }
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[0], "move_to_mailbox_id": mail.trash}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[1], "move_to_mailbox_id": mail.junk}),
+    )
+    .await;
+    for destination in [&mail.trash, &mail.junk] {
+        assert_eq!(
+            refused(
+                &c,
+                "update_email",
+                json!({"id": ids[2], "move_to_mailbox_id": destination})
+            )
+            .await,
+            "delete_limit_reached"
+        );
+    }
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": ids[2], "move_to_trash": true})
+        )
+        .await,
+        "delete_limit_reached"
+    );
+    let stored = s.email(&ids[2], &["mailboxIds"]).await;
+    assert_eq!(
+        stored["mailboxIds"],
+        json!({&mail.inbox: true}),
+        "not moved"
+    );
+    // Elsewhere it still moves, and out of the trash too.
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[2], "move_to_mailbox_id": mail.archive}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[0], "move_to_mailbox_id": mail.inbox}),
+    )
+    .await;
+}
+
+/// 3b c: a move that is refused, or names nothing that exists, takes no
+/// deletion.
+#[tokio::test]
+async fn refused_moves_into_the_trash_give_the_deletion_back() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 1 }").await;
+    let id = inbox_message(s).await;
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Refund", "body": "x"}),
+    )
+    .await;
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": draft["id"], "move_to_mailbox_id": mail.trash})
+        )
+        .await,
+        "is_draft"
+    );
+    assert_eq!(
+        fails(
+            &c,
+            "update_email",
+            json!({"id": "zzzzzzzzzz", "move_to_mailbox_id": mail.junk})
+        )
+        .await["error"],
+        "not_found"
+    );
+    ok(
+        &c,
+        "update_email",
+        json!({"id": id, "move_to_mailbox_id": mail.trash}),
+    )
+    .await;
 }

@@ -8,7 +8,7 @@ use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
     fetch_email, has_keyword, list, off_the_runtime,
 };
-use super::{Ctx, Hints, ToolSpec, parse, schema};
+use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
@@ -112,8 +112,9 @@ pub fn specs() -> Vec<ToolSpec> {
                  unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id \
                  from list_mailboxes) or to the trash (move_to_trash). A move takes the \
                  message out of every mailbox it was in; nothing is deleted, and a message in \
-                 the trash can be moved back while the mail server keeps it there. A move to \
-                 the trash counts toward the key's deletions per day. Give at least one \
+                 the trash can be moved back while the mail server keeps it there. A move into \
+                 the trash or into Junk (however it is named) counts toward the key's \
+                 deletions per day. Give at least one \
                  change. Drafts are not changed here (is_draft; use delete_draft), and \
                  nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
                  message's id, mailbox_ids, unread and flagged after the change. ",
@@ -615,7 +616,7 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
 
 /// Times `delete_draft` checks the draft and tries to destroy it before it
 /// gives up because the account's mail keeps changing.
-const DESTROY_ATTEMPTS: usize = 3;
+const DESTROY_ATTEMPTS: usize = 8;
 
 pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: IdArgs = parse(args)?;
@@ -677,7 +678,7 @@ pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     Err(ToolError::Conflict)
 }
 
-pub async fn update_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateEmailArgs = parse(args)?;
     let id = valid_id(&a.id)?;
     let to_trash = a.move_to_trash == Some(true);
@@ -729,9 +730,15 @@ pub async fn update_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
                      drafts without being one",
                 ));
             }
-            Some(mailbox)
+            // Where mail may be removed without anyone asking again.
+            let role = found["role"].as_str();
+            let emptied = matches!(role, Some("trash" | "junk"))
+                || ["trash", "junk"]
+                    .iter()
+                    .any(|r| boxes.with_role(r) == Some(mailbox));
+            Some((mailbox, emptied))
         }
-        None if to_trash => Some(mailbox_with_role(&boxes, "trash")?),
+        None if to_trash => Some((mailbox_with_role(&boxes, "trash")?, true)),
         None => None,
     };
 
@@ -743,9 +750,36 @@ pub async fn update_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     if let Some(flagged) = a.flagged {
         patch.insert("keywords/$flagged".into(), keyword(flagged));
     }
-    if let Some(mailbox) = destination {
+    if let Some((mailbox, _)) = destination {
         patch.insert("mailboxIds".into(), json!({mailbox: true}));
     }
+    // A move into the trash or into Junk counts as a deletion, however the
+    // mailbox was named: Stalwart may empty both by itself. The count is
+    // taken before the change and given back only when nothing changed.
+    let counted = destination.is_some_and(|(_, emptied)| emptied);
+    if counted && !ctx.reserve_delete(caller.name) {
+        return Err(ToolError::refused(
+            "delete_limit_reached",
+            "this key reached its deletions for today (limits.deletes_per_day); moves to \
+             the trash and to Junk count",
+        ));
+    }
+    let out = apply_update(jmap, id, patch).await;
+    if counted
+        && let Err(e) = &out
+        && super::changed_nothing(e)
+    {
+        ctx.refund_delete(caller.name);
+    }
+    out
+}
+
+/// Applies `patch` to the message `id` and returns its state afterwards.
+async fn apply_update(
+    jmap: &Jmap,
+    id: &str,
+    patch: serde_json::Map<String, Value>,
+) -> Result<Value, ToolError> {
     let responses = jmap
         .call(vec![
             ("Email/set", json!({"update": {id: patch}})),

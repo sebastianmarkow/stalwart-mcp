@@ -31,6 +31,8 @@ struct State {
     updates_work: bool,
     /// Whether a destroy is refused because the account's mail changed.
     destroy_mismatch: bool,
+    /// Whether a destroy gets no answer (HTTP 500 for the request).
+    destroy_unanswered: bool,
     /// Whether the draft was destroyed.
     destroyed: bool,
     /// The draft's `from`, `to`, `cc`, `bcc`.
@@ -98,6 +100,9 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
         "Email/set" => {
             state.email_sets.push(args.clone());
             if args["destroy"].is_array() {
+                if state.destroy_unanswered {
+                    return Err(());
+                }
                 if state.destroy_mismatch {
                     return Ok(vec![json!(["error", {"type": "stateMismatch"}, id])]);
                 }
@@ -121,6 +126,7 @@ async fn stand_in() -> (String, Shared) {
         submission: Submission::Created { moves_draft: true },
         updates_work: true,
         destroy_mismatch: false,
+        destroy_unanswered: false,
         destroyed: false,
         draft: json!({
             "from": [{"name": "Alice", "email": "alice@example.com"}],
@@ -395,7 +401,7 @@ async fn delete_draft_is_conditional_on_the_state_it_checked() {
     {
         let state = state.lock().unwrap();
         assert!(!state.destroyed);
-        assert_eq!(state.email_sets.len(), 3, "checked again and retried");
+        assert_eq!(state.email_sets.len(), 8, "checked again and retried");
         for args in &state.email_sets {
             assert_eq!(args["ifInState"], "st1");
             assert_eq!(args["destroy"], json!([DRAFT]));
@@ -453,4 +459,33 @@ async fn unknown_tool_names_are_not_logged() {
     assert!(!logs.contains("list_events_typo"));
     assert!(!logs.contains('\u{1b}'));
     assert!(logs.contains("tool=\"unknown\""), "logged as unknown");
+}
+
+/// 3b d: a deletion whose outcome is unknown (no answer, a timeout) stays
+/// counted: Stalwart may have carried it out.
+#[tokio::test]
+async fn delete_without_an_answer_stays_counted() {
+    let (state, c, _server) = connect("limits = { deletes_per_day = 1 }").await;
+    set(&state, |s| s.destroy_unanswered = true);
+    let (err, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "upstream_error");
+    set(&state, |s| s.destroy_unanswered = false);
+    let (_, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert_eq!(out["reason"], "delete_limit_reached", "{out}");
+    assert!(!state.lock().unwrap().destroyed);
+}
+
+/// 3b d: an error that says nothing happened gives the deletion back.
+#[tokio::test]
+async fn delete_that_changed_nothing_is_given_back() {
+    let (state, c, _server) = connect("limits = { deletes_per_day = 1 }").await;
+    set(&state, |s| s.destroy_mismatch = true);
+    let (_, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert_eq!(out["error"], "conflict");
+    let (_, out) = call(&c, "delete_draft", json!({"id": "../x"})).await;
+    assert_eq!(out["error"], "invalid_id");
+    set(&state, |s| s.destroy_mismatch = false);
+    let (err, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
+    assert!(!err, "{out}");
 }
