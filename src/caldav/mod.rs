@@ -69,29 +69,7 @@ enum Kind {
 const XML: &str = "application/xml; charset=utf-8";
 const ICALENDAR: &str = "text/calendar; charset=utf-8";
 
-/// How long the server stops calling Stalwart after it rejected the app
-/// password: repeated failures make Stalwart ban the server's address.
-pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(15 * 60);
-
-/// Remembers a rejected app password so no further requests are sent for a
-/// while.
-#[derive(Default)]
-pub struct AuthLatch(std::sync::Mutex<Option<std::time::Instant>>);
-
-impl AuthLatch {
-    pub fn tripped(&self) -> bool {
-        self.0
-            .lock()
-            .map(|t| t.is_some_and(|at| at.elapsed() < AUTH_FAILURE_PAUSE))
-            .unwrap_or(false)
-    }
-
-    pub fn trip(&self) {
-        if let Ok(mut t) = self.0.lock() {
-            *t = Some(std::time::Instant::now());
-        }
-    }
-}
+pub use crate::upstream::{AUTH_FAILURE_PAUSE, AuthLatch};
 
 pub struct CalDav {
     http: reqwest::Client,
@@ -444,6 +422,9 @@ impl CalDav {
                     .acquire()
                     .await
                     .map_err(|_| ToolError::Upstream)?;
+                // Asked only now: the password may have been rejected while
+                // this request waited for its slot.
+                let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
                 let mut req = self
                     .http
                     .request(method.clone(), url.clone())
@@ -460,6 +441,13 @@ impl CalDav {
                     ToolError::Upstream
                 })?;
                 let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED
+                    || (status == StatusCode::FORBIDDEN && kind == Kind::Read)
+                {
+                    pass.rejected();
+                } else if crate::upstream::answers_login(status) {
+                    pass.accepted();
+                }
                 let header = |name| {
                     resp.headers()
                         .get(name)

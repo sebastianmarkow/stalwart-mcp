@@ -204,9 +204,6 @@ impl Jmap {
     async fn send(&self, url: url::Url, body: Option<String>) -> Result<Value, ToolError> {
         let mut backoff = LIMIT_BACKOFF_MS.iter();
         loop {
-            if self.latch.tripped() {
-                return Err(ToolError::UpstreamAuth);
-            }
             let (status, text) = {
                 // Hold the slot only while the request runs, not while backing off.
                 let _permit = self
@@ -214,10 +211,9 @@ impl Jmap {
                     .acquire()
                     .await
                     .map_err(|_| ToolError::Upstream)?;
-                // Another call may have been refused while this one waited.
-                if self.latch.tripped() {
-                    return Err(ToolError::UpstreamAuth);
-                }
+                // Asked only now: the password may have been rejected while
+                // this request waited for its slot.
+                let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
                 let req = match &body {
                     Some(b) => self
                         .http
@@ -237,15 +233,18 @@ impl Jmap {
                 let status = resp.status();
                 if status == StatusCode::UNAUTHORIZED {
                     tracing::warn!("Stalwart rejected the app password; pausing calls to it");
-                    self.latch.trip();
+                    pass.rejected();
                     return Err(ToolError::UpstreamAuth);
                 }
                 if status == StatusCode::FORBIDDEN {
                     // Counts toward Stalwart's ban like a 401 (e.g. an
                     // allowedIps mismatch): pause too.
                     tracing::warn!("Stalwart refused the app password; pausing calls to it");
-                    self.latch.trip();
+                    pass.rejected();
                     return Err(ToolError::UpstreamAuth);
+                }
+                if crate::upstream::answers_login(status) {
+                    pass.accepted();
                 }
                 let text = read_capped(resp).await?;
                 (status, text)
