@@ -496,55 +496,95 @@ fn unescape_css(text: &str) -> String {
     out
 }
 
-/// The declarations of an inline style as (property, value), comments
-/// removed. A `;` or `:` inside parentheses or quotes belongs to the value.
+/// The declarations of an inline style as (property, value), read the way
+/// a browser reads broken CSS too:
+///
+/// - a comment is left out, but `/*` inside a string or a `url( … )` is none;
+/// - a `;` or `:` inside parentheses or a string belongs to the value;
+/// - a string ends at a line break (a bad string), and its declaration is
+///   dropped, so the next one counts;
+/// - an unquoted `url(` ends at the next `)`, whatever stands in it (a `(`
+///   or a quote there makes it a bad url, and its declaration is dropped).
 fn declarations(css: &str) -> Vec<(String, String)> {
-    let mut plain = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(open) = rest.find("/*") {
-        plain.push_str(&rest[..open]);
-        rest = rest[open + 2..]
-            .find("*/")
-            .map_or("", |p| &rest[open + 2 + p + 2..]);
-    }
-    plain.push_str(rest);
-
+    let chars: Vec<char> = css.chars().collect();
     let mut out = Vec::new();
-    let (mut depth, mut quote, mut escaped) = (0usize, None::<char>, false);
-    let (mut start, mut colon) = (0, None);
-    let mut close = |start: usize, colon: Option<usize>, end: usize| {
-        if let Some(colon) = colon {
+    // The declaration being read, without comments; where its `:` is; and
+    // whether it is invalid.
+    let (mut current, mut colon, mut bad) = (String::new(), None::<usize>, false);
+    let (mut depth, mut quote, mut escaped, mut in_url) = (0usize, None::<char>, false, false);
+    let mut close = |current: &mut String, colon: &mut Option<usize>, bad: &mut bool| {
+        if let Some(at) = *colon
+            && !*bad
+        {
             out.push((
-                unescape_css(plain[start..colon].trim()),
-                unescape_css(plain[colon + 1..end].trim()),
+                unescape_css(current[..at].trim()),
+                unescape_css(current[at + 1..].trim()),
             ));
         }
+        current.clear();
+        *colon = None;
+        *bad = false;
     };
-    for (i, c) in plain.char_indices() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
         if escaped {
             escaped = false;
+            current.push(c);
         } else if c == '\\' {
             escaped = true;
+            current.push(c);
         } else if let Some(q) = quote {
             if c == q {
                 quote = None;
+            } else if matches!(c, '\n' | '\r' | '\u{C}') {
+                quote = None;
+                bad = true;
             }
+            current.push(c);
+        } else if in_url {
+            match c {
+                ')' => in_url = false,
+                '(' | '"' | '\'' => bad = true,
+                _ => {}
+            }
+            current.push(c);
+        } else if c == '/' && chars.get(i) == Some(&'*') {
+            // To the end of the comment, or of the style.
+            i += 1;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
         } else {
             match c {
                 '"' | '\'' => quote = Some(c),
-                '(' => depth += 1,
+                '(' => {
+                    let is_url = current.len() >= 3
+                        && current.is_char_boundary(current.len() - 3)
+                        && current[current.len() - 3..].eq_ignore_ascii_case("url")
+                        && !current[..current.len() - 3]
+                            .ends_with(|p: char| p.is_ascii_alphanumeric() || p == '-' || p == '_');
+                    let next = chars[i..].iter().find(|n| !n.is_whitespace());
+                    if is_url && !matches!(next, Some('"' | '\'')) {
+                        in_url = true;
+                    } else {
+                        depth += 1;
+                    }
+                }
                 ')' => depth = depth.saturating_sub(1),
-                ':' if depth == 0 && colon.is_none() => colon = Some(i),
+                ':' if depth == 0 && colon.is_none() => colon = Some(current.len()),
                 ';' if depth == 0 => {
-                    close(start, colon, i);
-                    start = i + 1;
-                    colon = None;
+                    close(&mut current, &mut colon, &mut bad);
+                    continue;
                 }
                 _ => {}
             }
+            current.push(c);
         }
     }
-    close(start, colon, plain.len());
+    close(&mut current, &mut colon, &mut bad);
     out
 }
 
@@ -1177,6 +1217,36 @@ mod tests {
                 "cdata never closed",
                 "<p>ok</p><div hidden><svg><![CDATA[></svg></div>SECRET",
             ),
+            // What a browser does with broken CSS.
+            (
+                "string ended by a line break",
+                "<p>ok</p><div style=\"a:'\n;display:none\">SECRET</div>",
+            ),
+            (
+                "string ended by a referenced line break",
+                "<p>ok</p><div style=\"a:&quot;&#10;;display:none\">SECRET</div>",
+            ),
+            (
+                "bad url",
+                "<p>ok</p><div style=\"a:url(x();display:none\">SECRET</div>",
+            ),
+            (
+                "bad url with a quote",
+                "<p>ok</p><div style=\"a:url(x');display:none\">SECRET</div>",
+            ),
+            (
+                "upper case url",
+                "<p>ok</p><div style=\"a:URL( x();display:none\">SECRET</div>",
+            ),
+            // `/*` inside a string or a url starts no comment.
+            (
+                "comment marks in strings",
+                "<p>ok</p><div style=\"a:'/*';display:none;b:'*/'\">SECRET</div>",
+            ),
+            (
+                "comment mark in a url",
+                "<p>ok</p><div style=\"a:url(/*);display:none;b:url(*/)\">SECRET</div>",
+            ),
         ] {
             let t = text_of(page);
             assert!(!t.contains("SECRET"), "{case}: {t:?}");
@@ -1265,6 +1335,16 @@ mod tests {
                 "shown",
             ),
             ("misnested end", "<b hidden><i>x</b>shown</i>", "shown"),
+            (
+                "a real comment holding a declaration",
+                "<div style=\"color:red/*;display:none*/\">shown</div>",
+                "shown",
+            ),
+            (
+                "comment between declarations",
+                "<div style=\"display:none;/* x */display:block\">shown</div>",
+                "shown",
+            ),
             // Tables and the like outside hidden elements are read as ever.
             ("table", "<table><tr><td>shown</td></tr></table>", "shown"),
             (
