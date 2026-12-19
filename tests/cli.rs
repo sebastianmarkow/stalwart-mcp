@@ -199,8 +199,9 @@ fn serve_refuses_bad_config_without_printing_secrets() {
     assert!(!err.contains("very-secret-pw"));
 }
 
-#[test]
-fn serve_stops_cleanly_on_sigterm() {
+/// Starts the server and sends SIGTERM the moment its port accepts a
+/// connection; returns how it exited.
+fn sigterm_at_startup() -> std::process::ExitStatus {
     let dir = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -221,26 +222,33 @@ fn serve_stops_cleanly_on_sigterm() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
         .args(["serve", "--config"])
         .arg(dir.path().join("config.toml"))
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // Poll without pause: the signal should arrive right after the bind.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(std::time::Instant::now() < deadline, "did not start");
+        std::thread::yield_now();
     }
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    let mut status = None;
-    for _ in 0..50 {
-        if let Some(s) = child.try_wait().unwrap() {
-            status = Some(s);
-            break;
+    for _ in 0..500 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let status = status.unwrap_or_else(|| {
-        let _ = child.kill();
-        panic!("did not stop on SIGTERM")
-    });
-    assert!(status.success(), "{status:?}");
+    let _ = child.kill();
+    panic!("did not stop on SIGTERM")
+}
+
+/// A SIGTERM at any time after the port is open stops the server cleanly:
+/// the handler is in place before the listener is.
+#[test]
+fn serve_stops_cleanly_on_sigterm() {
+    for round in 0..20 {
+        let status = sigterm_at_startup();
+        assert!(status.success(), "round {round}: {status:?}");
+    }
 }
