@@ -10,3 +10,4 @@ pub mod keys;
 pub mod mailtext;
 pub mod mcp;
 pub mod tools;
+mod upstream;
