@@ -1,0 +1,506 @@
+//! Thin JMAP client for one account (Basic auth with an app password):
+//! session discovery, then one request per `call`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::caldav::AuthLatch;
+use crate::config::{Secret, StalwartConfig};
+use crate::error::ToolError;
+
+const CORE: &str = "urn:ietf:params:jmap:core";
+const MAIL: &str = "urn:ietf:params:jmap:mail";
+
+/// JMAP requests this server sends to Stalwart at once. With the CalDAV
+/// client's two, the server uses at most 3 of the 4 concurrent requests
+/// Stalwart allows one account.
+const MAX_IN_FLIGHT: usize = 1;
+
+/// Waits before retrying a request Stalwart refused for exceeding its
+/// concurrency limit; the same as the CalDAV client's.
+const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
+/// A JMAP id as RFC 8620 defines it: 1 to 255 characters of
+/// `A-Z a-z 0-9 - _`. Checked before an id is sent anywhere.
+pub fn valid_id(id: &str) -> Result<&str, ToolError> {
+    let ok = (1..=255).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(id)
+    } else {
+        Err(ToolError::InvalidId)
+    }
+}
+
+/// What the client keeps from the session object.
+#[derive(Debug)]
+struct Session {
+    account_id: String,
+    api: url::Url,
+    max_objects_in_get: usize,
+}
+
+impl Session {
+    /// Reads the session. Only the path of `apiUrl` is used, joined onto
+    /// `base`: the host in it is whatever the server calls itself, and the
+    /// app password is never sent to a host named in a response.
+    fn read(base: &url::Url, session: &Value) -> Result<Session, ToolError> {
+        let account_id = session["primaryAccounts"][MAIL]
+            .as_str()
+            .and_then(|id| valid_id(id).ok())
+            .ok_or(ToolError::Upstream)?;
+        let api_url = session["apiUrl"].as_str().ok_or(ToolError::Upstream)?;
+        let path = match url::Url::parse(api_url) {
+            Ok(u) => u.path().to_string(),
+            Err(_) if api_url.starts_with('/') && !api_url.starts_with("//") => api_url.to_string(),
+            Err(_) => return Err(ToolError::Upstream),
+        };
+        let mut api = base.clone();
+        api.set_path(&path);
+        api.set_query(None);
+        api.set_fragment(None);
+        let max_objects_in_get = session["capabilities"][CORE]["maxObjectsInGet"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_MAX_OBJECTS_IN_GET);
+        Ok(Session {
+            account_id: account_id.to_string(),
+            api,
+            max_objects_in_get,
+        })
+    }
+}
+
+/// Used when the session names no `maxObjectsInGet`: the smallest value RFC
+/// 8620 allows a server to have.
+const DEFAULT_MAX_OBJECTS_IN_GET: usize = 500;
+
+pub struct Jmap {
+    http: reqwest::Client,
+    latch: Arc<AuthLatch>,
+    in_flight: tokio::sync::Semaphore,
+    user: String,
+    password: Secret,
+    session: Session,
+}
+
+impl Jmap {
+    /// Reads the session of the configured account.
+    pub async fn connect(cfg: &StalwartConfig) -> Result<Jmap, ToolError> {
+        Jmap::connect_with(cfg, Arc::new(AuthLatch::default())).await
+    }
+
+    /// As `connect`, sharing `latch` with the caller: while it is tripped
+    /// no request is sent.
+    pub async fn connect_with(
+        cfg: &StalwartConfig,
+        latch: Arc<AuthLatch>,
+    ) -> Result<Jmap, ToolError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ToolError::Upstream)?;
+        let mut jmap = Jmap {
+            http,
+            latch,
+            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
+            user: cfg.username.clone(),
+            password: cfg.password.clone(),
+            session: Session {
+                account_id: String::new(),
+                api: cfg.url.clone(),
+                max_objects_in_get: DEFAULT_MAX_OBJECTS_IN_GET,
+            },
+        };
+        let url = cfg
+            .url
+            .join("/jmap/session")
+            .map_err(|_| ToolError::Upstream)?;
+        let session = jmap.send(url, None).await?;
+        jmap.session = Session::read(&cfg.url, &session).inspect_err(|_| {
+            tracing::warn!("unusable JMAP session from Stalwart");
+        })?;
+        Ok(jmap)
+    }
+
+    /// The account's id for mail.
+    pub fn account_id(&self) -> &str {
+        &self.session.account_id
+    }
+
+    /// Most objects one `/get` may ask for.
+    pub fn max_objects_in_get(&self) -> usize {
+        self.session.max_objects_in_get
+    }
+
+    /// One JMAP request with these method calls (name, arguments). The
+    /// client adds `accountId` to each; call ids are the positions "0",
+    /// "1", ..., which is what a back-reference's `resultOf` names. Returns
+    /// each call's response arguments in order.
+    pub async fn call(&self, calls: Vec<(&'static str, Value)>) -> Result<Vec<Value>, ToolError> {
+        let count = calls.len();
+        let method_calls: Vec<Value> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, mut args))| {
+                if let Some(map) = args.as_object_mut() {
+                    map.insert("accountId".into(), json!(self.session.account_id));
+                }
+                json!([name, args, i.to_string()])
+            })
+            .collect();
+        let body = json!({"using": [CORE, MAIL], "methodCalls": method_calls});
+        let resp = self
+            .send(self.session.api.clone(), Some(body.to_string()))
+            .await?;
+        method_results(&resp, count)
+    }
+
+    /// Sends a GET (no body) or a JSON POST and parses the JSON answer.
+    /// 401 and 403 are `UpstreamAuth`; a 401 also trips the latch. A request
+    /// refused for Stalwart's concurrency limit is retried. Bodies are
+    /// parsed, never logged.
+    async fn send(&self, url: url::Url, body: Option<String>) -> Result<Value, ToolError> {
+        let mut backoff = LIMIT_BACKOFF_MS.iter();
+        loop {
+            if self.latch.tripped() {
+                return Err(ToolError::UpstreamAuth);
+            }
+            let (status, text) = {
+                // Hold the slot only while the request runs, not while backing off.
+                let _permit = self
+                    .in_flight
+                    .acquire()
+                    .await
+                    .map_err(|_| ToolError::Upstream)?;
+                // Another call may have been refused while this one waited.
+                if self.latch.tripped() {
+                    return Err(ToolError::UpstreamAuth);
+                }
+                let req = match &body {
+                    Some(b) => self
+                        .http
+                        .post(url.clone())
+                        .header("Content-Type", "application/json")
+                        .body(b.clone()),
+                    None => self.http.get(url.clone()),
+                };
+                let resp = req
+                    .basic_auth(&self.user, Some(self.password.expose()))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(error = %e.without_url(), "Stalwart request failed");
+                        ToolError::Upstream
+                    })?;
+                let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED {
+                    tracing::warn!("Stalwart rejected the app password; pausing calls to it");
+                    self.latch.trip();
+                    return Err(ToolError::UpstreamAuth);
+                }
+                let text = resp.text().await.map_err(|_| ToolError::Upstream)?;
+                (status, text)
+            };
+            if is_concurrency_limit(status, &text) {
+                match backoff.next() {
+                    Some(ms) => {
+                        let jitter = rand::random::<u64>() % (ms / 2 + 1);
+                        tokio::time::sleep(Duration::from_millis(ms + jitter)).await;
+                        continue;
+                    }
+                    None => {
+                        tracing::warn!(%status, "Stalwart still busy after retries");
+                        return Err(ToolError::Upstream);
+                    }
+                }
+            }
+            return match status {
+                StatusCode::OK => serde_json::from_str(&text).map_err(|_| {
+                    tracing::warn!("unreadable JMAP response from Stalwart");
+                    ToolError::Upstream
+                }),
+                StatusCode::FORBIDDEN => {
+                    tracing::warn!(%status, "Stalwart refused the app password");
+                    Err(ToolError::UpstreamAuth)
+                }
+                other => {
+                    tracing::warn!(status = %other, "unexpected JMAP status from Stalwart");
+                    Err(ToolError::Upstream)
+                }
+            };
+        }
+    }
+}
+
+/// The response arguments of calls "0" to `count - 1`, in order. The first
+/// call that failed decides the error: `forbidden` means the app password
+/// lacks a permission. Only the error's type is logged, never its
+/// description, which can repeat request content.
+fn method_results(resp: &Value, count: usize) -> Result<Vec<Value>, ToolError> {
+    let responses = resp["methodResponses"]
+        .as_array()
+        .ok_or(ToolError::Upstream)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let id = i.to_string();
+        let r = responses
+            .iter()
+            .find(|r| r[2] == id.as_str())
+            .ok_or(ToolError::Upstream)?;
+        if r[0] == "error" {
+            let kind = r[1]["type"].as_str().unwrap_or("");
+            return Err(if kind == "forbidden" {
+                tracing::warn!("Stalwart refused a JMAP method for the app password");
+                ToolError::UpstreamAuth
+            } else {
+                tracing::warn!(error_type = loggable_type(kind), "JMAP method error");
+                ToolError::Upstream
+            });
+        }
+        out.push(r[1].clone());
+    }
+    Ok(out)
+}
+
+/// An error type as it may be logged: a short name of letters, or a
+/// placeholder when the server sent anything else.
+fn loggable_type(kind: &str) -> &str {
+    if (1..=40).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_alphabetic()) {
+        kind
+    } else {
+        "other"
+    }
+}
+
+/// Stalwart's answer to a request over the account's concurrency limit: 400
+/// with a JMAP `limit` problem naming `maxConcurrentRequests`.
+fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    serde_json::from_str::<Value>(body).is_ok_and(|problem| {
+        problem["type"] == "urn:ietf:params:jmap:error:limit"
+            && problem["limit"] == "maxConcurrentRequests"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valid_id_accepts_stalwart_ids() {
+        for id in ["a", "b", "aaaab", "Mf3a-9_Z", &"x".repeat(255)] {
+            assert_eq!(valid_id(id), Ok(id));
+        }
+    }
+
+    #[test]
+    fn valid_id_rejects_path_and_empty() {
+        for id in [
+            "",
+            "../x",
+            "a/b",
+            "a b",
+            "a.b",
+            "ä",
+            "a\n",
+            &"x".repeat(256),
+        ] {
+            assert_eq!(valid_id(id), Err(ToolError::InvalidId), "{id:?}");
+        }
+    }
+
+    fn session(api_url: &str) -> Value {
+        json!({
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "c"},
+            "apiUrl": api_url
+        })
+    }
+
+    #[test]
+    fn api_path_ignores_session_host() {
+        let base = url::Url::parse("https://mail.example.com").unwrap();
+        let facts = Session::read(&base, &session("https://other.example.net/jmap/")).unwrap();
+        assert_eq!(facts.api.as_str(), "https://mail.example.com/jmap/");
+        assert_eq!(facts.account_id, "c");
+        assert_eq!(facts.max_objects_in_get, 500);
+        // Userinfo, port and scheme of the session's URL are ignored too.
+        let odd = Session::read(&base, &session("http://u:p@other.example.net:81/api/x")).unwrap();
+        assert_eq!(odd.api.as_str(), "https://mail.example.com/api/x");
+        let relative = Session::read(&base, &session("/jmap/")).unwrap();
+        assert_eq!(relative.api.as_str(), "https://mail.example.com/jmap/");
+    }
+
+    #[test]
+    fn session_without_mail_account_or_api_url_is_an_error() {
+        let base = url::Url::parse("https://mail.example.com").unwrap();
+        let mut no_mail = session("/jmap/");
+        no_mail["primaryAccounts"] = json!({"urn:ietf:params:jmap:calendars": "c"});
+        assert_eq!(
+            Session::read(&base, &no_mail).err(),
+            Some(ToolError::Upstream)
+        );
+        let mut no_api = session("/jmap/");
+        no_api.as_object_mut().unwrap().remove("apiUrl");
+        assert_eq!(
+            Session::read(&base, &no_api).err(),
+            Some(ToolError::Upstream)
+        );
+        let mut bad_account = session("/jmap/");
+        bad_account["primaryAccounts"]["urn:ietf:params:jmap:mail"] = json!("../x");
+        assert_eq!(
+            Session::read(&base, &bad_account).err(),
+            Some(ToolError::Upstream)
+        );
+    }
+
+    #[test]
+    fn method_results_come_back_in_call_order() {
+        let resp = json!({"methodResponses": [
+            ["Email/query", {"ids": ["a"]}, "0"],
+            ["Email/get", {"list": []}, "1"]
+        ]});
+        assert_eq!(
+            method_results(&resp, 2),
+            Ok(vec![json!({"ids": ["a"]}), json!({"list": []})])
+        );
+    }
+
+    #[test]
+    fn forbidden_method_error_is_upstream_auth() {
+        let resp = json!({"methodResponses": [
+            ["error", {"type": "forbidden", "description": "secret detail"}, "0"]
+        ]});
+        assert_eq!(method_results(&resp, 1), Err(ToolError::UpstreamAuth));
+    }
+
+    #[test]
+    fn other_method_errors_and_missing_responses_are_upstream() {
+        let failed = json!({"methodResponses": [
+            ["error", {"type": "unsupportedFilter"}, "0"],
+            ["error", {"type": "invalidResultReference"}, "1"]
+        ]});
+        assert_eq!(method_results(&failed, 2), Err(ToolError::Upstream));
+        let short = json!({"methodResponses": [["Mailbox/get", {"list": []}, "0"]]});
+        assert_eq!(method_results(&short, 2), Err(ToolError::Upstream));
+        assert_eq!(method_results(&json!({}), 1), Err(ToolError::Upstream));
+        // The first failing call decides, also when a later one is forbidden.
+        let mixed = json!({"methodResponses": [
+            ["error", {"type": "forbidden"}, "0"],
+            ["error", {"type": "invalidResultReference"}, "1"]
+        ]});
+        assert_eq!(method_results(&mixed, 2), Err(ToolError::UpstreamAuth));
+    }
+
+    #[test]
+    fn limit_problem_is_recognised() {
+        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
+        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
+        assert!(!is_concurrency_limit(StatusCode::OK, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"urn:ietf:params:jmap:error:notJSON","status":400}"#
+        ));
+        // Another limit (request too large) does not go away by waiting.
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}"#
+        ));
+        assert!(!is_concurrency_limit(StatusCode::BAD_REQUEST, "not json"));
+    }
+
+    /// A stand-in for Stalwart answering every request with `status`;
+    /// returns its URL and the request counter.
+    async fn stand_in(
+        status: StatusCode,
+    ) -> (
+        StalwartConfig,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::from_u16(status.as_u16()).unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = StalwartConfig {
+            url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            username: "alice@example.com".into(),
+            password: Secret::new("wrong".into()),
+        };
+        (cfg, hits)
+    }
+
+    #[tokio::test]
+    async fn rejected_password_trips_the_latch_and_stops_requests() {
+        use std::sync::atomic::Ordering;
+        let (cfg, hits) = stand_in(StatusCode::UNAUTHORIZED).await;
+        let latch = std::sync::Arc::new(AuthLatch::default());
+        for _ in 0..3 {
+            let r = Jmap::connect_with(&cfg, latch.clone()).await;
+            assert_eq!(r.err(), Some(ToolError::UpstreamAuth));
+        }
+        assert!(latch.tripped());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the first reaches it");
+    }
+
+    #[tokio::test]
+    async fn forbidden_is_upstream_auth_without_tripping_the_latch() {
+        let (cfg, _hits) = stand_in(StatusCode::FORBIDDEN).await;
+        let latch = std::sync::Arc::new(AuthLatch::default());
+        let r = Jmap::connect_with(&cfg, latch.clone()).await;
+        assert_eq!(r.err(), Some(ToolError::UpstreamAuth));
+        assert!(!latch.tripped());
+    }
+
+    #[tokio::test]
+    async fn redirect_to_another_host_is_not_followed() {
+        use std::sync::atomic::Ordering;
+        let (other, other_hits) = stand_in(StatusCode::OK).await;
+        let target = other.url.join("/jmap/session").unwrap().to_string();
+        let app = axum::Router::new().fallback(move || {
+            let target = target.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, target)],
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = StalwartConfig {
+            url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            ..other
+        };
+        let r = Jmap::connect(&cfg).await;
+        assert_eq!(r.err(), Some(ToolError::Upstream));
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0, "no request followed");
+    }
+
+    #[tokio::test]
+    async fn server_error_is_upstream() {
+        let (cfg, _hits) = stand_in(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let r = Jmap::connect(&cfg).await;
+        assert_eq!(r.err(), Some(ToolError::Upstream));
+    }
+}

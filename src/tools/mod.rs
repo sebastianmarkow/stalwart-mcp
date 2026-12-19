@@ -14,12 +14,15 @@ use tokio::sync::OnceCell;
 use crate::caldav::{AuthLatch, CalDav};
 use crate::config::{Access, Config, MailAccess};
 use crate::error::ToolError;
+use crate::jmap::Jmap;
 
-/// Shared state of all tool calls: configuration and the CalDAV client,
-/// connected on first use and retried after a failed discovery.
+/// Shared state of all tool calls: configuration and the CalDAV and JMAP
+/// clients, each connected on first use and retried after a failed
+/// discovery. Both stop calling Stalwart while `latch` is tripped.
 pub struct Ctx {
     pub cfg: Arc<Config>,
     dav: OnceCell<CalDav>,
+    jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
 }
 
@@ -28,6 +31,7 @@ impl Ctx {
         Ctx {
             cfg,
             dav: OnceCell::new(),
+            jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
         }
     }
@@ -38,6 +42,15 @@ impl Ctx {
         }
         self.dav
             .get_or_try_init(|| CalDav::connect_with(&self.cfg.stalwart, self.latch.clone()))
+            .await
+    }
+
+    pub async fn jmap(&self) -> Result<&Jmap, ToolError> {
+        if self.latch.tripped() {
+            return Err(ToolError::UpstreamAuth);
+        }
+        self.jmap
+            .get_or_try_init(|| Jmap::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
     }
 }

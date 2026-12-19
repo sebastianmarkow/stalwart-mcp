@@ -5,6 +5,7 @@ pub mod http;
 pub mod ical;
 pub mod ical_write;
 pub mod ids;
+pub mod jmap;
 pub mod keys;
 pub mod mcp;
 pub mod tools;

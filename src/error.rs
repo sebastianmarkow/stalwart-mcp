@@ -44,9 +44,9 @@ impl ToolError {
             ToolError::InvalidId => "the id is not valid for this account".into(),
             ToolError::InvalidArgument(m) => m.clone(),
             ToolError::NotFound => "no such item".into(),
-            ToolError::UpstreamAuth => {
-                "Stalwart rejected the server's app password (wrong or expired)".into()
-            }
+            ToolError::UpstreamAuth => "Stalwart rejected the server's app password (wrong, \
+                expired, or missing a permission this tool needs)"
+                .into(),
             ToolError::Upstream => "Stalwart could not be reached or answered with an error".into(),
             ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
             ToolError::MailNotEnabled => "this key has no access to mail".into(),
@@ -78,6 +78,12 @@ impl ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_auth_message_mentions_missing_permissions() {
+        let m = ToolError::UpstreamAuth.message();
+        assert!(m.contains("missing a permission"), "{m}");
+    }
 
     #[test]
     fn mail_not_enabled_has_its_own_code() {
