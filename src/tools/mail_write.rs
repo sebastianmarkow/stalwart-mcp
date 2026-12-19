@@ -78,7 +78,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  it joins its conversation, and without a subject gets \"Re: \" and the \
                  original's; it quotes nothing and addresses nobody by itself, so name the \
                  recipients. Repeating the same call returns the draft made the first time \
-                 (existing: true) instead of a second one. Returns the draft as get_email \
+                 (existing: true) instead of a second one, as long as that draft exists; once \
+                 it was sent, the same call writes a new draft. Returns the draft as get_email \
                  does, plus existing. ",
                 untrusted!()
             ),
@@ -432,6 +433,61 @@ async fn find_draft(
         .map(str::to_string))
 }
 
+/// Whether a message with this `Message-ID` exists outside the drafts: one
+/// that was sent (or filed away). A receiving server may drop a second
+/// mail with an id it knows, so such an id is not used again.
+///
+/// Read and compared here: Stalwart answers a search for a `Message-ID`
+/// header with nothing. Looked through are the newest messages in Sent and
+/// the newest outside Drafts anywhere, `DRAFTS_SEARCHED` each.
+async fn message_id_used(
+    jmap: &Jmap,
+    drafts: &str,
+    sent: Option<&str>,
+    message_id: &str,
+) -> Result<bool, ToolError> {
+    let newest = |filter: Value| {
+        json!({
+            "filter": filter,
+            "sort": [{"property": "receivedAt", "isAscending": false}],
+            "limit": DRAFTS_SEARCHED
+        })
+    };
+    let ids_of = |call: usize| {
+        json!({
+            "#ids": {"resultOf": call.to_string(), "name": "Email/query", "path": "/ids"},
+            "properties": ["messageId"]
+        })
+    };
+    let mut calls = vec![
+        (
+            "Email/query",
+            newest(json!({"inMailboxOtherThan": [drafts]})),
+        ),
+        ("Email/get", ids_of(0)),
+    ];
+    if let Some(sent) = sent {
+        calls.push(("Email/query", newest(json!({"inMailbox": sent}))));
+        calls.push(("Email/get", ids_of(2)));
+    }
+    let responses = jmap.call(calls).await?;
+    for got in [responses.get(1), responses.get(3)].into_iter().flatten() {
+        let used = list(got, "list")?.iter().any(|e| {
+            e["messageId"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == message_id))
+        });
+        if used {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Drafts of one request that may have been sent before a further one is
+/// refused.
+const MAX_OCCURRENCES: u32 = 100;
+
 /// The id of the mailbox with this role, which every account has.
 fn mailbox_with_role<'a>(boxes: &'a Mailboxes, role: &str) -> Result<&'a str, ToolError> {
     boxes.with_role(role).ok_or_else(|| {
@@ -458,7 +514,6 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         "keywords": {"$draft": true, "$seen": true},
         "from": [{"name": Some(name).filter(|n| !n.trim().is_empty()), "email": from}],
         "to": jmap_addresses(Some(&a.to)),
-        "messageId": [draft_message_id(&ctx.draft_id_key, 0, &raw, &from)],
         "textBody": [{"partId": "body", "type": "text/plain"}],
         "bodyValues": {"body": {"value": a.body}}
     });
@@ -492,15 +547,33 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         }
     }
 
-    let message_id = email["messageId"][0]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
     let (id, existing) = {
         let _one_at_a_time = ctx.draft_creation.lock().await;
-        match find_draft(jmap, drafts, &message_id).await? {
-            Some(id) => (id, true),
+        // The request's draft, if it is still one; else a new draft under
+        // the first id no message of the account has yet.
+        let mut found = None;
+        for occurrence in 0..MAX_OCCURRENCES {
+            let message_id = draft_message_id(&ctx.draft_id_key, occurrence, &raw, &from);
+            if let Some(id) = find_draft(jmap, drafts, &message_id).await? {
+                found = Some((Some(id), message_id));
+                break;
+            }
+            if !message_id_used(jmap, drafts, boxes.with_role("sent"), &message_id).await? {
+                found = Some((None, message_id));
+                break;
+            }
+        }
+        match found {
             None => {
+                return Err(ToolError::refused(
+                    "repeated_too_often",
+                    "this exact request was already drafted and sent many times; change it \
+                     or give another idempotency_key",
+                ));
+            }
+            Some((Some(id), _)) => (id, true),
+            Some((None, message_id)) => {
+                email["messageId"] = json!([message_id]);
                 let responses = jmap
                     .call(vec![("Email/set", json!({"create": {"d": email}}))])
                     .await?;

@@ -225,10 +225,11 @@ is what each key can do:
 - **`send_draft` cannot see the user.** It asks the agent to show the draft
   and get a yes first, but only your client can enforce that: set the tool
   to ask before each use.
-- Repeating a `create_draft` call returns the draft it made (the draft's
-  `Message-ID` is derived from the request). After that draft was sent, the
-  same call makes a new one with the same `Message-ID`; change the text or
-  give an `idempotency_key` to send something twice.
+- Repeating a `create_draft` call returns the draft it made, as long as it
+  is a draft (the draft's `Message-ID` is derived from the request and a
+  server secret). After that draft was sent, the same call writes a new
+  draft with a `Message-ID` of its own. The server recognises an earlier
+  message among the newest 500 in Sent and the newest 500 outside Drafts.
 - **Apple Reminders:** on a CalDAV account such as Stalwart, Reminders on
   iPhone and Mac has no subtasks, tags, smart lists or list groups; Apple
   offers those only for iCloud reminders. Title, notes, due date and

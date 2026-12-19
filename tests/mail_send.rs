@@ -345,24 +345,75 @@ async fn sends_a_draft_to_bob() {
     );
 }
 
-/// A draft that was sent is no longer found by a retry of the request that
-/// made it: the same request then makes a new draft, with the same
-/// Message-ID. Recorded as it is (the README says so).
+/// I4: the same request after its draft was sent makes a new draft with a
+/// Message-ID of its own (receiving servers drop a second mail with a
+/// known id), and both mails arrive.
 #[tokio::test]
 async fn request_repeated_after_sending_makes_a_new_draft() {
-    let (_s, _mail) = stalwart().await;
+    let (s, _mail) = stalwart().await;
     let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let subject = "Send: and once more";
     let args = json!({
         "to": [{"email": "bob@example.com"}],
-        "subject": "Send: and once more",
+        "subject": subject,
         "body": "x"
     });
     let first = ok(&writer, "create_draft", args.clone()).await;
     ok(&sender, "send_draft", json!({"id": first["id"]})).await;
-    let second = ok(&writer, "create_draft", args).await;
+    let second = ok(&writer, "create_draft", args.clone()).await;
     assert_eq!(second["existing"], false);
     assert_ne!(second["id"], first["id"]);
-    assert_eq!(second["message_id"], first["message_id"]);
+    assert_ne!(second["message_id"], first["message_id"]);
+    // While the second one is a draft, a retry returns it.
+    let retry = ok(&writer, "create_draft", args.clone()).await;
+    assert_eq!(retry["existing"], true);
+    assert_eq!(retry["id"], second["id"]);
+    ok(&sender, "send_draft", json!({"id": second["id"]})).await;
+    // And a third time.
+    let third = ok(&writer, "create_draft", args).await;
+    assert_eq!(third["existing"], false);
+    assert_ne!(third["message_id"], first["message_id"]);
+    assert_ne!(third["message_id"], second["message_id"]);
+    ok(&sender, "send_draft", json!({"id": third["id"]})).await;
+
+    let delivered = s
+        .other_inbox(subject, 3, Duration::from_secs(5), &["messageId"])
+        .await;
+    assert_eq!(delivered.len(), 3, "bob has every copy");
+    let mut ids: Vec<String> = delivered
+        .iter()
+        .map(|e| e["messageId"][0].as_str().unwrap_or_default().to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "each with its own Message-ID");
+}
+
+/// I4: the id counts as used wherever the earlier message is now, not
+/// only in Sent.
+#[tokio::test]
+async fn message_id_in_use_anywhere_is_not_reused() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, _sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let args = json!({
+        "to": [{"email": "bob@example.com"}],
+        "subject": "Send: filed elsewhere",
+        "body": "unmistakable-pelican"
+    });
+    let first = ok(&writer, "create_draft", args.clone()).await;
+    let id = first["id"].as_str().unwrap();
+    // As if sent by another mail client and filed into the inbox.
+    s.jmap_calls(
+        Creds::Account,
+        &[(
+            "Email/set",
+            json!({"update": {id: {"mailboxIds": {&mail.inbox: true}, "keywords/$draft": null}}}),
+        )],
+    )
+    .await;
+    let second = ok(&writer, "create_draft", args).await;
+    assert_eq!(second["existing"], false);
+    assert_ne!(second["message_id"], first["message_id"]);
 }
 
 #[tokio::test]

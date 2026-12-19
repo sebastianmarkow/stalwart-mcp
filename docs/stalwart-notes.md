@@ -388,6 +388,17 @@ On top of the read set [T]:
 - **Finding a request's earlier draft** [T]: stalwart-mcp reads `messageId`
   of the newest 500 drafts and compares here. It does not search by header:
   text search lags behind a new message (see "Reading").
+- **`Email/query` cannot find a message by its `Message-ID`** [O]: the
+  filter `{"header": ["Message-ID", <id>]}` (with or without angle brackets,
+  or with the header name alone) and `{"text": <id>}` answer with an empty
+  list and no error, for an indexed message that `{"header": ["Subject",
+  ...]}` finds. To see whether a derived id was used by a message that has
+  been sent, stalwart-mcp reads `messageId` of the newest 500 messages in
+  Sent and of the newest 500 outside Drafts [T].
+- **A second mail with a known `Message-ID` is not delivered again** [R]:
+  the review sent two messages with the same id to the same local account;
+  the submission was accepted and one copy arrived. With ids of their own
+  both arrive [T].
 - **Submitting** [T]: `EmailSubmission/set` create with `identityId`,
   `emailId` and an explicit `envelope` (`mailFrom`, `rcptTo`, each
   `{email, parameters: null}`). `EmailSubmission/get` (account password)
