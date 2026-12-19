@@ -746,6 +746,8 @@ async fn plain_message_in_full() {
         "to": [{"name": "Alice Example", "email": "alice@example.com"}],
         "cc": [],
         "bcc": [],
+        "recipient_totals": {"to": 1, "cc": 0, "bcc": 0},
+        "recipients_truncated": false,
         "reply_to": [],
         "subject": "Airship schedule",
         "sent_at": "2026-11-02T09:00:00Z",

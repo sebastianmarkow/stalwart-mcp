@@ -15,8 +15,9 @@ use crate::text::{has_invisible, is_address, is_invisible};
 pub(super) const MAX_RECIPIENTS: usize = 50;
 const MAX_SUBJECT_CHARS: usize = 1000;
 const MAX_DRAFT_BODY_CHARS: usize = 100_000;
-/// Characters of a recipient's display name.
-const MAX_NAME_CHARS: usize = 256;
+/// Characters of a recipient's display name: short enough that the most
+/// recipients a draft may have are always shown in full by get_email.
+const MAX_NAME_CHARS: usize = 64;
 /// Characters of an idempotency key.
 const MAX_KEY_CHARS: usize = 200;
 /// Characters of a message id taken over from the message replied to.
@@ -59,8 +60,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 "Write a new message, or a reply, as a draft in the account's Drafts mailbox. \
                  Nothing is sent: a draft leaves the account only when the user sends it (or \
                  send_draft does, with a key that may). The body is plain text; the sender is \
-                 the account's own address. Recipients are lists of {email, name}; to, cc and \
-                 bcc together hold at most 50. The subject has at most 1,000 characters, the \
+                 the account's own address. Recipients are lists of {email, name} (a name has \
+                 at most 64 characters); to, cc and bcc together hold at most 50. The subject has at most 1,000 characters, the \
                  body at most 100,000. With reply_to_email_id the draft answers that message: \
                  it joins its conversation, and without a subject gets \"Re: \" and the \
                  original's; it quotes nothing and addresses nobody by itself, so name the \
@@ -188,10 +189,12 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
     }
     for (field, list) in lists {
         for r in list.into_iter().flatten() {
-            if !is_address(&r.email) {
+            // No quoted local parts: with them an address could take
+            // twice its length in a result, and 50 would not always fit.
+            if !is_address(&r.email) || r.email.contains(['"', '\\']) {
                 return Err(invalid(format!(
-                    "{field}: an address needs exactly one @, no white space and at most 254 \
-                     characters"
+                    "{field}: an address needs exactly one @, no white space, quotes or \
+                     backslashes, and at most 254 characters"
                 )));
             }
             if let Some(name) = &r.name

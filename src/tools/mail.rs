@@ -119,7 +119,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read a message",
             concat!(
                 "Read one message by its id (from search_emails or get_thread): sender, \
-                 recipients (each list shows at most 50), subject, dates, unread and flagged, \
+                 recipients (each list shows at most 50; recipient_totals counts all of to, \
+                 cc and bcc, and recipients_truncated is true when a list was cut), subject, dates, unread and flagged, \
                  provenance (always untrusted; the role of its mailbox; and \
                  sender_authentication: what the account's own mail server found for SPF, \
                  DKIM and DMARC when it received the message, or null when it made no \
@@ -831,6 +832,10 @@ fn email_headers(
         })
         .unwrap_or_default();
     let list = |field: &str| addresses(&e[field], caps.lists, caps.strings);
+    // How many recipients the message has, whatever is shown of them: a
+    // reader must be able to tell a cut list from a complete one.
+    let total = |field: &str| e[field].as_array().map_or(0, Vec::len);
+    let totals = ["to", "cc", "bcc"].map(total);
     let headers = json!({
         // Where this comes from, before what it says about itself.
         "provenance": {
@@ -848,6 +853,8 @@ fn email_headers(
         "to": list("to"),
         "cc": list("cc"),
         "bcc": list("bcc"),
+        "recipient_totals": {"to": totals[0], "cc": totals[1], "bcc": totals[2]},
+        "recipients_truncated": totals.iter().any(|n| *n > caps.lists),
         "reply_to": list("replyTo"),
         "subject": capped(&e["subject"], caps.subject),
         "sent_at": e["sentAt"],
@@ -1407,6 +1414,8 @@ mod tests {
                 "to": [{"name": null, "email": "alice@example.com"}],
                 "cc": [],
                 "bcc": [],
+                "recipient_totals": {"to": 1, "cc": 0, "bcc": 0},
+                "recipients_truncated": false,
                 "reply_to": [],
                 "subject": "Hello",
                 "sent_at": "2026-11-02T10:00:00+01:00",

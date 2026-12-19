@@ -569,6 +569,89 @@ async fn characters_a_reviewer_cannot_see_are_refused() {
     assert!(drafts_with_subject(s, mail, subject).await.is_empty());
 }
 
+/// I3: a reviewer sees every recipient, or is told that some are missing.
+#[tokio::test]
+async fn fifty_recipients_of_the_largest_size_are_shown_in_full() {
+    let (_s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    // Names and addresses as long as a draft may hold, of characters that
+    // take two each in the result.
+    let name = "\"".repeat(64);
+    let list = |field: &str, n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let local = format!(
+                    "{field}{i:02}{}",
+                    "a".repeat(254 - 4 - "@example.com".len())
+                );
+                json!({"email": format!("{local}@example.com"), "name": name})
+            })
+            .collect()
+    };
+    let args = json!({
+        "to": list("to", 17), "cc": list("cc", 17), "bcc": list("bc", 16),
+        "subject": "\"".repeat(1000),
+        "body": "x"
+    });
+    let out = ok(&c, "create_draft", args).await;
+    let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    for shown in [&out, &read] {
+        assert_eq!(
+            shown["recipient_totals"],
+            json!({"to": 17, "cc": 17, "bcc": 16})
+        );
+        assert_eq!(shown["recipients_truncated"], false);
+        for (field, n) in [("to", 17), ("cc", 17), ("bcc", 16)] {
+            let entries = shown[field].as_array().expect("list");
+            assert_eq!(entries.len(), n, "{field}");
+            for e in entries {
+                assert_eq!(e["name"], json!(name), "{field}: no name is cut");
+                assert_eq!(e["email"].as_str().map(str::len), Some(254), "{field}");
+            }
+        }
+        assert_eq!(shown["subject"].as_str().map(str::len), Some(1000));
+    }
+    // A longer name, or an address with characters that take two each
+    // (quoted local parts), is refused, so this always holds.
+    for address in ["\"bob\"@example.com", "bo\\b@example.com"] {
+        let quoted = json!({"to": [{"email": address}], "body": "x"});
+        assert_eq!(
+            fails(&c, "create_draft", quoted).await["error"],
+            "invalid_argument",
+            "{address}"
+        );
+    }
+    let long = json!({"to": [{"email": "bob@example.com", "name": "n".repeat(65)}], "body": "x"});
+    assert_eq!(
+        fails(&c, "create_draft", long).await["error"],
+        "invalid_argument"
+    );
+}
+
+#[tokio::test]
+async fn cut_recipient_lists_say_so() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let to: Vec<String> = (0..60).map(|i| format!("r{i}@example.net")).collect();
+    let raw = format!(
+        "From: Carol Sender <carol@example.net>\r\nTo: {}\r\nCc: dave@example.org\r\n\
+         Subject: Many recipients\r\nMessage-ID: <many-1@example.net>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nx\r\n",
+        to.join(",\r\n ")
+    );
+    let id = s
+        .import_email(raw.as_bytes(), "inbox", &[], "2026-11-04T13:00:00Z")
+        .await
+        .id;
+    let out = ok(&c, "get_email", json!({"id": id})).await;
+    assert_eq!(out["to"].as_array().map(Vec::len), Some(50));
+    assert_eq!(
+        out["recipient_totals"],
+        json!({"to": 60, "cc": 1, "bcc": 0})
+    );
+    assert_eq!(out["recipients_truncated"], true);
+}
+
 // ---- delete_draft -----------------------------------------------------------
 
 #[tokio::test]
