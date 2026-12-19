@@ -661,12 +661,38 @@ fn stored_when(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Whe
 
 /// The zone of a stored date-time property, if it names an IANA zone or is
 /// UTC.
-fn stored_zone(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<chrono_tz::Tz> {
+/// The zone of a stored date-time property: UTC, an IANA name, or a name the
+/// calendar's own definitions resolve (e.g. Windows names).
+fn stored_zone(
+    cal: &ICalendar,
+    comp: &ICalendarComponent,
+    prop: ICalendarProperty,
+) -> Option<chrono_tz::Tz> {
     match ical::anchor(comp, prop)? {
         ical::Anchor::Zoned(t) if t == "UTC" => Some(chrono_tz::UTC),
-        ical::Anchor::Zoned(t) => t.parse().ok(),
+        ical::Anchor::Zoned(t) => {
+            t.parse()
+                .ok()
+                .or_else(|| match cal.build_tz_resolver().resolve(&t)? {
+                    calcard::common::timezone::Tz::Tz(z) => Some(z),
+                    _ => None,
+                })
+        }
         _ => None,
     }
+}
+
+/// True when the stored property is written in exactly `tz` (same TZID).
+fn written_in(comp: &ICalendarComponent, prop: ICalendarProperty, tz: chrono_tz::Tz) -> bool {
+    match ical::anchor(comp, prop) {
+        Some(ical::Anchor::Zoned(t)) if t == "UTC" => tz == chrono_tz::UTC,
+        Some(ical::Anchor::Zoned(t)) => t == tz.name(),
+        _ => false,
+    }
+}
+
+fn is_recurring(comp: &ICalendarComponent) -> bool {
+    comp.has_property(&ICalendarProperty::Rrule) || comp.has_property(&ICalendarProperty::Rdate)
 }
 
 fn shift(when: When, by: TimeDelta) -> When {
@@ -737,7 +763,7 @@ pub fn patch_event(
                 "this series has moved or removed occurrences; change its time in a calendar app",
             ));
         }
-        if cal.components[m].has_property(&ICalendarProperty::Rrule) && !whole_series {
+        if is_recurring(&cal.components[m]) && !whole_series {
             return Err(ToolError::refused(
                 "recurring_series",
                 "this is a recurring series: the change would apply to every occurrence; set whole_series: true to do that",
@@ -755,15 +781,44 @@ pub fn patch_event(
     let comp = &cal.components[m];
     let tz = match &patch.time_zone {
         Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
-        None => stored_zone(comp, ICalendarProperty::Dtstart).unwrap_or(default_tz),
+        None => stored_zone(&cal, comp, ICalendarProperty::Dtstart).unwrap_or(default_tz),
     };
     let old_start = stored_when(comp, ICalendarProperty::Dtstart).ok_or(ToolError::Upstream)?;
     let old_end = stored_when(comp, ICalendarProperty::Dtend);
-    let new_start = patch
+    let mut new_start = patch
         .start
         .as_deref()
         .map(|s| parse_when(s, tz))
         .transpose()?;
+    // Start and end are written in one zone. When only the end changes and
+    // the stored start is in another zone, the start is rewritten too, at the
+    // same instant; a start without a known zone cannot be converted.
+    let end_change = patch.end.is_some() || patch.duration_minutes.is_some();
+    if new_start.is_none()
+        && end_change
+        && let When::Local(local) = old_start
+        && !written_in(comp, ICalendarProperty::Dtstart, tz)
+    {
+        let zone = stored_zone(&cal, comp, ICalendarProperty::Dtstart).ok_or_else(|| {
+            invalid("this event's start has no known time zone; give start and end together")
+        })?;
+        let instant = ical::resolve_local(calcard::common::timezone::Tz::from(zone), local)
+            .ok_or(ToolError::Upstream)?;
+        new_start = Some(When::Local(instant.with_timezone(&tz).naive_local()));
+    }
+    // The stored length, measured between instants (start and end may be in
+    // different zones).
+    let old_length = match (old_start, old_end) {
+        (When::Date(_), Some(When::Date(_))) => old_end.and_then(|e| span(old_start, e)),
+        (When::Local(_), Some(When::Local(_))) => {
+            let at = |p| ical::prop_time(&cal, comp, p, tz).map(|(t, _)| t.with_timezone(&Utc));
+            match (at(ICalendarProperty::Dtstart), at(ICalendarProperty::Dtend)) {
+                (Some(s), Some(e)) => Some(e - s),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let new_end = match (&patch.end, patch.duration_minutes, new_start) {
         (Some(_), Some(_), _) => return Err(invalid("give end or duration_minutes, not both")),
         (Some(e), None, _) => Some(parse_when(e, tz)?),
@@ -775,13 +830,23 @@ pub fn patch_event(
                 ));
             }
         },
-        (None, None, Some(s)) => old_end
-            .and_then(|e| span(old_start, e))
-            .map(|d| shift(s, d)),
+        (None, None, Some(s)) => old_length.map(|d| shift(s, d)),
         (None, None, None) => None,
     };
     if let Some(e) = new_end.or(old_end) {
-        match span(new_start.unwrap_or(old_start), e) {
+        let start = new_start.unwrap_or(old_start);
+        // Both written in `tz` now when either changed: compare instants.
+        let ordered = match (start, e) {
+            (When::Local(a), When::Local(b)) if new_start.is_some() || new_end.is_some() => {
+                let zone = calcard::common::timezone::Tz::from(tz);
+                match (ical::resolve_local(zone, a), ical::resolve_local(zone, b)) {
+                    (Some(a), Some(b)) => Some(b - a),
+                    _ => span(start, e),
+                }
+            }
+            _ => span(start, e),
+        };
+        match ordered {
             Some(d) if d > TimeDelta::zero() => {}
             Some(_) => return Err(invalid("end must be after start")),
             None => {
@@ -818,6 +883,12 @@ pub fn patch_event(
         (None, true) => doc.remove("LOCATION")?,
         _ => {}
     }
+    if patch.description.is_some() || clears(EventField::Description) {
+        // HTML copies of the old description would still be shown by clients
+        // that prefer them.
+        doc.remove("X-ALT-DESC")?;
+        doc.remove("STYLED-DESCRIPTION")?;
+    }
     match (&patch.description, clears(EventField::Description)) {
         (Some(d), _) => doc.set_text("DESCRIPTION", d)?,
         (None, true) => doc.remove("DESCRIPTION")?,
@@ -845,9 +916,7 @@ pub fn patch_task(
     let cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
     let m = master(&cal, ICalendarComponentType::VTodo)?;
     refuse_attendees(&cal)?;
-    if patch.status == Some(TaskStatus::Completed)
-        && cal.components[m].has_property(&ICalendarProperty::Rrule)
-    {
+    if patch.status == Some(TaskStatus::Completed) && is_recurring(&cal.components[m]) {
         return Err(ToolError::refused(
             "recurring_task",
             "this is a recurring task; complete it in a task app so the next occurrence is created",
@@ -857,8 +926,8 @@ pub fn patch_task(
     let comp = &cal.components[m];
     let tz = match &patch.time_zone {
         Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
-        None => stored_zone(comp, ICalendarProperty::Due)
-            .or_else(|| stored_zone(comp, ICalendarProperty::Dtstart))
+        None => stored_zone(&cal, comp, ICalendarProperty::Due)
+            .or_else(|| stored_zone(&cal, comp, ICalendarProperty::Dtstart))
             .unwrap_or(default_tz),
     };
     let significant = patch.due.is_some()
@@ -878,6 +947,7 @@ pub fn patch_task(
         .transpose()?;
     let priority = patch.priority.map(checked_priority).transpose()?;
     let percent = patch.percent_complete.map(checked_percent).transpose()?;
+    let was_completed = ical::status(comp) == Some("completed");
     let sequence =
         significant.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
@@ -903,6 +973,10 @@ pub fn patch_task(
         (None, true) => doc.remove("PRIORITY")?,
         _ => {}
     }
+    if patch.description.is_some() || clears(TaskField::Description) {
+        doc.remove("X-ALT-DESC")?;
+        doc.remove("STYLED-DESCRIPTION")?;
+    }
     match (&patch.description, clears(TaskField::Description)) {
         (Some(d), _) => doc.set_text("DESCRIPTION", d)?,
         (None, true) => doc.remove("DESCRIPTION")?,
@@ -917,6 +991,10 @@ pub fn patch_task(
         Some(other) => {
             doc.set("STATUS", format!("STATUS:{}", status_text(other)))?;
             doc.remove("COMPLETED")?;
+            // Reopening: a stored 100 % would still mark it done.
+            if was_completed && percent.is_none() {
+                doc.remove("PERCENT-COMPLETE")?;
+            }
         }
         None => {}
     }
@@ -1453,5 +1531,142 @@ mod tests {
         assert!(has(&out, "TZID:America/New_York"), "VTIMEZONE added: {out}");
         assert!(has(&out, "TZID:Europe/Berlin"), "old zone kept: {out}");
         assert!(ical::parse(&out).is_some());
+    }
+    #[test]
+    fn end_only_patch_in_another_zone_rewrites_start_and_compares_instants() {
+        let ny = THUNDERBIRD
+            .replace(
+                "TZID=Europe/Berlin:20270115T190000",
+                "TZID=America/New_York:20270115T090000",
+            )
+            .replace(
+                "TZID=Europe/Berlin:20270115T210000",
+                "TZID=America/New_York:20270115T100000",
+            );
+        // 14:00 Berlin is 08:00 New York: before the 09:00 start.
+        let p = EventInput {
+            end: Some("2027-01-15T14:00".into()),
+            time_zone: Some("Europe/Berlin".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_event(&ny, &p, false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+        // 17:00 Berlin is fine; both ends are then written in Berlin.
+        let p = EventInput {
+            end: Some("2027-01-15T17:00".into()),
+            time_zone: Some("Europe/Berlin".into()),
+            ..Default::default()
+        };
+        let out = patch_event(&ny, &p, false, BERLIN, now()).unwrap();
+        assert!(
+            has(&out, "DTSTART;TZID=Europe/Berlin:20270115T150000"),
+            "{out}"
+        );
+        assert!(
+            has(&out, "DTEND;TZID=Europe/Berlin:20270115T170000"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn end_only_patch_on_floating_start_is_refused() {
+        let floating = URIS
+            .replace("DTSTART:20270120T120000Z", "DTSTART:20270120T120000")
+            .replace("DTEND:20270120T130000Z", "DTEND:20270120T130000");
+        let p = EventInput {
+            end: Some("2027-01-20T14:00".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_event(&floating, &p, false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn end_only_patch_keeps_windows_zone_event_length() {
+        let outlook = include_str!("../tests/fixtures/event-outlook.ics");
+        let p = EventInput {
+            end: Some("2026-05-20T15:30".into()),
+            ..Default::default()
+        };
+        let out = patch_event(outlook, &p, false, chrono_tz::America::New_York, now()).unwrap();
+        let cal = ical::parse(&out).unwrap();
+        let comp = cal
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VEvent)
+            .unwrap();
+        let (s, _) =
+            ical::prop_time(&cal, comp, ICalendarProperty::Dtstart, chrono_tz::UTC).unwrap();
+        let (e, _) = ical::prop_time(&cal, comp, ICalendarProperty::Dtend, chrono_tz::UTC).unwrap();
+        assert_eq!(
+            (e - s).num_minutes(),
+            90,
+            "read in the event's own zone: {out}"
+        );
+    }
+
+    #[test]
+    fn reopening_task_clears_percent_complete() {
+        let done = patch_task(
+            TASK,
+            &TaskInput {
+                status: Some(TaskStatus::Completed),
+                ..Default::default()
+            },
+            BERLIN,
+            now(),
+        )
+        .unwrap();
+        let open = patch_task(
+            &done,
+            &TaskInput {
+                status: Some(TaskStatus::NeedsAction),
+                ..Default::default()
+            },
+            BERLIN,
+            now(),
+        )
+        .unwrap();
+        assert!(
+            !lines(&open)
+                .iter()
+                .any(|l| l.starts_with("PERCENT-COMPLETE")),
+            "{open}"
+        );
+    }
+
+    #[test]
+    fn rdate_series_timing_needs_whole_series() {
+        let rdate = THUNDERBIRD.replace(
+            "SEQUENCE:2\r\n",
+            "SEQUENCE:2\r\nRDATE;TZID=Europe/Berlin:20270122T190000\r\n",
+        );
+        let moved = EventInput {
+            start: Some("2027-01-15T20:00".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_event(&rdate, &moved, false, BERLIN, now()),
+            Err(ToolError::Refused { .. })
+        ));
+    }
+
+    #[test]
+    fn description_change_removes_stale_html_copies() {
+        let styled = URIS.replace("X-CUSTOM-PROP", "X-ALT-DESC;FMTTYPE=text/html:<b>old</b>\r\nSTYLED-DESCRIPTION;VALUE=TEXT;FMTTYPE=text/html:<b>old</b>\r\nX-CUSTOM-PROP");
+        let p = EventInput {
+            description: Some("new".into()),
+            ..Default::default()
+        };
+        let out = patch_event(&styled, &p, false, BERLIN, now()).unwrap();
+        assert!(
+            !out.contains("X-ALT-DESC") && !out.contains("STYLED-DESCRIPTION"),
+            "{out}"
+        );
+        assert!(has(&out, "DESCRIPTION:new"));
     }
 }

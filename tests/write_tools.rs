@@ -817,3 +817,69 @@ async fn protocol_2026_07_28_lists_and_calls() {
     let reader = support::server::client_2026(&server, &server.read_key).await;
     assert_eq!(support::server::tool_names(&reader).await.len(), 4);
 }
+
+// ---- final-review fixes ------------------------------------------------------
+
+#[tokio::test]
+async fn delete_too_large_to_return_is_refused_before_deleting() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let big = ics("del-big", "Big").replace(
+        "SUMMARY:Big",
+        &format!("SUMMARY:Big\r\nDESCRIPTION:{}", "x".repeat(150_000)),
+    );
+    let (id, _) = stored(s, "del-big.ics", &big).await;
+    let etag = etag_of(&c, &id).await;
+    let (err, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "refused");
+    assert!(
+        !call(&c, "get_item", json!({"id": id})).await.0,
+        "still there"
+    );
+}
+
+#[tokio::test]
+async fn different_creates_are_not_collapsed() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let base = json!({"collection_id": work, "summary": "Call", "start": "2027-06-01T09:00"});
+    let a = ok(&c, "create_event", base.clone()).await;
+    let mut other_zone = base.clone();
+    other_zone["time_zone"] = json!("America/New_York");
+    let b = ok(&c, "create_event", other_zone).await;
+    assert_ne!(a["id"], b["id"]);
+    assert_eq!(b["existing"], false);
+    let mut with_rule = base.clone();
+    with_rule["recurrence_rule"] = json!("FREQ=WEEKLY");
+    let r = ok(&c, "create_event", with_rule).await;
+    assert_ne!(a["id"], r["id"]);
+}
+
+#[tokio::test]
+async fn idempotency_key_is_scoped_by_kind() {
+    let (_s, c) = connect().await;
+    // Stalwart's default calendar holds events and tasks.
+    let mixed = collection_id(&c, "Stalwart Calendar (alice@example.com)").await;
+    let e = ok(&c, "create_event", json!({"collection_id": mixed, "summary": "K", "start": "2027-06-02T09:00", "idempotency_key": "same"})).await;
+    let t = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": mixed, "summary": "K", "idempotency_key": "same"}),
+    )
+    .await;
+    assert_ne!(e["id"], t["id"]);
+    assert_eq!(t["kind"], "task");
+}
+
+#[tokio::test]
+async fn delete_rdate_series_needs_whole_series() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let rdate = ics("del-rdate", "Twice")
+        .replace("SUMMARY:Twice", "SUMMARY:Twice\r\nRDATE:20270408T090000Z");
+    let (id, _) = stored(s, "del-rdate.ics", &rdate).await;
+    let etag = etag_of(&c, &id).await;
+    let (_, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
+    assert_eq!(out["reason"], "recurring_series");
+}

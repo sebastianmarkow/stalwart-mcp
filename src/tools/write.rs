@@ -153,8 +153,9 @@ pub fn specs() -> Vec<ToolSpec> {
                 This is permanent: Stalwart keeps no copy, so the result returns the deleted \
                 iCalendar text as the only way to restore it. Pass the etag from your read; a \
                 conflict means it changed since. Refused for items with attendees \
-                (has_attendees) and for recurring items without whole_series: true \
-                (recurring_series).",
+                (has_attendees), for recurring items without whole_series: true \
+                (recurring_series), and for items too large to return \
+                (too_large_to_return).",
             input_schema: schema::<DeleteArgs>(),
             access: Access::Write,
             hints: CHANGE,
@@ -319,16 +320,36 @@ async fn store_new(
     Ok(out)
 }
 
+/// What identifies a create for retries: the explicit key, or the whole
+/// request (keys sorted, nulls dropped), scoped by kind and collection.
+fn create_key(kind: &str, collection_href: &str, explicit: Option<&str>, args: &Value) -> String {
+    if let Some(key) = explicit {
+        return format!("{kind}\n{collection_href}\nkey\n{key}");
+    }
+    let canonical: std::collections::BTreeMap<&String, &Value> = match args {
+        Value::Object(map) => map
+            .iter()
+            .filter(|(k, v)| !v.is_null() && k.as_str() != "collection_id")
+            .collect(),
+        _ => Default::default(),
+    };
+    format!(
+        "{kind}\n{collection_href}\nrequest\n{}",
+        serde_json::to_string(&canonical).unwrap_or_default()
+    )
+}
+
 pub async fn create_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let raw = args.clone();
     let a: CreateEventArgs = parse(args)?;
     let (_, collection) = target(ctx, a.collection_id.as_deref(), Comp::Event).await?;
     let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let key = a.idempotency_key.clone().unwrap_or_else(|| {
-        format!(
-            "event\n{}\n{}\n{}\n{:?}\n{:?}",
-            collection.href, a.summary, a.start, a.end, a.duration_minutes
-        )
-    });
+    let key = create_key(
+        "event",
+        &collection.href,
+        a.idempotency_key.as_deref(),
+        &raw,
+    );
     let input = EventInput {
         summary: Some(a.summary),
         start: Some(a.start),
@@ -346,15 +367,11 @@ pub async fn create_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
 }
 
 pub async fn create_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let raw = args.clone();
     let a: CreateTaskArgs = parse(args)?;
     let (_, collection) = target(ctx, a.collection_id.as_deref(), Comp::Task).await?;
     let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let key = a.idempotency_key.clone().unwrap_or_else(|| {
-        format!(
-            "task\n{}\n{}\n{:?}\n{:?}",
-            collection.href, a.summary, a.due, a.start
-        )
-    });
+    let key = create_key("task", &collection.href, a.idempotency_key.as_deref(), &raw);
     let input = TaskInput {
         summary: Some(a.summary),
         due: a.due,
@@ -462,14 +479,22 @@ pub async fn delete_item(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
             "this item has attendees; delete it in a calendar app so they are told about it",
         ));
     }
-    let recurring = cal
-        .components
-        .iter()
-        .any(|c| c.has_property(&calcard::icalendar::ICalendarProperty::Rrule));
+    let recurring = cal.components.iter().any(|c| {
+        c.has_property(&calcard::icalendar::ICalendarProperty::Rrule)
+            || c.has_property(&calcard::icalendar::ICalendarProperty::Rdate)
+    });
     if recurring && !a.whole_series {
         return Err(ToolError::refused(
             "recurring_series",
             "this is a recurring item: deleting it removes every occurrence; set whole_series: true to do that",
+        ));
+    }
+    // The deleted text is the only undo; refuse before deleting if it could
+    // not be returned.
+    if current.ical.len() > super::RESULT_BUDGET_CHARS {
+        return Err(ToolError::refused(
+            "too_large_to_return",
+            "this item is too large to return its text as an undo; delete it in a calendar app",
         ));
     }
     dav.delete(&href, &normalised_etag(&current.etag)).await?;
