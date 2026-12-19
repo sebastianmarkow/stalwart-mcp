@@ -382,7 +382,8 @@ mod tests {
     #[test]
     fn plain_part_is_kept() {
         let b = body(&[plain("Hello,\r\n\r\n  indented <not a tag>\r\n")], 1000);
-        assert_eq!(b.text, "Hello,\r\n\r\n  indented <not a tag>\r\n");
+        // As it is, but for the carriage returns (and other controls).
+        assert_eq!(b.text, "Hello,\n\n  indented <not a tag>\n");
         assert_eq!(b.source, "plain");
         assert!(!b.truncated);
     }
