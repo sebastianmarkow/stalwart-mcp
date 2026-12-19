@@ -381,6 +381,10 @@ On top of the read set [T]:
   `DKIM-Signature` headers (Ed25519 and RSA, selectors Stalwart made itself)
   on top of the draft's headers, and no `Authentication-Results` header [O].
   Delivery to other servers is not tested.
+- `x:AppPassword/set` was once answered with the method error
+  `serverUnavailable` while other requests wrote to the same account [O];
+  cause not established. The tests create their app passwords before any
+  other traffic.
 - `update_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
   leaves other keywords alone; replacing `mailboxIds` moves a message, also
   into a mailbox created a moment ago and into and out of Trash.
