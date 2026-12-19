@@ -45,8 +45,12 @@ Mail is off unless a key says otherwise (`mail = "none"` by default).
   a configured recipient allowlist, an existing draft, and stays under a daily
   cap. Each send writes one audit log line (no addresses or subjects).
 - **Logs** never contain keys, passwords, or mail content.
-- **Size:** results stay under about 100,000 characters (claude.ai accepts
-  about 150,000 per tool result).
+- **Limits per key:** by default a key may make 120 calls a minute (more get
+  HTTP 429) and 50 deletes a day (more are refused with
+  `delete_limit_reached`); set `limits` in the config.
+- **Size:** results stay under about 100,000 characters. claude.ai accepts
+  about 150,000 per tool result; Claude Code saves results over 50,000
+  characters to a file that Claude reads when it needs them.
 
 ## Quick start
 
@@ -129,16 +133,48 @@ mcp.example.com {
 }
 ```
 
-Rate limiting and IP filtering belong in the proxy. `GET /healthz` answers
+Limiting failed key attempts and filtering by IP address belong in the proxy;
+the server itself limits calls and deletes per key. `GET /healthz` answers
 `ok` without a key.
 
 ### 5. Connect claude.ai
 
 claude.ai connects from Anthropic's cloud, so the URL must be reachable over
 public HTTPS on port 443. Add a custom connector with the URL
-`https://mcp.example.com/mcp`, choose the API key sign-in, and send the key in
-the `Authorization` (or `X-Api-Key`) header. Set the write tools, and above all
-`send_draft`, to ask before each use.
+`https://mcp.example.com/mcp`. If the dialog offers an **API key** sign-in,
+choose it, enter the key and send it as `Authorization`; otherwise choose
+**No sign-in** and add the key under **Request headers** as `authorization`,
+`x-api-key` or `x-auth-token`. claude.ai sends the value exactly as entered;
+the server accepts the bare key or `Bearer <key>`. Set the write tools, and
+above all `send_draft`, to ask before each use.
+
+### 6. Connect Claude Code
+
+```sh
+claude mcp add --transport http stalwart https://mcp.example.com/mcp \
+  --header "Authorization: Bearer $STALWART_MCP_KEY"
+```
+
+## Using it safely
+
+Tool results contain text other people wrote: mail, invitations, shared
+calendars. The server marks it as untrusted, leaves out text a reader cannot
+see (hidden HTML, invisible characters) and skips Junk unless asked, but no
+filter reliably stops an instruction hidden in a message. What protects you
+is what each key can do:
+
+- Give each use its own key with the lowest levels it needs. An agent that
+  reads mail should not also hold `send`.
+- Send from a separate `send` key in a separate chat (in claude.ai, a second
+  connector). That key sees only drafts, never incoming mail.
+- Keep the write tools, and above all `send_draft`, on "ask before each use",
+  and read what you approve.
+- Do not give an agent that reads mail web browsing or web fetch tools in the
+  same chat: a fetched URL can carry your data out.
+- Keep `send_allowed_recipients` short; avoid `"*"`.
+- `provenance.sender_authentication` (SPF, DKIM, DMARC) is read only from the
+  `Authentication-Results` header your own Stalwart wrote. It is a hint about
+  the sender, not about whether the content is safe.
 
 ## Operations
 
@@ -168,6 +204,10 @@ the `Authorization` (or `X-Api-Key`) header. Set the write tools, and above all
   any email; the server uses it only on drafts.
 - Mail bodies are plain text (HTML converted); no attachments in drafts, no
   forwarding.
+- **Apple Reminders:** on a CalDAV account such as Stalwart, Reminders on
+  iPhone and Mac has no subtasks, tags, smart lists or list groups; Apple
+  offers those only for iCloud reminders. Title, notes, due date and
+  completion are standard CalDAV fields; the tools read and write all four.
 
 Stalwart behaviour this relies on, with what was verified how:
 [docs/stalwart-notes.md](docs/stalwart-notes.md).
