@@ -94,7 +94,11 @@ above left open.
   submission and given back only when Stalwart rejects the submission; a
   timeout or transport error keeps it counted.
 - **Input bounds.** At most 50 recipients in `to`, `cc` and `bcc` together;
-  subject at most 1,000 characters; body at most 100,000 characters.
+  subject at most 1,000 characters; names at most 64; body at most 30,000
+  characters (amended after review: the most `get_email` can always return in
+  full, so a reviewer sees all of it; `send_draft` refuses any draft it could
+  not show in full, `too_large_to_review`). Characters a reader cannot see are
+  refused in drafts and before sending (`hidden_characters`).
   Addresses need exactly one `@`, no white space, at most 254 characters.
   Control characters are refused in addresses, names and the subject, and in
   the body except line feed and tab (`invalid_argument`).
