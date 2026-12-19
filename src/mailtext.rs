@@ -68,6 +68,20 @@ const NEVER_RENDERED: [&str; 8] = [
 /// on the side of hiding.)
 const OPAQUE: [&str; 6] = ["table", "object", "marquee", "select", "svg", "math"];
 
+/// The SVG elements that draw their text.
+const SVG_TEXT: [&str; 3] = ["text", "tspan", "textpath"];
+
+/// Where in an SVG the reader is. Of the text inside an `svg` a browser
+/// draws only what stands in a text element; in a `foreignObject` HTML
+/// starts again.
+#[derive(Clone, Copy, PartialEq)]
+enum Svg {
+    /// In `svg`, outside a text element: text here is not drawn.
+    Root,
+    Text,
+    ForeignObject,
+}
+
 /// Elements with content that is not HTML, where `<![CDATA[ … ]]>` is text.
 const FOREIGN: [&str; 2] = ["svg", "math"];
 
@@ -83,6 +97,8 @@ struct Tag<'a> {
     hidden: bool,
     /// The `open` attribute (a `dialog` with it is rendered).
     open: bool,
+    /// Written `<name … />`: in SVG that is the whole element.
+    self_closing: bool,
 }
 
 enum Token<'a> {
@@ -173,7 +189,12 @@ impl<'a> Reader<'a> {
                 self.at += 1;
                 let name = self.name();
                 match self.attributes() {
-                    Some((hidden, open)) => Some(Token::Start(Tag { name, hidden, open })),
+                    Some((hidden, open, self_closing)) => Some(Token::Start(Tag {
+                        name,
+                        hidden,
+                        open,
+                        self_closing,
+                    })),
                     // A start tag that never ends is no tag; the rest is gone.
                     None => Some(Token::Nothing),
                 }
@@ -198,13 +219,16 @@ impl<'a> Reader<'a> {
 
     /// Reads the attributes of a tag to its closing `>`, quoted values as a
     /// browser reads them: whether the element is hidden, and whether it has
-    /// `open`. None when the input ends inside the tag.
-    fn attributes(&mut self) -> Option<(bool, bool)> {
+    /// `open`, and whether the tag ends in `/>`. None when the input ends
+    /// inside the tag.
+    fn attributes(&mut self) -> Option<(bool, bool, bool)> {
         let b = self.html.as_bytes();
         let mut i = self.at;
         let (mut hidden, mut open, mut styled) = (false, false, false);
         let result = loop {
+            let mut slash = false;
             while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+                slash = b[i] == b'/';
                 i += 1;
             }
             if i >= b.len() {
@@ -212,7 +236,7 @@ impl<'a> Reader<'a> {
             }
             if b[i] == b'>' {
                 i += 1;
-                break Some((hidden, open));
+                break Some((hidden, open, slash));
             }
             // An attribute name may start with `=`.
             let name_start = i;
@@ -306,6 +330,14 @@ fn visible_html(html: &str) -> String {
     // with how many of its name are open. While there are any, only the
     // innermost one's end tag counts.
     let mut opaque: Vec<(&str, usize)> = Vec::new();
+    // The SVG elements that are open, innermost last (see `Svg`). An HTML
+    // tag inside an `svg` ends it in a browser; here the `svg` goes on to
+    // its end tag, which errs on the side of leaving text out.
+    let mut svg: Vec<Svg> = Vec::new();
+    // How many of each kind are open, so an end tag for a kind that is not
+    // open costs nothing.
+    let mut svg_open = [0usize; 3];
+    let drawn = |svg: &[Svg]| svg.last() != Some(&Svg::Root);
     let mut reader = Reader {
         html,
         at: 0,
@@ -321,7 +353,7 @@ fn visible_html(html: &str) -> String {
         match token {
             Token::Nothing => {}
             Token::Text(text) => {
-                if skipping.is_none() {
+                if skipping.is_none() && drawn(&svg) {
                     out.push_str(&text.replace('<', "&lt;"));
                 }
             }
@@ -337,7 +369,7 @@ fn visible_html(html: &str) -> String {
                     reader.raw(name);
                 } else if one_of(&RAW_SHOWN, name) {
                     let content = reader.raw(name);
-                    if skipping.is_none() && !tag.hidden {
+                    if skipping.is_none() && !tag.hidden && drawn(&svg) {
                         // `xmp` shows its text as written; in a `textarea`
                         // entities still count.
                         let content = if name.eq_ignore_ascii_case("xmp") {
@@ -351,7 +383,7 @@ fn visible_html(html: &str) -> String {
                     // Everything after it is text.
                     let content = reader.rest();
                     reader.at = html.len();
-                    if skipping.is_none() && !tag.hidden {
+                    if skipping.is_none() && !tag.hidden && drawn(&svg) {
                         out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
                     }
                 } else if let Some((skipped, depth)) = &mut skipping {
@@ -381,6 +413,23 @@ fn visible_html(html: &str) -> String {
                 {
                     skipping = Some((name, 1));
                 } else {
+                    if !tag.self_closing {
+                        let opens = if name.eq_ignore_ascii_case("svg") {
+                            Some(Svg::Root)
+                        } else if svg.is_empty() {
+                            None
+                        } else if one_of(&SVG_TEXT, name) {
+                            Some(Svg::Text)
+                        } else if name.eq_ignore_ascii_case("foreignobject") {
+                            Some(Svg::ForeignObject)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = opens {
+                            svg.push(kind);
+                            svg_open[kind as usize] += 1;
+                        }
+                    }
                     out.push_str("<x>");
                 }
             }
@@ -401,14 +450,38 @@ fn visible_html(html: &str) -> String {
                         }
                     }
                 }
-                None => out.push_str(if name.eq_ignore_ascii_case("p") {
-                    "</p>"
-                } else if name.eq_ignore_ascii_case("br") {
-                    // `</br>` is read as `<br>`.
-                    "<br>"
-                } else {
-                    "<x>"
-                }),
+                None => {
+                    // An end tag closes the innermost element of its kind,
+                    // with what is open inside it.
+                    let closes = if name.eq_ignore_ascii_case("svg") {
+                        Some(Svg::Root)
+                    } else if one_of(&SVG_TEXT, name) {
+                        Some(Svg::Text)
+                    } else if name.eq_ignore_ascii_case("foreignobject") {
+                        Some(Svg::ForeignObject)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = closes
+                        && svg_open[kind as usize] > 0
+                    {
+                        // Everything looked at here is closed with it.
+                        while let Some(open) = svg.pop() {
+                            svg_open[open as usize] -= 1;
+                            if open == kind {
+                                break;
+                            }
+                        }
+                    }
+                    out.push_str(if name.eq_ignore_ascii_case("p") {
+                        "</p>"
+                    } else if name.eq_ignore_ascii_case("br") {
+                        // `</br>` is read as `<br>`.
+                        "<br>"
+                    } else {
+                        "<x>"
+                    });
+                }
             },
         }
     }
@@ -1204,6 +1277,27 @@ mod tests {
                 "upper case table",
                 "<p>ok</p><DIV HIDDEN><TABLE></DIV>SECRET",
             ),
+            // In an SVG only text elements draw text.
+            ("bare text in svg", "<svg>SECRET</svg>ok"),
+            ("text in a group", "<p>ok</p><svg><g>SECRET</g></svg>"),
+            (
+                "after a text element",
+                "<p>ok</p><svg><text>a</text>SECRET</svg>",
+            ),
+            ("svg never closed", "<p>ok</p><svg><g>SECRET"),
+            (
+                "svg in foreignObject",
+                "<p>ok</p><svg><foreignObject><svg>SECRET</svg></foreignObject></svg>",
+            ),
+            (
+                "after foreignObject",
+                "<p>ok</p><svg><foreignObject><p>x</p></foreignObject>SECRET</svg>",
+            ),
+            (
+                "textarea in svg",
+                "<p>ok</p><svg><textarea>SECRET</textarea></svg>",
+            ),
+            ("upper case svg", "<p>ok</p><SVG><G>SECRET</G></SVG>"),
             // In SVG and MathML a CDATA section is text.
             (
                 "cdata in svg",
@@ -1335,6 +1429,42 @@ mod tests {
                 "shown",
             ),
             ("misnested end", "<b hidden><i>x</b>shown</i>", "shown"),
+            // What an SVG draws as text, and HTML inside it.
+            ("svg text", "<svg><text>Hello</text></svg>", "Hello"),
+            (
+                "svg tspan",
+                "<svg><text>a<tspan>b</tspan>c</text></svg>",
+                "abc",
+            ),
+            (
+                "svg textPath",
+                "<svg><text><textPath href=\"#p\">shown</textPath></text></svg>",
+                "shown",
+            ),
+            ("upper case", "<SVG><TEXT>shown</TEXT></SVG>", "shown"),
+            (
+                "foreignObject",
+                "<svg><foreignObject><p>shown</p></foreignObject></svg>",
+                "shown",
+            ),
+            (
+                "text in svg in foreignObject",
+                "<svg><foreignObject><svg><text>shown</text></svg>too</foreignObject></svg>",
+                "showntoo",
+            ),
+            ("after an svg", "<svg><g></g></svg>shown", "shown"),
+            ("after a self-closed svg", "<svg/>shown", "shown"),
+            (
+                "self-closed text element",
+                "<svg><text/>x</svg>shown",
+                "shown",
+            ),
+            (
+                "self-closed shapes",
+                "<svg><path d=\"M0 0\"/><text>shown</text><circle/></svg>",
+                "shown",
+            ),
+            ("math", "<math><mi>x</mi><mo>+</mo><mn>1</mn></math>", "x+1"),
             (
                 "a real comment holding a declaration",
                 "<div style=\"color:red/*;display:none*/\">shown</div>",
@@ -1416,6 +1546,27 @@ mod tests {
             ),
         ] {
             assert_eq!(text_of(page), expected, "{case}");
+        }
+    }
+
+    /// Many open SVGs, then end tags of a kind that is not open: each end
+    /// tag must not look through all of them.
+    #[test]
+    fn deep_svg_is_read_in_bounded_time() {
+        for ends in ["</text>", "</foreignObject>", "<text></text></tspan>"] {
+            let page = format!(
+                "{}{}",
+                "<svg>".repeat(100_000),
+                ends.repeat(500_000 / ends.len())
+            );
+            let started = std::time::Instant::now();
+            let b = body(&[html(&page)], 1000);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{ends:?} took {took:?}"
+            );
+            assert_eq!(b.text, "");
         }
     }
 
@@ -1507,6 +1658,12 @@ mod tests {
             "<p style=\"calc(calc(calc(\">",
             "<table>",
             "<table><svg><select>",
+            "<svg>",
+            "<svg>x",
+            "<svg><text>x",
+            "<svg><foreignObject>x",
+            "</svg></text></foreignObject>",
+            "<svg/>",
             "</table>",
             "<svg><![CDATA[",
             "<![CDATA[",
