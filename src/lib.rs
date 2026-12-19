@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod ical;
+pub mod ical_write;
 pub mod ids;
 pub mod keys;
 pub mod mcp;
