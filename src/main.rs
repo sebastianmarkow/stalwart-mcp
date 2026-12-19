@@ -24,9 +24,18 @@ enum Command {
         /// Name of the client, e.g. claude-ai.
         #[arg(long)]
         name: String,
-        /// What the key may do: read (read tools only) or write (all tools).
+        /// Shorthand for the same level on both sides, calendar and tasks:
+        /// read or write. --calendar and --tasks override it for their side.
         #[arg(long, value_enum)]
-        access: stalwart_mcp::config::Access,
+        access: Option<stalwart_mcp::config::Access>,
+        /// What the key may do with events: none, read or write. Default:
+        /// the --access level, or none.
+        #[arg(long, value_enum)]
+        calendar: Option<stalwart_mcp::config::Level>,
+        /// What the key may do with tasks: none, read or write. Default:
+        /// the --access level, or none.
+        #[arg(long, value_enum)]
+        tasks: Option<stalwart_mcp::config::Level>,
         /// What the key may do with mail: none, read, write (read, drafts,
         /// organise) or send (drafts only: read, delete, send). Default: none.
         #[arg(long, value_enum)]
@@ -36,13 +45,32 @@ enum Command {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Keygen { name, access, mail } => {
+        Command::Keygen {
+            name,
+            access,
+            calendar,
+            tasks,
+            mail,
+        } => {
+            use stalwart_mcp::config::{Level, grants_nothing, resolve_levels};
+            let (calendar, tasks) = resolve_levels(access, calendar, tasks);
+            if grants_nothing(calendar, tasks, mail.unwrap_or_default()) {
+                eprintln!(
+                    "stalwart-mcp: this key grants nothing: \
+                     give it --access, --calendar, --tasks or --mail"
+                );
+                return ExitCode::FAILURE;
+            }
             let (key, hex) = stalwart_mcp::keys::generate();
             println!("Key for {name} (shown once; give it to the client):\n\n  {key}\n");
             println!(
-                "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\"\naccess = \"{}\"",
-                access.as_str()
+                "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\""
             );
+            for (side, level) in [("calendar", calendar), ("tasks", tasks)] {
+                if level != Level::None {
+                    println!("{side} = \"{}\"", level.as_str());
+                }
+            }
             if let Some(mail) = mail {
                 println!("mail = \"{}\"", mail.as_str());
             }

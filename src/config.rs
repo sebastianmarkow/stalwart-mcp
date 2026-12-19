@@ -47,12 +47,63 @@ pub struct StalwartConfig {
     pub password: Secret,
 }
 
-/// What a client's key may do: read tools only, or every tool.
+/// The shorthand `access` of a key: this level for the calendar and for
+/// tasks, unless the key names a level for that side itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     Read,
     Write,
+}
+
+/// What a client's key may do with one side, the calendar (events) or the
+/// tasks: nothing, read, or read and write. Ordered: a higher level
+/// includes the lower ones.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::None => "none",
+            Level::Read => "read",
+            Level::Write => "write",
+        }
+    }
+}
+
+impl From<Access> for Level {
+    fn from(access: Access) -> Level {
+        match access {
+            Access::Read => Level::Read,
+            Access::Write => Level::Write,
+        }
+    }
+}
+
+/// The calendar and tasks levels of a key: a level named for a side
+/// counts; without one the shorthand `access` does; without either the
+/// side is `none`.
+pub fn resolve_levels(
+    access: Option<Access>,
+    calendar: Option<Level>,
+    tasks: Option<Level>,
+) -> (Level, Level) {
+    let shorthand = access.map_or(Level::None, Level::from);
+    (calendar.unwrap_or(shorthand), tasks.unwrap_or(shorthand))
+}
+
+/// Whether a key with these levels may do nothing at all.
+pub fn grants_nothing(calendar: Level, tasks: Level, mail: MailAccess) -> bool {
+    calendar == Level::None && tasks == Level::None && mail == MailAccess::None
 }
 
 impl Access {
@@ -96,7 +147,10 @@ impl MailAccess {
 pub struct KeyConfig {
     pub name: String,
     pub sha256: [u8; 32],
-    pub access: Access,
+    /// Level for events.
+    pub calendar: Level,
+    /// Level for tasks.
+    pub tasks: Level,
     pub mail: MailAccess,
 }
 
@@ -269,7 +323,9 @@ struct RawStalwart {
 struct RawKey {
     name: String,
     sha256: String,
-    access: Access,
+    access: Option<Access>,
+    calendar: Option<Level>,
+    tasks: Option<Level>,
     #[serde(default)]
     mail: MailAccess,
 }
@@ -391,10 +447,18 @@ impl Config {
                 return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
             }
             let sha256 = parse_hash(&k.name, &k.sha256)?;
+            let (calendar, tasks) = resolve_levels(k.access, k.calendar, k.tasks);
+            if grants_nothing(calendar, tasks, k.mail) {
+                return Err(invalid(format!(
+                    "key \"{}\" grants nothing: set access, calendar, tasks or mail",
+                    k.name
+                )));
+            }
             keys.push(KeyConfig {
                 name: k.name,
                 sha256,
-                access: k.access,
+                calendar,
+                tasks,
                 mail: k.mail,
             });
         }
@@ -698,24 +762,117 @@ mod tests {
         assert!(load(&unknown).is_err());
     }
 
-    #[test]
-    fn rejects_key_without_access() {
-        let keys = format!("[[keys]]\nname = \"c\"\nsha256 = \"{HASH}\"\n");
-        let err = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap_err();
-        assert!(err.to_string().contains("access"), "{err}");
+    fn bare_key(levels: &str) -> String {
+        base(
+            "https://mail.example.com",
+            "",
+            &format!("[[keys]]\nname = \"c\"\nsha256 = \"{HASH}\"\n{levels}\n"),
+            "UTC",
+        )
+    }
+
+    fn levels_of(levels: &str) -> (Level, Level, MailAccess) {
+        let cfg = load(&bare_key(levels)).unwrap_or_else(|e| panic!("{levels:?}: {e}"));
+        (cfg.keys[0].calendar, cfg.keys[0].tasks, cfg.keys[0].mail)
     }
 
     #[test]
-    fn parses_read_and_write_access() {
-        let keys = format!(
-            "[[keys]]\nname = \"r\"\nsha256 = \"{HASH}\"\naccess = \"read\"\n{}",
-            key("w")
+    fn access_sets_both_sides() {
+        assert_eq!(
+            levels_of("access = \"read\""),
+            (Level::Read, Level::Read, MailAccess::None)
         );
-        let cfg = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap();
-        assert_eq!(cfg.keys[0].access, Access::Read);
-        assert_eq!(cfg.keys[1].access, Access::Write);
-        let bad = format!("[[keys]]\nname = \"x\"\nsha256 = \"{HASH}\"\naccess = \"admin\"\n");
-        assert!(load(&base("https://mail.example.com", "", &bad, "UTC")).is_err());
+        assert_eq!(
+            levels_of("access = \"write\""),
+            (Level::Write, Level::Write, MailAccess::None)
+        );
+    }
+
+    #[test]
+    fn explicit_level_overrides_access() {
+        assert_eq!(
+            levels_of("access = \"write\"\ntasks = \"read\""),
+            (Level::Write, Level::Read, MailAccess::None)
+        );
+        assert_eq!(
+            levels_of("access = \"read\"\ncalendar = \"write\""),
+            (Level::Write, Level::Read, MailAccess::None)
+        );
+        // An explicit "none" takes a side away from the shorthand.
+        assert_eq!(
+            levels_of("access = \"write\"\ncalendar = \"none\""),
+            (Level::None, Level::Write, MailAccess::None)
+        );
+    }
+
+    #[test]
+    fn absent_levels_are_none_without_access() {
+        assert_eq!(
+            levels_of("tasks = \"write\""),
+            (Level::None, Level::Write, MailAccess::None)
+        );
+        assert_eq!(
+            levels_of("calendar = \"read\""),
+            (Level::Read, Level::None, MailAccess::None)
+        );
+    }
+
+    #[test]
+    fn key_granting_nothing_is_an_error() {
+        for levels in [
+            "",
+            "mail = \"none\"",
+            "calendar = \"none\"\ntasks = \"none\"",
+            "calendar = \"none\"\ntasks = \"none\"\nmail = \"none\"",
+            // The shorthand, taken away again on both sides.
+            "access = \"write\"\ncalendar = \"none\"\ntasks = \"none\"",
+        ] {
+            let err = load(&bare_key(levels)).expect_err(levels).to_string();
+            assert!(
+                err.contains("key \"c\" grants nothing"),
+                "{levels:?}: {err}"
+            );
+            // What to set is named, the shorthand included.
+            assert!(err.contains("access"), "{levels:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn mail_only_key_is_accepted() {
+        for mail in [MailAccess::Read, MailAccess::Write, MailAccess::Send] {
+            assert_eq!(
+                levels_of(&format!("mail = \"{}\"", mail.as_str())),
+                (Level::None, Level::None, mail)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_level_is_rejected() {
+        for levels in [
+            "access = \"admin\"",
+            "tasks = \"admin\"",
+            "calendar = \"admin\"",
+            // Mail's "send" is no calendar or tasks level.
+            "tasks = \"send\"",
+            "access = \"none\"",
+            "access = \"read\"\ntasks = \"Write\"",
+        ] {
+            assert!(load(&bare_key(levels)).is_err(), "{levels:?}");
+        }
+    }
+
+    #[test]
+    fn levels_are_ordered_none_read_write() {
+        assert!(Level::None < Level::Read && Level::Read < Level::Write);
+        assert_eq!(Level::default(), Level::None);
+        for (level, text) in [
+            (Level::None, "none"),
+            (Level::Read, "read"),
+            (Level::Write, "write"),
+        ] {
+            assert_eq!(level.as_str(), text);
+        }
     }
 
     fn key_with(extra: &str) -> String {

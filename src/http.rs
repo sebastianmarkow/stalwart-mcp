@@ -9,13 +9,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 
-use crate::config::{Access, Config, KeyConfig, MailAccess};
+use crate::config::{Config, KeyConfig, Level, MailAccess};
 
 /// The client whose key authenticated the request.
 #[derive(Clone, Debug)]
 pub struct Client {
     pub name: String,
-    pub access: Access,
+    pub calendar: Level,
+    pub tasks: Level,
     pub mail: MailAccess,
 }
 
@@ -175,7 +176,8 @@ async fn authenticate(State(gate): State<Arc<Gate>>, mut req: Request, next: Nex
             tracing::info!(client = key.name, method = %req.method(), "request");
             req.extensions_mut().insert(Client {
                 name: key.name.clone(),
-                access: key.access,
+                calendar: key.calendar,
+                tasks: key.tasks,
                 mail: key.mail,
             });
             next.run(req).await

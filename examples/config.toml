@@ -58,18 +58,37 @@ password_file = "stalwart-app-password"
 
 # One entry per client. Generate with:
 #   stalwart-mcp keygen --name <name> --access <read|write>
-# "read" keys see and call only the read tools; "write" keys see all tools.
+# A key has a level for each side: calendar (events) and tasks, each "none",
+# "read" or "write". "read" sees and calls only the read tools of that side,
+# "write" all of them; a side left out is "none". access = "read"|"write" is
+# the shorthand for that level on both sides; a calendar or tasks line next
+# to it overrides it for that side. A key has to grant something.
 [[keys]]
 name = "claude-ai"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 access = "write"
 
+# A key for an agent that manages task lists and sees no events:
+#   stalwart-mcp keygen --name <name> --tasks write
+# [[keys]]
+# name = "task-agent"
+# sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+# tasks = "write"
+
+# The other way round, with the tasks readable:
+# [[keys]]
+# name = "planner"
+# sha256 = "3333333333333333333333333333333333333333333333333333333333333333"
+# calendar = "write"
+# tasks = "read"
+
 # A key that may also read mail (list_mailboxes, search_emails, get_email,
 # get_thread). Mail is off unless a key names a mail level, and the app
 # password needs the mail permissions for the highest level any key has
-# (docs/stalwart-notes.md). Give mail to a key of its own, and think twice
-# before combining it with access = "write": mail is written by strangers.
-#   stalwart-mcp keygen --name <name> --access read --mail read
+# (docs/stalwart-notes.md). Give mail to a key of its own (a key needs no
+# calendar or tasks level), and think twice before combining it with
+# access = "write": mail is written by strangers.
+#   stalwart-mcp keygen --name <name> --mail read
 #
 # mail = "write" adds create_draft, delete_draft and update_email (mark,
 # flag, move, trash) to the read tools.
@@ -82,5 +101,4 @@ access = "write"
 # [[keys]]
 # name = "mail-reader"
 # sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
-# access = "read"
 # mail = "read"

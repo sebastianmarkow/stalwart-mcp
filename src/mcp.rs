@@ -13,7 +13,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 
-use crate::config::{Access, Config, MailAccess};
+use crate::config::{Access, Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
@@ -41,6 +41,16 @@ pub const BODY_LIMIT: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct McpHandler {
     ctx: Arc<Ctx>,
+}
+
+/// Until the tools name the side they need: the level a key has on both
+/// sides. A key that lacks a side gets no tool at all.
+fn both_sides(c: &Client) -> Option<Access> {
+    match c.calendar.min(c.tasks) {
+        Level::None => None,
+        Level::Read => Some(Access::Read),
+        Level::Write => Some(Access::Write),
+    }
 }
 
 fn client(context: &RequestContext<RoleServer>) -> Option<Client> {
@@ -73,9 +83,11 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let (access, mail) =
-            client(&context).map_or((Access::Read, MailAccess::None), |c| (c.access, c.mail));
-        let tools: Vec<Tool> = tools::visible(tools::specs(), access, mail)
+        let known = client(&context);
+        let access = known.as_ref().map_or(Some(Access::Read), both_sides);
+        let mail = known.map_or(MailAccess::None, |c| c.mail);
+        let specs = access.map_or_else(Vec::new, |a| tools::visible(tools::specs(), a, mail));
+        let tools: Vec<Tool> = specs
             .into_iter()
             .map(|t| {
                 let mut hints = ToolAnnotations::new();
@@ -97,14 +109,16 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let (name, access, mail) = client(&context)
-            .map_or((String::new(), Access::Read, MailAccess::None), |c| {
-                (c.name, c.access, c.mail)
-            });
+        let known = client(&context);
+        let access = known.as_ref().map_or(Some(Access::Read), both_sides);
+        let (name, mail) = known.map_or((String::new(), MailAccess::None), |c| (c.name, c.mail));
         // A known tool the key may not use is refused without running it.
         let specs = tools::specs();
         let spec = specs.iter().find(|t| t.name == request.name);
-        let refused = spec.and_then(|t| tools::refusal(t, access, mail));
+        let refused = spec.and_then(|t| match access {
+            Some(a) => tools::refusal(t, a, mail),
+            None => Some(ToolError::ReadOnlyKey),
+        });
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
