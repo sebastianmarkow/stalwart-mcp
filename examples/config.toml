@@ -40,9 +40,10 @@ password_file = "stalwart-app-password"
 # headers that carry this name; headers with any other name arrive with the
 # mail and can be forged. Set it to the name your Stalwart writes into that
 # header (look at a message received from outside). Without it, nothing is
-# reported. Before you set it, read "Where a message comes from" in
-# docs/stalwart-notes.md: with other local accounts on the server, or with
-# imported mail, such a header can be forged.
+# reported. Set it only on a server with no other accounts and no imported
+# mail: a local account, or an import, can place a message with such a
+# header of its own making ("Where a message comes from" in
+# docs/stalwart-notes.md).
 #
 # send_draft sends nothing until send_allowed_recipients is set: exact
 # addresses, "*@domain" (that domain, not its subdomains), or "*" for anyone,

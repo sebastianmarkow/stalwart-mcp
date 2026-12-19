@@ -389,15 +389,16 @@ always false; `mailbox_role`; and `sender_authentication`.
   header arrived with the message and can be forged (RFC 8601).
 - **Null for a message without any `Received` header** [T]: it did not come
   in over SMTP from outside.
-- **It can still be forged** [R]: an account on the same server submitted a
-  message (port 465, authenticated) carrying an `Authentication-Results`
-  header with the server's authserv-id; Stalwart added neither its own
-  header nor a `Received` one, and the forged results were shown. The
-  `Received` rule above covers exactly that case; a forger who adds a
-  `Received` line of their own passes it. `Email/import`, IMAP `APPEND` and
-  migrated archives keep whatever headers the message has, too. So on a
-  server with other local accounts, or with imported mail, treat
-  `sender_authentication` as forgeable. A trusted Sieve script that removes
+- **It can still be forged, and stalwart-mcp cannot close that** [R]: an
+  account on the same server submitted a message (port 465, authenticated)
+  carrying an `Authentication-Results` header with the server's authserv-id;
+  Stalwart added neither its own header nor a `Received` one, and the
+  forged results were shown. The `Received` rule above stops only the
+  forger who forgets that line: with a `Received` line of their own the
+  message is believed (re-probed). `Email/import`, IMAP `APPEND` and
+  migrated archives keep whatever headers a message has, too. **So set
+  `mail.authserv_id` only on a server with no other accounts and no
+  imported mail.** A trusted Sieve script that removes
   `Authentication-Results` on authenticated sessions (`deleteheader`) closes
   the local-submission path; stalwart-mcp does not install one.
 - What is reported [T]:
@@ -405,7 +406,8 @@ always false; `mailbox_role`; and `sender_authentication`.
     says the From domain is authentic. Stated twice in one header, it is
     not believed.
   - `spf`: the statement with `smtp.mailfrom`, with its `domain`. Stalwart
-    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…` [R]; the HELO
+    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…`, and quotes
+    a sender with unusual characters (`smtp.mailfrom="a=b@…"`) [R]; the HELO
     statement is used only when there is no envelope sender (`identity`
     says which). An SPF pass is for that domain, which an attacker chooses.
   - `dkim`: up to ten signatures, each `result` with the signing `domain`
@@ -473,6 +475,16 @@ On top of the read set [T]:
 - **Finding a request's earlier draft** [T]: stalwart-mcp reads `messageId`
   of the newest 500 drafts and compares here. It does not search by header:
   text search lags behind a new message (see "Reading").
+- **The key of the draft Message-IDs** is SHA-256 over a fixed label and the
+  app password. An offline guess of a request (to test for a Bcc, say) then
+  needs the app password; Stalwart generates those secrets randomly [O], so
+  that is as hard as guessing the password. A password chosen by a person
+  would make the ids guessable.
+- Messages can carry `Message-ID` headers of any size: 520 ids of about 900
+  characters in one folded header are stored as 520 `messageId` values, and
+  about 75 such messages in one answer exceed 32 MiB [R]. `create_draft`
+  reads the ids with the same ask-again split as message headers [T,
+  against a stand-in].
 - **`Email/query` cannot find a message by its `Message-ID`** [O]: the
   filter `{"header": ["Message-ID", <id>]}` (with or without angle brackets,
   or with the header name alone) and `{"text": <id>}` answer with an empty

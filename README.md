@@ -212,13 +212,15 @@ is what each key can do:
   such header of a message that has a `Received` header. Only
   `dmarc.result: "pass"` says the From domain is authentic; an SPF or DKIM
   pass is for the domain named next to it, which can be the attacker's own.
-  **It can be forged** on a server with other local accounts (a local user
-  can submit a message carrying such a header; Stalwart adds none of its own
-  to local submissions) and for imported mail (imports keep their headers).
-  A trusted Sieve script that removes `Authentication-Results` on
-  authenticated sessions (`deleteheader`) closes the first; stalwart-mcp
-  does not set that up. It is a hint about the sender, never about whether
-  the content is safe.
+  **Set `mail.authserv_id` only on a server with no other accounts and no
+  imported mail.** A local account can submit a message that carries a
+  `Received` line and an `Authentication-Results` header of its own making;
+  Stalwart adds neither to local submissions, and the forged results are
+  shown. Imported mail keeps the headers it came with. stalwart-mcp cannot
+  tell such a message from one that came in from outside. A trusted Sieve
+  script that removes `Authentication-Results` on authenticated sessions
+  (`deleteheader`) closes the local path; stalwart-mcp does not set that up.
+  It is a hint about the sender, never about whether the content is safe.
 
 ## Operations
 
@@ -262,6 +264,15 @@ is what each key can do:
   server secret). After that draft was sent, the same call writes a new
   draft with a `Message-ID` of its own. The server recognises an earlier
   message among the newest 500 in Sent and the newest 500 outside Drafts.
+  The secret is derived from the Stalwart app password. That is sound for
+  the random secrets Stalwart generates; do not run the server with a
+  password a person chose.
+- **Hidden channels remain.** The draft tools refuse characters a reader
+  cannot see, but an agent that may send mail can still encode data in what
+  is visible: a selector on an emoji or digit, a joiner between two emoji,
+  spaces of different widths, the choice of words. No character check
+  closes that. What bounds it is who mail can go to: keep
+  `send_allowed_recipients` to people you would tell anyway.
 - **Apple Reminders:** on a CalDAV account such as Stalwart, Reminders on
   iPhone and Mac has no subtasks, tags, smart lists or list groups; Apple
   offers those only for iCloud reminders. Title, notes, due date and
