@@ -301,7 +301,14 @@ A hidden element without an end tag hides the rest, as in a browser.
 From every mail text and from calendar text stalwart-mcp also removes control
 characters other than line feed and tab, zero-width characters, the soft
 hyphen, invisible operators, filler characters, bidirectional controls,
-variation selectors and Unicode tag characters [T: `src/text.rs`].
+variation selectors and Unicode tag characters [T: `src/text.rs`]. Two of
+them stay where emoji are written with them: one presentation selector
+(U+FE0E, U+FE0F) directly after a visible character, and a zero-width joiner
+(U+200D) between two emoji. Everywhere else they go: a second selector in a
+row, the other selectors (U+FE00 to U+FE0D, U+E0100 to U+E01EF), a joiner
+next to anything but emoji. The draft tools refuse what this removes, by the
+same function, so a draft holds exactly what `get_email` shows of it [T].
+What remains to hide data in is one selector per character.
 
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
 the background, by position or clipping, by a tiny non-zero size, by a CSS
@@ -312,8 +319,8 @@ say so.
 **Hidden from the agent although a reader sees it** (the safe side): what
 follows a hidden `p`, `li` or `td` whose end tag is left out (a browser closes
 those at the next one); an element whose inline style is larger than 8 KiB.
-Removing joiners and variation selectors also breaks joined emoji and some
-Persian and Indic shaping in what the agent reads.
+Removing joiners outside emoji also breaks some Persian and Indic shaping in
+what the agent reads, and such text cannot be written into a draft.
 
 ### Where a message comes from
 

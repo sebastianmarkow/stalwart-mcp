@@ -12,7 +12,7 @@ use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
-use crate::text::{has_invisible, is_address, is_invisible};
+use crate::text::{has_invisible, is_address, strip_invisible};
 
 /// Recipients of one message: `to`, `cc` and `bcc` together.
 pub(super) const MAX_RECIPIENTS: usize = 50;
@@ -249,8 +249,8 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
         return Err(invalid(
             "body may hold no control characters but line feeds and tabs (end lines with a \
              line feed only) and no invisible characters (zero-width characters, \
-             bidirectional controls, variation selectors such as the one after some emoji, \
-             tag characters)",
+             bidirectional controls, tag characters, variation selectors and joiners other \
+             than those emoji are written with)",
         ));
     }
     if let Some(key) = &a.idempotency_key
@@ -369,8 +369,8 @@ fn reply_subject(original: Option<&str>) -> String {
         .unwrap_or_default()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .filter(|c| !is_invisible(*c))
         .collect();
+    let line = strip_invisible(&line);
     let line = line.trim();
     let subject = if line.is_empty() {
         "Re:".to_string()
@@ -814,7 +814,7 @@ mod tests {
         );
         // Nor what a reader would not see: such a draft could not be sent.
         assert_eq!(
-            reply_subject(Some("Invoice\u{200B}\u{E0049} due\u{FE0F}")),
+            reply_subject(Some("Invoice\u{200B}\u{E0049} due\u{FE00}")),
             "Re: Invoice due"
         );
         let long = reply_subject(Some(&"s".repeat(5000)));

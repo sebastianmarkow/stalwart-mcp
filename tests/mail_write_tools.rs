@@ -526,6 +526,34 @@ async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
     assert_eq!(out["existing"], false);
 }
 
+/// Sec2 12: emoji are written with a selector and joiners; a draft holds
+/// them and get_email returns them as they were written.
+#[tokio::test]
+async fn emoji_go_into_a_draft_and_come_back_identical() {
+    let (_s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let heart = "Thanks \u{2764}\u{FE0F}";
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let thumb = "\u{1F44D}\u{1F3FD}";
+    let body = format!("{heart}\n{family}\n{thumb}\n");
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": [{"email": "bob@example.com", "name": format!("Bob {thumb}")}],
+            "subject": format!("{heart} {family}"),
+            "body": body
+        }),
+    )
+    .await;
+    let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    for shown in [&out, &read] {
+        assert_eq!(shown["body"], json!(body));
+        assert_eq!(shown["subject"], json!(format!("{heart} {family}")));
+        assert_eq!(shown["to"][0]["name"], json!(format!("Bob {thumb}")));
+    }
+}
+
 /// I2: what get_email would strip before a reviewer sees it must not get
 /// into a draft: tag characters, zero-width and bidirectional controls,
 /// variation selectors.
@@ -538,7 +566,10 @@ async fn characters_a_reviewer_cannot_see_are_refused() {
         "\u{E0049}\u{E0067}",
         "\u{200B}",
         "\u{202E}",
-        "\u{FE0F}",
+        // A second selector, a joiner that joins no emoji, VS17.
+        "\u{FE0F}\u{FE0F}",
+        "\u{200D}",
+        "\u{E0100}",
         "\u{AD}",
         "\u{2060}",
     ];

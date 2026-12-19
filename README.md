@@ -58,7 +58,8 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
 - **What is sent is what could be reviewed:** `send_draft` refuses a draft
   that `get_email` could not show in full (text, subject or recipients cut)
   or that holds characters a reader cannot see (zero-width and bidirectional
-  controls, variation selectors, tag characters), whoever wrote the draft.
+  controls, tag characters, stray variation selectors; emoji with their
+  selector and joiners are fine), whoever wrote the draft.
   `create_draft` accepts neither: a body has at most 30,000 characters, a
   name 64, and every result says how many recipients a message has.
 - **Drafts stay drafts:** `create_draft` writes into the Drafts mailbox only,

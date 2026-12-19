@@ -9,15 +9,61 @@
 /// - bidirectional controls, which reorder what a reader sees;
 /// - variation selectors and Unicode tag characters, which can carry text
 ///   or data of their own.
+///
+/// Kept are the selector and the joiners emoji are written with (`shown`).
 pub fn strip_invisible(text: &str) -> String {
-    text.chars().filter(|c| !is_invisible(*c)).collect()
+    // Most text has nothing to remove and needs no look at its neighbours.
+    if !text.chars().any(is_invisible) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (0..chars.len())
+        .filter(|i| shown(&chars, *i))
+        .map(|i| chars[i])
+        .collect()
 }
 
-/// Whether `text` holds a character `strip_invisible` would remove.
+/// Whether `text` holds a character `strip_invisible` would remove. The
+/// write tools refuse what the read tools strip, by this one rule, so what
+/// a reviewer is shown is what a draft holds.
 pub fn has_invisible(text: &str) -> bool {
-    text.chars().any(is_invisible)
+    text.chars().any(is_invisible) && strip_invisible(text) != text
 }
 
+/// Whether the character at `i` stays. A character `is_invisible` names
+/// goes, with two exceptions that emoji are written with:
+///
+/// - one presentation selector (U+FE0E, U+FE0F) directly after a character
+///   that is itself shown and no selector;
+/// - a zero-width joiner (U+200D) between two emoji, where one U+FE0F may
+///   stand between the first emoji and the joiner.
+///
+/// What that leaves to hide data in is one selector per character.
+fn shown(chars: &[char], i: usize) -> bool {
+    let c = chars[i];
+    if !is_invisible(c) {
+        return true;
+    }
+    match c {
+        '\u{FE0E}' | '\u{FE0F}' => i > 0 && !is_invisible(chars[i - 1]),
+        '\u{200D}' => {
+            let before = match i.checked_sub(1).map(|p| chars[p]) {
+                Some('\u{FE0F}') => i.checked_sub(2).map(|p| chars[p]),
+                other => other,
+            };
+            before.is_some_and(is_emoji) && chars.get(i + 1).copied().is_some_and(is_emoji)
+        }
+        _ => false,
+    }
+}
+
+/// The blocks emoji come from (skin tones, U+1F3FB to U+1F3FF, among them).
+fn is_emoji(c: char) -> bool {
+    matches!(c, '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}')
+}
+
+/// Whether `c` is one of the characters no reader sees, wherever it
+/// stands. `strip_invisible` keeps a few of them where emoji need them.
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
@@ -103,8 +149,62 @@ mod tests {
             strip_invisible("x\u{FE00}\u{FE0E}\u{FE0F}\u{E0100}\u{E01EF}\u{180B}\u{180D}y"),
             "xy"
         );
-        // An emoji keeps its meaning without its presentation selector.
-        assert_eq!(strip_invisible("\u{2764}\u{FE0F}"), "\u{2764}");
+    }
+
+    /// Emoji are written with a presentation selector (U+FE0F) and joined
+    /// with U+200D. In those places the two are part of what a reader
+    /// sees, so they stay, and a draft may hold them.
+    #[test]
+    fn emoji_keep_their_selector_and_their_joiners() {
+        for text in [
+            "Thanks \u{2764}\u{FE0F}",
+            // Family: man, woman, girl.
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            // Thumbs up, medium skin tone.
+            "\u{1F44D}\u{1F3FD}",
+            // Rainbow flag: flag, selector, joiner, rainbow.
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            // Woman health worker, skin tone before the joiner.
+            "\u{1F469}\u{1F3FD}\u{200D}\u{2695}\u{FE0F}",
+            // Text presentation.
+            "\u{2764}\u{FE0E}",
+            "1\u{FE0F}\u{20E3} done",
+        ] {
+            assert_eq!(strip_invisible(text), text, "{text:?}");
+            assert!(!has_invisible(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn selectors_and_joiners_elsewhere_are_removed() {
+        for (text, stripped) in [
+            // A second selector in a row, and one after something invisible.
+            ("a\u{FE0F}\u{FE0F}", "a\u{FE0F}"),
+            ("a\u{FE0F}\u{FE0E}\u{FE0F}b", "a\u{FE0F}b"),
+            ("a\u{200B}\u{FE0F}", "a"),
+            ("\u{FE0F}a", "a"),
+            // A joiner that joins no emoji.
+            ("a\u{200D}b", "ab"),
+            ("\u{1F468}\u{200D}b", "\u{1F468}b"),
+            ("a\u{200D}\u{1F468}", "a\u{1F468}"),
+            ("\u{1F468}\u{200D}", "\u{1F468}"),
+            ("\u{200D}\u{1F468}", "\u{1F468}"),
+            ("\u{1F468}\u{200D}\u{200D}\u{1F469}", "\u{1F468}\u{1F469}"),
+            (
+                "\u{1F468}\u{FE0F}\u{FE0F}\u{200D}\u{1F469}",
+                "\u{1F468}\u{FE0F}\u{1F469}",
+            ),
+            // The other variation selectors, VS17 and above among them.
+            ("a\u{FE00}", "a"),
+            ("a\u{FE0D}b", "ab"),
+            ("\u{2764}\u{E0100}", "\u{2764}"),
+            ("\u{2764}\u{E01EF}\u{FE0F}", "\u{2764}"),
+        ] {
+            assert_eq!(strip_invisible(text), stripped, "{text:?}");
+            assert!(has_invisible(text), "{text:?}");
+            // What is left has nothing more to remove.
+            assert_eq!(strip_invisible(stripped), stripped, "{text:?}");
+        }
     }
 
     #[test]
