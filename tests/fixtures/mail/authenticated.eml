@@ -1,0 +1,13 @@
+Authentication-Results: mx.example.com; spf=pass smtp.mailfrom=example.net;
+ dkim=pass header.d=example.net header.s=sel1; dmarc=fail header.from=example.net
+Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=pass
+Authentication-Results: other.example.org; spf=softfail; dkim=none; dmarc=pass
+From: Henry Checked <henry@example.net>
+To: Alice Example <alice@example.com>
+Subject: Checked sender
+Date: Mon, 02 Nov 2026 18:00:00 +0000
+Message-ID: <authenticated-1@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+The pangolin has been authenticated.

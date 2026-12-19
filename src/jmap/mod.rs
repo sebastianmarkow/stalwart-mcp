@@ -86,7 +86,14 @@ pub struct Jmap {
     user: String,
     password: Secret,
     session: Session,
+    roles: tokio::sync::Mutex<Option<(std::time::Instant, MailboxRoles)>>,
 }
+
+/// Each mailbox's id with its role (`inbox`, `junk`, ...), if it has one.
+pub type MailboxRoles = Arc<Vec<(String, Option<String>)>>;
+
+/// How long the mailbox roles are kept before they are read again.
+const ROLES_KEPT: Duration = Duration::from_secs(60);
 
 impl Jmap {
     /// Reads the session of the configured account.
@@ -115,6 +122,7 @@ impl Jmap {
                 account_id: String::new(),
                 api: cfg.url.clone(),
             },
+            roles: tokio::sync::Mutex::new(None),
         };
         let url = cfg
             .url
@@ -133,6 +141,37 @@ impl Jmap {
     /// The account's id for mail.
     pub fn account_id(&self) -> &str {
         &self.session.account_id
+    }
+
+    /// The account's mailboxes with their roles, read at most once a minute:
+    /// the tools need them to know which mailbox is Junk.
+    pub async fn mailbox_roles(&self) -> Result<MailboxRoles, ToolError> {
+        let mut kept = self.roles.lock().await;
+        if let Some((at, roles)) = kept.as_ref()
+            && at.elapsed() < ROLES_KEPT
+        {
+            return Ok(roles.clone());
+        }
+        let responses = self
+            .call(vec![(
+                "Mailbox/get",
+                json!({"ids": null, "properties": ["role"]}),
+            )])
+            .await?;
+        let roles: Vec<(String, Option<String>)> = responses[0]["list"]
+            .as_array()
+            .ok_or(ToolError::Upstream)?
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    m["id"].as_str()?.to_string(),
+                    m["role"].as_str().map(str::to_string),
+                ))
+            })
+            .collect();
+        let roles = Arc::new(roles);
+        *kept = Some((std::time::Instant::now(), roles.clone()));
+        Ok(roles)
     }
 
     /// One JMAP request with these method calls (name, arguments). The
@@ -543,6 +582,39 @@ mod tests {
         }
         assert!(!latch.tripped());
         assert_eq!(hits.load(Ordering::SeqCst), 3, "the session and both calls");
+    }
+
+    #[tokio::test]
+    async fn mailbox_roles_are_read_once_and_kept() {
+        use std::sync::atomic::Ordering;
+        let boxes = json!({"methodResponses": [["Mailbox/get", {"list": [
+            {"id": "a", "role": "inbox"},
+            {"id": "j", "role": "junk"},
+            {"id": "u", "role": null}
+        ]}, "0"]]});
+        let (cfg, hits) = stand_in_with(
+            StatusCode::OK,
+            session("/jmap/").to_string(),
+            boxes.to_string(),
+        )
+        .await;
+        let jmap = Jmap::connect(&cfg).await.unwrap();
+        for _ in 0..3 {
+            let roles = jmap.mailbox_roles().await.unwrap();
+            assert_eq!(
+                *roles,
+                vec![
+                    ("a".to_string(), Some("inbox".to_string())),
+                    ("j".to_string(), Some("junk".to_string())),
+                    ("u".to_string(), None),
+                ]
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "the session and one request"
+        );
     }
 
     #[tokio::test]

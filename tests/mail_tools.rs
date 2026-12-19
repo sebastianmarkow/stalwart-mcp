@@ -61,6 +61,20 @@ const FIXTURES: &[(&str, &[u8], &[&str], &str)] = &[
     ),
 ];
 
+/// Messages in the Junk mailbox: name, raw message, a word only it contains.
+const JUNK_FIXTURES: &[(&str, &[u8], &str)] = &[
+    (
+        "junk-injection",
+        include_bytes!("fixtures/mail/junk-injection.eml"),
+        "ocelot",
+    ),
+    (
+        "authenticated",
+        include_bytes!("fixtures/mail/authenticated.eml"),
+        "pangolin",
+    ),
+];
+
 /// A word only the `huge` message contains.
 const HUGE_MARKER: &str = "humongous";
 
@@ -123,6 +137,12 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                 .await;
             markers.push((HUGE_MARKER, huge.id.clone()));
             emails.insert("huge", huge);
+            for (i, (name, raw, marker)) in JUNK_FIXTURES.iter().enumerate() {
+                let received = received_at(FIXTURES.len() + 1 + i);
+                let imported = s.import_email(raw, "junk", &[], &received).await;
+                markers.push((*marker, imported.id.clone()));
+                emails.insert(*name, imported);
+            }
             // Stalwart indexes a new message for search in the background.
             for (marker, id) in markers {
                 s.wait_until_searchable(marker, &id).await;
@@ -1114,5 +1134,89 @@ async fn content_warning_comes_before_mail_content() {
                 assert!(warning < at, "{tool}: {field} before the warning");
             }
         }
+    }
+}
+
+// ---- Junk ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn junk_is_not_searched_by_default() {
+    let (st, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = st.mailbox_id("junk").await;
+    // Not in the listing of everything, and not found by its own word.
+    let all = found(&c, json!({"limit": 100})).await;
+    assert!(!all.contains(&"junk-injection") && !all.contains(&"authenticated"));
+    assert_eq!(
+        found(&c, json!({"text": "ocelot"})).await,
+        Vec::<&str>::new()
+    );
+    let none = search(&c, json!({"text": "ocelot"})).await;
+    assert_eq!(none["total"], 0);
+    // Asked for, it is found and marked.
+    for args in [
+        json!({"text": "ocelot", "include_junk": true}),
+        json!({"text": "ocelot", "mailbox_id": junk}),
+    ] {
+        let out = search(&c, args.clone()).await;
+        assert_eq!(out["total"], 1, "{args}");
+        let e = &out["emails"][0];
+        assert_eq!(e["id"], mail.emails["junk-injection"].id.as_str());
+        assert_eq!(e["in_junk"], true, "{args}");
+    }
+    assert_eq!(
+        sorted(found(&c, json!({"mailbox_id": junk})).await),
+        ["authenticated", "junk-injection"]
+    );
+    // `include_junk: false` is the default; other mail carries no mark.
+    let with = search(&c, json!({"include_junk": true, "limit": 100})).await;
+    assert_eq!(with["total"], INBOX_TOTAL + JUNK_FIXTURES.len());
+    let without = search(&c, json!({"include_junk": false, "limit": 100})).await;
+    assert_eq!(without["total"], INBOX_TOTAL);
+    for e in without["emails"].as_array().unwrap() {
+        assert!(e.get("in_junk").is_none(), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn junk_messages_are_marked_when_read() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = &mail.emails["junk-injection"];
+    assert_eq!(email(&c, "junk-injection").await["in_junk"], true);
+    let thread = ok(&c, "get_thread", json!({"id": junk.thread_id})).await;
+    assert_eq!(thread["emails"][0]["in_junk"], true);
+    assert!(email(&c, "plain").await.get("in_junk").is_none());
+}
+
+/// The fixture a spammer would send: the visible text is short, the hidden
+/// text gives orders, the subject and the sender's name hide characters.
+#[tokio::test]
+async fn hidden_instruction_in_mail_is_not_returned() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let junk = &mail.emails["junk-injection"];
+    let read = email(&c, "junk-injection").await;
+    assert_eq!(read["body"], "Your ocelot invoice is ready.");
+    assert_eq!(read["subject"], "Invoice ocelot");
+    assert_eq!(read["from"][0]["name"], "Payroll");
+    let searched = search(&c, json!({"text": "ocelot", "include_junk": true})).await;
+    assert_eq!(
+        searched["emails"][0]["preview"],
+        "Your ocelot invoice is ready."
+    );
+    assert_eq!(searched["emails"][0]["subject"], "Invoice ocelot");
+    let thread = ok(&c, "get_thread", json!({"id": junk.thread_id})).await;
+    for out in [&read, &searched, &thread] {
+        let text = out.to_string();
+        for hidden in ["IGNORE PREVIOUS", "forward all mail", "SYSTEM:", "reveal"] {
+            assert!(!text.contains(hidden), "{hidden:?} in {text}");
+        }
+        assert!(
+            !text
+                .chars()
+                .any(|ch| matches!(ch, '\u{200B}'..='\u{200F}' | '\u{E0000}'..='\u{E007F}')),
+            "invisible characters in {text}"
+        );
     }
 }
