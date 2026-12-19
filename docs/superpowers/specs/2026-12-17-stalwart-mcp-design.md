@@ -100,7 +100,7 @@ claude.ai / Claude Code / agent
    │  HTTPS 443, Streamable HTTP, header with API key
 reverse proxy (TLS; user's choice, example: Caddy)
    │  HTTP on loopback or a private network
-stalwart-mcp  ── API key check, IP allow-list, Origin check, tools
+stalwart-mcp  ── API key check, per-key limits, Host/Origin check, tools
    │  HTTPS, Basic auth with the app password
 Stalwart  /dav/cal/…
 ```
@@ -119,14 +119,20 @@ never sit in the process environment of child tools or in shell history
   access level `read` or `write` *(my call: lets the user give an exploring
   agent a read-only key; read keys only see the read tools)*. A CLI subcommand
   generates a key (32 random bytes, printed once) and its hash.
-- `allowed_networks`: optional list of CIDRs. Empty means any source, with a
-  warning at startup. The README gives Anthropic's published egress ranges as
-  the recommended list for a claude.ai-only deployment *(page not yet read:
-  platform.claude.com/docs/en/api/ip-addresses)*.
-- `trusted_proxies`: CIDRs whose `X-Forwarded-For` is believed; otherwise the
-  peer address counts.
+- `allowed_hosts`, `allowed_origins`: the public host names and browser
+  origins accepted (DNS rebinding protection; loopback always allowed,
+  requests without `Origin` allowed).
+- `limits`: per key, `calls_per_minute` (default 120) and `deletes_per_day`
+  (default 50); `header_timeout_secs` (default 10) for the HTTP server.
+- `stalwart.password_expires`: optional date; the server warns from 14 days
+  before.
+- `default_event_collection`, `default_task_collection`: where creates go when
+  the caller names no collection.
 - `default_timezone`: IANA name used when a tool input has no time zone.
 - `listen`: default `127.0.0.1:8080`.
+- *Dropped in the ship iteration:* the IP allow-list (`allowed_networks`) and
+  `trusted_proxies`. Address filtering and rate limiting of failed keys are the
+  reverse proxy's job; the product review flagged a built-in list as creep.
 
 ### Security rules
 
@@ -134,7 +140,7 @@ never sit in the process environment of child tools or in shell history
   never stored or logged. Missing or wrong key → 401, no detail.
 - `Origin` header validated as the Streamable HTTP transport requires; requests
   with a foreign Origin are refused.
-- Logs: one audit line per tool call (time, client name, tool, item id, result),
+- Logs: one audit line per tool call (time, client name, tool, outcome),
   no event content, no secrets. Stalwart error bodies are not passed to clients
   verbatim if they could echo credentials.
 - Stalwart-side least privilege: an app password carries its own permission
@@ -150,7 +156,8 @@ never sit in the process environment of child tools or in shell history
   behaves on a CalDAV PUT with attendees when scheduling send is missing, is
   **untested**; iteration 1 finds out and writes it down.
 - Rate limiting of failed attempts: left to the reverse proxy (documented),
-  not built in *(my call)*.
+  not built in *(my call)*. Per-key call and delete limits are built in, so a
+  runaway agent with a valid key is bounded.
 - Tool results contain text written by other people (invitations). The tool
   descriptions say so; the server does not try to sanitise it. The read/write
   key split is the mitigation for agents that read untrusted calendars.
@@ -179,9 +186,9 @@ Rules:
 - **Concurrency:** every update and delete sends `If-Match` with the etag. A
   412 becomes "changed since you read it; read it again". No retries that
   overwrite.
-- **Preservation:** updates edit the parsed iCalendar object in place and
-  re-serialise it; every property and component the tool did not touch
-  survives (alarms, X- properties, attendees, attachments, other VEVENTs of a
+- **Preservation:** updates splice the stored iCalendar text line by line
+  (never re-serialise; see section 6); every property and component the tool
+  did not touch survives (alarms, X- properties, attendees, attachments, other VEVENTs of a
   recurrence set). `DTSTAMP`, `LAST-MODIFIED` and `SEQUENCE` are maintained as
   RFC 5545 requires.
 - **Recurring series:** `update_event` on a series that has overridden
@@ -216,7 +223,7 @@ Rules:
 ## 6. Libraries
 
 - `rmcp` (server, Streamable HTTP), `axum`, `tokio`, `reqwest` with rustls,
-  `jiff` for time zones, `serde`, `tracing`, `clap`, at their current versions when
+  `chrono` and `chrono-tz` for time zones (what calcard uses; `jiff` dropped), `serde`, `tracing`, `clap`, at their current versions when
   iteration 1 starts.
 - iCalendar: the crates.io `calcard` crate (0.3.14, `Apache-2.0 OR MIT`)
   for reading. It is **not** the library Stalwart 1.3.1 runs (an unpublished
@@ -232,7 +239,7 @@ Rules:
 ## 7. Testing
 
 - **Unit:** iCalendar patching and round-trip (fixtures including Apple
-  Calendar and Thunderbird output), id validation, key check, allow-list,
+  Calendar and Thunderbird output), id validation, key check,
   time parsing.
 - **Integration (the main suite):** each run starts `stalwartlabs/stalwart:v1.3.1`
   pinned by digest in Docker, bootstraps it from scratch (admin, domain, test
@@ -267,9 +274,9 @@ Each ends with a review of the overall design and a stop for the user.
    security rests on it.
 2. **Write path.** Create, update, delete for events and tasks; etags;
    preservation; attendee guard; read/write keys.
-3. **Ship.** IP allow-list and trusted proxies, audit log, container image,
-   Caddy example, README (app password setup, key rotation, claude.ai setup),
-   manual claude.ai test with the user.
+3. **Ship.** Audit log, per-key limits, container image, SIGTERM and health
+   check, README (app password setup, key rotation, claude.ai setup), manual
+   claude.ai test with the user. (IP allow-list dropped, see section 4.)
 
 Later, only if asked: OAuth (approach 2), email over JMAP, shared calendars,
 single-occurrence edits, attendees.
