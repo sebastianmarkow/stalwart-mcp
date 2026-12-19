@@ -187,8 +187,9 @@ the calendar-only password is `forbidden` for `Email/get`. Result: **go**.
 with these permissions is refused on IMAP, POP3, ManageSieve and SMTP
 submission is **not tested here** (the test container opens only the HTTP
 listener). The list holds none of the permissions those protocols have of
-their own (`imapAuthenticate`, `pop3Authenticate`, `sieveAuthenticate`,
-`emailSend`, …) [R], so a refusal is expected; treat it as unverified until a
+their own (such as `imapAuthenticate`, `imapFetch`, `emailSend`, named in
+the email design from Stalwart's source), so a refusal is expected; treat it
+as unverified until a
 test or a manual check against a server with those listeners confirms it.
 
 **Blob endpoints are not covered by permissions** [T]:
