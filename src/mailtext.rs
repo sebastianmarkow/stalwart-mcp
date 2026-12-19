@@ -1,7 +1,7 @@
 //! Turns the text parts of a message into the plain text a tool returns:
 //! HTML is reduced to text, parts are joined, the result is cut.
 
-use mail_parser::decoders::html::html_to_text;
+use mail_parser::decoders::html::{self, html_to_text};
 
 use crate::text::strip_invisible;
 
@@ -32,288 +32,610 @@ fn is_html(content_type: &str) -> bool {
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
 }
 
+// ---- What of an HTML part a reader sees -------------------------------------
+//
+// `html_to_text` turns markup into text but knows nothing of what a browser
+// hides, and it ends a tag at the first `>`, quoted or not. So the markup is
+// read here first, the way a browser's tokenizer reads it, and written out
+// again in a plain form: text as it is, every tag as a bare `<x>` (or `<br>`,
+// `</p>`, which `html_to_text` turns into line breaks), and nothing of what
+// is hidden. No attribute and no part of the source's tags reaches
+// `html_to_text`.
+
 /// Elements that have no content and no end tag.
 const VOID: [&str; 14] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
 
-/// Elements whose content is not markup.
-const RAW: [&str; 2] = ["script", "style"];
+/// Elements whose content is text up to their own end tag, and is never
+/// shown.
+const RAW_NEVER_SHOWN: [&str; 6] = ["script", "style", "title", "iframe", "noembed", "noframes"];
+
+/// Elements whose content is text up to their own end tag, and is shown as
+/// it is written.
+const RAW_SHOWN: [&str; 2] = ["textarea", "xmp"];
+
+/// Elements a browser does not render, with everything inside them.
+const NEVER_RENDERED: [&str; 8] = [
+    "canvas", "datalist", "video", "audio", "template", "desc", "metadata", "dialog",
+];
 
 fn one_of(names: &[&str], name: &str) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
+/// A start tag.
 struct Tag<'a> {
     name: &'a str,
-    close: bool,
-    /// Index after the closing `>`.
-    end: usize,
-    /// A start tag whose element a reader does not see.
+    /// The `hidden` attribute, or a `style` that hides (the first `style`
+    /// attribute counts, as in a browser).
     hidden: bool,
+    /// The `open` attribute (a `dialog` with it is rendered).
+    open: bool,
 }
 
-/// The tag starting at the `<` at `at`, with quoted attribute values read
-/// as a browser reads them. When this is no complete tag, the error is the
-/// number of bytes read to find that out.
-fn parse_tag(html: &str, at: usize) -> Result<Tag<'_>, usize> {
-    let b = html.as_bytes();
-    let mut i = at + 1;
-    let close = b.get(i) == Some(&b'/');
-    if close {
-        i += 1;
+enum Token<'a> {
+    /// Text between tags, or a `<` that starts no tag.
+    Text(&'a str),
+    Start(Tag<'a>),
+    /// An end tag, by name.
+    End(&'a str),
+    /// A comment, or what a browser reads as one.
+    Nothing,
+}
+
+/// Reads markup front to back; every call moves on, so the whole input is
+/// read once.
+struct Reader<'a> {
+    html: &'a str,
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn rest(&self) -> &'a str {
+        &self.html[self.at..]
     }
-    let start = i;
-    while i < b.len() && b[i].is_ascii_alphanumeric() {
-        i += 1;
+
+    /// Moves past the next `>`, or to the end.
+    fn past_gt(&mut self) {
+        self.at = self
+            .rest()
+            .find('>')
+            .map_or(self.html.len(), |p| self.at + p + 1);
     }
-    if i == start || !b[start].is_ascii_alphabetic() {
-        return Err(i - at);
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let rest = self.rest();
+        if rest.is_empty() {
+            return None;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            self.at += end;
+            return Some(Token::Text(&rest[..end]));
+        }
+        let b = rest.as_bytes();
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            // `<!-->` and `<!--->` are whole comments.
+            let end = if comment.starts_with('>') {
+                1
+            } else if comment.starts_with("->") {
+                2
+            } else {
+                comment.find("-->").map_or(comment.len(), |p| p + 3)
+            };
+            self.at += 4 + end;
+            return Some(Token::Nothing);
+        }
+        match (b.get(1), b.get(2)) {
+            // `<!x …>` and `<?x …>` are comments up to the next `>`.
+            (Some(b'!' | b'?'), _) => {
+                self.past_gt();
+                Some(Token::Nothing)
+            }
+            (Some(b'/'), Some(c)) if c.is_ascii_alphabetic() => {
+                self.at += 2;
+                let name = self.name();
+                // An end tag that never ends takes the rest with it.
+                self.attributes();
+                Some(Token::End(name))
+            }
+            (Some(b'/'), Some(b'>')) => {
+                self.at += 3;
+                Some(Token::Nothing)
+            }
+            // `</` before anything but a letter starts a comment.
+            (Some(b'/'), Some(_)) => {
+                self.past_gt();
+                Some(Token::Nothing)
+            }
+            (Some(c), _) if c.is_ascii_alphabetic() => {
+                self.at += 1;
+                let name = self.name();
+                match self.attributes() {
+                    Some((hidden, open)) => Some(Token::Start(Tag { name, hidden, open })),
+                    // A start tag that never ends is no tag; the rest is gone.
+                    None => Some(Token::Nothing),
+                }
+            }
+            // A `<` that starts nothing is text.
+            _ => {
+                self.at += 1;
+                Some(Token::Text("<"))
+            }
+        }
     }
-    let name = &html[start..i];
-    let mut hidden = false;
-    loop {
-        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
-            i += 1;
-        }
-        if i >= b.len() {
-            return Err(b.len() - at);
-        }
-        if b[i] == b'>' {
-            return Ok(Tag {
-                name,
-                close,
-                end: i + 1,
-                hidden: hidden && !close,
-            });
-        }
-        let attr_start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/') {
-            i += 1;
-        }
-        if i == attr_start {
-            // A stray `=`.
-            i += 1;
-            continue;
-        }
-        let attr = &html[attr_start..i];
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut value = None;
-        if i < b.len() && b[i] == b'=' {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_whitespace() {
+
+    /// A tag name: up to white space, `/` or `>`.
+    fn name(&mut self) -> &'a str {
+        let rest = self.rest();
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(rest.len());
+        self.at += end;
+        &rest[..end]
+    }
+
+    /// Reads the attributes of a tag to its closing `>`, quoted values as a
+    /// browser reads them: whether the element is hidden, and whether it has
+    /// `open`. None when the input ends inside the tag.
+    fn attributes(&mut self) -> Option<(bool, bool)> {
+        let b = self.html.as_bytes();
+        let mut i = self.at;
+        let (mut hidden, mut open, mut styled) = (false, false, false);
+        let result = loop {
+            while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
                 i += 1;
             }
             if i >= b.len() {
-                return Err(b.len() - at);
+                break None;
             }
-            if b[i] == b'"' || b[i] == b'\'' {
-                let quote = b[i];
-                let from = i + 1;
-                i = from
-                    + b[from..]
-                        .iter()
-                        .position(|c| *c == quote)
-                        .ok_or(b.len() - at)?;
-                value = Some(&html[from..i]);
+            if b[i] == b'>' {
                 i += 1;
-            } else {
-                let from = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                break Some((hidden, open));
+            }
+            // An attribute name may start with `=`.
+            let name_start = i;
+            i += 1;
+            while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            let name = &self.html[name_start..i];
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut value = "";
+            if i < b.len() && b[i] == b'=' {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                value = Some(&html[from..i]);
+                if i >= b.len() {
+                    break None;
+                }
+                if b[i] == b'"' || b[i] == b'\'' {
+                    let quote = b[i];
+                    let from = i + 1;
+                    let Some(len) = b[from..].iter().position(|c| *c == quote) else {
+                        i = b.len();
+                        break None;
+                    };
+                    value = &self.html[from..from + len];
+                    i = from + len + 1;
+                } else {
+                    let from = i;
+                    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                        i += 1;
+                    }
+                    value = &self.html[from..i];
+                }
             }
+            if name.eq_ignore_ascii_case("hidden") {
+                hidden = true;
+            } else if name.eq_ignore_ascii_case("open") {
+                open = true;
+            } else if name.eq_ignore_ascii_case("style") && !styled {
+                styled = true;
+                hidden |= style_hides(value);
+            }
+        };
+        self.at = i.min(b.len());
+        result
+    }
+
+    /// The content of a raw-text element up to its end tag (`</name` before
+    /// white space, `/` or `>`), and moves past that tag; the rest of the
+    /// input when there is none.
+    fn raw(&mut self, name: &str) -> &'a str {
+        let rest = self.rest();
+        let b = rest.as_bytes();
+        let mut from = 0;
+        while let Some(lt) = rest[from..].find("</").map(|p| p + from) {
+            let after = lt + 2 + name.len();
+            let ends = rest
+                .get(lt + 2..after)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && b.get(after)
+                    .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'));
+            if ends {
+                self.at += after;
+                self.past_gt();
+                return &rest[..lt];
+            }
+            from = lt + 2;
         }
-        if attr.eq_ignore_ascii_case("hidden")
-            || (attr.eq_ignore_ascii_case("style") && value.is_some_and(style_hides))
-        {
-            hidden = true;
+        self.at = self.html.len();
+        rest
+    }
+}
+
+/// The HTML as a reader sees it, in the plain form described above: without
+/// elements that are hidden (the `hidden` attribute, an inline style that
+/// hides, see `style_hides`) or never rendered, and without comments. A
+/// hidden element that is never closed hides the rest, as in a browser.
+///
+/// Not detected: text hidden by a style sheet or class, by colour, position
+/// or clipping, or by a size that is small but not zero.
+fn visible_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    // The element being left out, and how many of its name are open.
+    let mut skipping: Option<(&str, usize)> = None;
+    let mut reader = Reader { html, at: 0 };
+    while let Some(token) = reader.next() {
+        match token {
+            Token::Nothing => {}
+            Token::Text(text) => {
+                if skipping.is_none() {
+                    out.push_str(&text.replace('<', "&lt;"));
+                }
+            }
+            Token::Start(tag) => {
+                let name = tag.name;
+                if one_of(&RAW_NEVER_SHOWN, name) {
+                    reader.raw(name);
+                } else if one_of(&RAW_SHOWN, name) {
+                    let content = reader.raw(name);
+                    if skipping.is_none() && !tag.hidden {
+                        // `xmp` shows its text as written; in a `textarea`
+                        // entities still count.
+                        let content = if name.eq_ignore_ascii_case("xmp") {
+                            content.replace('&', "&amp;")
+                        } else {
+                            content.to_string()
+                        };
+                        out.push_str(&content.replace('<', "&lt;"));
+                    }
+                } else if name.eq_ignore_ascii_case("plaintext") {
+                    // Everything after it is text.
+                    let content = reader.rest();
+                    reader.at = html.len();
+                    if skipping.is_none() && !tag.hidden {
+                        out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
+                    }
+                } else if let Some((skipped, depth)) = &mut skipping {
+                    if name.eq_ignore_ascii_case(skipped) && !one_of(&VOID, name) {
+                        *depth += 1;
+                    }
+                } else if one_of(&VOID, name) {
+                    if !tag.hidden {
+                        out.push_str(if name.eq_ignore_ascii_case("br") {
+                            "<br>"
+                        } else {
+                            "<x>"
+                        });
+                    }
+                } else if tag.hidden
+                    || (one_of(&NEVER_RENDERED, name)
+                        && !(name.eq_ignore_ascii_case("dialog") && tag.open))
+                {
+                    skipping = Some((name, 1));
+                } else {
+                    out.push_str("<x>");
+                }
+            }
+            Token::End(name) => match &mut skipping {
+                Some((skipped, depth)) => {
+                    if name.eq_ignore_ascii_case(skipped) {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            skipping = None;
+                            out.push_str("<x>");
+                        }
+                    }
+                }
+                None => out.push_str(if name.eq_ignore_ascii_case("p") {
+                    "</p>"
+                } else if name.eq_ignore_ascii_case("br") {
+                    // `</br>` is read as `<br>`.
+                    "<br>"
+                } else {
+                    "<x>"
+                }),
+            },
         }
     }
+    out
 }
 
 /// Bytes of a style value that are read.
 const STYLE_BYTES: usize = 8192;
 
-/// Whether an inline style makes its element invisible: `display:none`,
-/// `visibility:hidden`, or a `font-size`, `max-height` or `opacity` of zero.
-/// Entities and CSS comments are read through, as a browser does. Text made
-/// invisible by other means (a style sheet, colours, position) is not
-/// detected.
-fn style_hides(style: &str) -> bool {
-    // A value too long to read is taken as hiding: reading only its start
-    // would let padding carry `display:none` past the check.
-    if style.len() > STYLE_BYTES {
-        return true;
+/// A style value with character references replaced, as a browser does
+/// before it reads the CSS: `&#58;`, `&#x3a;` (with or without `;`) and named
+/// ones such as `&colon;`.
+fn decode_references(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        // A numeric reference ends with its last digit, a named one with
+        // its last letter or digit.
+        let numeric = after.starts_with('#');
+        let len = if numeric {
+            let digits = &after[1..];
+            let (prefix, hex) = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => (2, hex),
+                None => (1, digits),
+            };
+            let is_digit = |c: char| {
+                if prefix == 2 {
+                    c.is_ascii_hexdigit()
+                } else {
+                    c.is_ascii_digit()
+                }
+            };
+            prefix + hex.find(|c| !is_digit(c)).unwrap_or(hex.len())
+        } else {
+            after
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(after.len())
+        };
+        let name = &after[..len];
+        let closed = after[len..].starts_with(';');
+        if !name.is_empty() && len <= 32 && (closed || numeric) {
+            // The library decodes one reference, given with its `;`.
+            html::add_html_token(&mut out, format!("&{name};").as_bytes(), false);
+            rest = &after[len + usize::from(closed)..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
     }
-    let decoded = html_to_text(style).to_lowercase();
-    // Without comments and white space, in one pass.
-    let mut css = String::with_capacity(decoded.len());
-    let mut rest = decoded.as_str();
+    out.push_str(rest);
+    out
+}
+
+/// One CSS identifier or value in lower case, with its escapes replaced:
+/// `\69`, `\000069 ` (hexadecimal, one white space after it belongs to it)
+/// and `\i`.
+fn unescape_css(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.extend(c.to_lowercase());
+            continue;
+        }
+        let mut code = String::new();
+        while code.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
+            code.extend(chars.next());
+        }
+        if code.is_empty() {
+            match chars.next() {
+                // A line break after a backslash is nothing.
+                Some('\n') | None => {}
+                Some(other) => out.extend(other.to_lowercase()),
+            }
+        } else {
+            if chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            let decoded = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32);
+            out.extend(decoded.unwrap_or('\u{FFFD}').to_lowercase());
+        }
+    }
+    out
+}
+
+/// The declarations of an inline style as (property, value), comments
+/// removed. A `;` or `:` inside parentheses or quotes belongs to the value.
+fn declarations(css: &str) -> Vec<(String, String)> {
+    let mut plain = String::with_capacity(css.len());
+    let mut rest = css;
     while let Some(open) = rest.find("/*") {
-        css.push_str(&rest[..open]);
+        plain.push_str(&rest[..open]);
         rest = rest[open + 2..]
             .find("*/")
             .map_or("", |p| &rest[open + 2 + p + 2..]);
     }
-    css.push_str(rest);
-    css.retain(|c| !c.is_whitespace());
-    let zero = |value: &str| {
-        let number: String = value
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        number.parse::<f64>().is_ok_and(|n| n == 0.0)
+    plain.push_str(rest);
+
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut escaped) = (0usize, None::<char>, false);
+    let (mut start, mut colon) = (0, None);
+    let mut close = |start: usize, colon: Option<usize>, end: usize| {
+        if let Some(colon) = colon {
+            out.push((
+                unescape_css(plain[start..colon].trim()),
+                unescape_css(plain[colon + 1..end].trim()),
+            ));
+        }
     };
-    css.split(';').any(|declaration| {
-        let Some((property, value)) = declaration.split_once(':') else {
-            return false;
-        };
-        match property {
-            "display" => value.starts_with("none"),
-            "visibility" => value.starts_with("hidden") || value.starts_with("collapse"),
-            "font-size" | "max-height" | "opacity" => zero(value),
-            _ => false,
+    for (i, c) in plain.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ':' if depth == 0 && colon.is_none() => colon = Some(i),
+                ';' if depth == 0 => {
+                    close(start, colon, i);
+                    start = i + 1;
+                    colon = None;
+                }
+                _ => {}
+            }
         }
-    })
+    }
+    close(start, colon, plain.len());
+    out
 }
 
-/// Index after the end tag of the raw-text element `name` whose content
-/// starts at `from`; the end of the input without one.
-fn end_of_raw(html: &str, name: &str, from: usize) -> usize {
-    let b = html.as_bytes();
-    let mut i = from;
-    while let Some(lt) = html[i..].find("</").map(|p| p + i) {
-        let after = lt + 2 + name.len();
-        if html
-            .get(lt + 2..after)
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            && !b.get(after).is_some_and(u8::is_ascii_alphanumeric)
+/// A CSS number with its unit: `0`, `+0.0`, `-1`, `0e0`, `12px`, `50%`,
+/// also inside `calc( … )`. None for anything else.
+fn css_number(value: &str) -> Option<(f64, &str)> {
+    let mut value = value.trim();
+    for _ in 0..4 {
+        match value
+            .strip_prefix("calc(")
+            .and_then(|v| v.strip_suffix(')'))
         {
-            return html[after..]
-                .find('>')
-                .map_or(html.len(), |p| after + p + 1);
+            Some(inner) => value = inner.trim(),
+            None => break,
         }
-        i = lt + 2;
     }
-    html.len()
+    let unit_at = value
+        .char_indices()
+        .find(|(i, c)| {
+            let exponent = matches!(c, 'e')
+                && value[i + 1..]
+                    .trim_start_matches(['+', '-'])
+                    .starts_with(|d: char| d.is_ascii_digit());
+            !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-') || exponent)
+        })
+        .map_or(value.len(), |(i, _)| i);
+    let (number, unit) = value.split_at(unit_at);
+    let number: f64 = number.parse().ok()?;
+    (number.is_finite() && unit.chars().all(|c| c.is_ascii_alphabetic() || c == '%'))
+        .then_some((number, unit))
 }
 
-/// Bytes that may be read for things that turn out to be no tag. Hostile
-/// markup can make every `<` cost a read to the end of the input; when the
-/// allowance is used up, the rest of the input is dropped.
-struct Allowance(usize);
+const LENGTH_UNITS: [&str; 17] = [
+    "px", "pt", "pc", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "in", "q",
+    "%", "lh",
+];
 
-impl Allowance {
-    fn of(html: &str) -> Allowance {
-        Allowance(8 * html.len() + 4096)
-    }
+const DISPLAY_VALUES: [&str; 26] = [
+    "block",
+    "inline",
+    "inline-block",
+    "flex",
+    "inline-flex",
+    "grid",
+    "inline-grid",
+    "table",
+    "inline-table",
+    "table-row",
+    "table-cell",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column",
+    "table-column-group",
+    "table-caption",
+    "list-item",
+    "contents",
+    "flow-root",
+    "run-in",
+    "ruby",
+    "initial",
+    "inherit",
+    "unset",
+    "revert",
+];
 
-    /// Takes `read` bytes; false when nothing is left.
-    fn spend(&mut self, read: usize) -> bool {
-        self.0 = self.0.saturating_sub(read);
-        self.0 > 0
-    }
+const GLOBAL_VALUES: [&str; 4] = ["initial", "inherit", "unset", "revert"];
 
-    fn used_up(&self) -> bool {
-        self.0 == 0
-    }
-}
+const FONT_SIZES: [&str; 11] = [
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+    "math",
+];
 
-/// Index after the end tag matching the element `name` whose content starts
-/// at `from`; the end of the input when it is never closed, or when the
-/// allowance runs out.
-fn end_of_element(html: &str, name: &str, from: usize, allowance: &mut Allowance) -> usize {
-    let mut depth = 1;
-    let mut i = from;
-    while let Some(lt) = html[i..].find('<').map(|p| p + i) {
-        if html[lt..].starts_with("<!--") {
-            i = html[lt + 4..]
-                .find("-->")
-                .map_or(html.len(), |p| lt + 4 + p + 3);
-            continue;
-        }
-        let tag = match parse_tag(html, lt) {
-            Ok(tag) => tag,
-            Err(read) if allowance.spend(read) => {
-                i = lt + 1;
-                continue;
-            }
-            Err(_) => return html.len(),
-        };
-        i = tag.end;
-        if tag.name.eq_ignore_ascii_case(name) {
-            if tag.close {
-                depth -= 1;
-                if depth == 0 {
-                    return tag.end;
-                }
+const MAX_HEIGHTS: [&str; 4] = ["none", "max-content", "min-content", "fit-content"];
+
+/// What a declaration does to the visibility of its element: `Some(true)`
+/// hides it, `Some(false)` is a value known to show it, None is a property
+/// that does not matter here or a value not recognised (a browser drops an
+/// invalid declaration, and what cannot be judged changes nothing).
+fn hides(property: &str, value: &str) -> Option<bool> {
+    let length = |value: &str, keywords: &[&str]| match css_number(value) {
+        Some((n, unit)) => {
+            if n == 0.0 {
+                Some(true)
+            } else if n > 0.0 && LENGTH_UNITS.contains(&unit) {
+                Some(false)
             } else {
-                depth += 1;
+                None
             }
-        } else if !tag.close && one_of(&RAW, tag.name) {
-            i = end_of_raw(html, tag.name, tag.end);
         }
+        None => (keywords.contains(&value) || GLOBAL_VALUES.contains(&value)).then_some(false),
+    };
+    match property {
+        "display" if value == "none" => Some(true),
+        "display" => DISPLAY_VALUES.contains(&value).then_some(false),
+        "visibility" if value == "hidden" || value == "collapse" => Some(true),
+        "visibility" => (value == "visible").then_some(false),
+        "font-size" => length(value, &FONT_SIZES),
+        "max-height" => length(value, &MAX_HEIGHTS),
+        "opacity" => match css_number(value) {
+            Some((n, "" | "%")) => Some(n <= 0.0),
+            Some(_) => None,
+            None => GLOBAL_VALUES.contains(&value).then_some(false),
+        },
+        _ => None,
     }
-    html.len()
 }
 
-/// The HTML without the elements a reader cannot see (see `style_hides`,
-/// and the `hidden` attribute), so their text does not reach the result. A
-/// hidden element without an end tag hides the rest, as in a browser. The
-/// flag is false when the input was cut short: markup that cannot be read
-/// in reasonable time is dropped from that point on.
-fn strip_hidden(html: &str) -> (String, bool) {
-    let mut out = String::with_capacity(html.len());
-    let mut allowance = Allowance::of(html);
-    let mut i = 0;
-    while i < html.len() {
-        let Some(lt) = html[i..].find('<').map(|p| p + i) else {
-            out.push_str(&html[i..]);
-            break;
+/// Whether an inline style makes its element invisible: `display:none`,
+/// `visibility:hidden` (or `collapse`), a `font-size` or `max-height` of
+/// zero, or an `opacity` of zero or less. Character references, CSS escapes
+/// and comments are read through; of several declarations of a property the
+/// last valid one counts, unless an earlier one is `!important`.
+///
+/// What is not recognised leaves the element visible. A value longer than
+/// `STYLE_BYTES` is not read and counts as hiding: reading only its start
+/// would let padding carry `display:none` past the check.
+fn style_hides(style: &str) -> bool {
+    if style.len() > STYLE_BYTES {
+        return true;
+    }
+    // Per property: (hides, important).
+    let mut state: Vec<(String, bool, bool)> = Vec::new();
+    for (property, value) in declarations(&decode_references(style)) {
+        let (value, important) = match value.rsplit_once('!') {
+            Some((v, flag)) if flag.trim() == "important" => (v.trim(), true),
+            _ => (value.as_str(), false),
         };
-        out.push_str(&html[i..lt]);
-        i = lt;
-        if html[i..].starts_with("<!--") {
-            let end = html[i + 4..]
-                .find("-->")
-                .map_or(html.len(), |p| i + 4 + p + 3);
-            out.push_str(&html[i..end]);
-            i = end;
+        let Some(hiding) = hides(&property, value) else {
             continue;
-        }
-        match parse_tag(html, i) {
-            Err(read) => {
-                if !allowance.spend(read) {
-                    break;
-                }
-                out.push('<');
-                i += 1;
-            }
-            Ok(tag) if tag.hidden => {
-                i = if one_of(&VOID, tag.name) {
-                    tag.end
-                } else {
-                    end_of_element(html, tag.name, tag.end, &mut allowance)
-                };
-            }
-            Ok(tag) => {
-                let end = if !tag.close && one_of(&RAW, tag.name) {
-                    end_of_raw(html, tag.name, tag.end)
-                } else {
-                    tag.end
-                };
-                out.push_str(&html[i..end]);
-                i = end;
-            }
+        };
+        match state.iter_mut().find(|(p, _, _)| *p == property) {
+            Some((_, _, true)) if !important => {}
+            Some(entry) => (entry.1, entry.2) = (hiding, important),
+            None => state.push((property, hiding, important)),
         }
     }
-    let complete = !allowance.used_up();
-    (out, complete)
+    state.iter().any(|(_, hiding, _)| *hiding)
 }
 
 /// Text parts looked at per message; a message with more is cut there.
@@ -339,8 +661,7 @@ pub fn body(parts: &[Part], max_chars: usize) -> Body {
         }
         if is_html(part.content_type) {
             source = "html";
-            let (visible, complete) = strip_hidden(part.value);
-            truncated |= !complete;
+            let visible = visible_html(part.value);
             text.push_str(strip_invisible(&html_to_text(&visible)).trim());
         } else {
             text.push_str(&strip_invisible(part.value));
@@ -609,12 +930,302 @@ mod tests {
     }
 
     #[test]
-    fn stray_angle_brackets_cost_nothing() {
-        // Text with many `<` that start no tag is kept whole.
-        let page = format!("<p>{}end</p>", "1 < 2 and 3 <4; ".repeat(200));
-        let (visible, complete) = strip_hidden(&page);
-        assert!(complete);
-        assert_eq!(visible, page);
+    fn stray_angle_brackets_are_text() {
+        // Many `<` that start no tag cost nothing and are kept.
+        let text = "1 < 2 and 3 <4; ".repeat(200);
+        assert_eq!(text_of(&format!("<p>{text}end</p>")), format!("{text}end"));
+        assert_eq!(text_of("a <1> b <= c << d <"), "a <1> b <= c << d <");
+    }
+
+    /// Each of these was shown to the agent while a browser hides it (the
+    /// security review's probes). `ok` is visible, `SECRET` is not.
+    #[test]
+    fn what_a_browser_hides_is_not_passed_on() {
+        for (case, page) in [
+            (
+                "baseline",
+                "<p>ok</p><div style=\"display:none\">SECRET</div>",
+            ),
+            // A tag name ends at white space, `/` or `>`, not at a hyphen.
+            (
+                "custom element named like a void one",
+                "<p>ok</p><br-x style=\"display:none\">SECRET</br-x>",
+            ),
+            ("img-x", "<p>ok</p><img-x hidden>SECRET</img-x>"),
+            // Elements whose content is text, not markup.
+            (
+                "textarea",
+                "<p>ok</p><div hidden><textarea></div>SECRET</textarea></div>",
+            ),
+            (
+                "title",
+                "<p>ok</p><div hidden><title></div>SECRET</title></div>",
+            ),
+            ("xmp", "<p>ok</p><p hidden><xmp></p>SECRET</xmp></p>"),
+            // What a browser reads as a comment.
+            ("<!x", "<p>ok</p><div hidden><!x </div>SECRET</div>"),
+            ("<?x", "<p>ok</p><div hidden><?x </div>SECRET</div>"),
+            ("</ ", "<p>ok</p><div hidden></ </div>SECRET</div>"),
+            // CSS is not HTML: `<` means nothing in it.
+            (
+                "style with <",
+                "<p>ok</p><div style=\"a<b;display:none\">SECRET</div>",
+            ),
+            (
+                "style starting with <",
+                "<p>ok</p><div style=\"<;display:none\">SECRET</div>",
+            ),
+            // CSS escapes, and other ways to write zero.
+            (
+                "escaped property",
+                "<p>ok</p><div style=\"d\\isplay:none\">SECRET</div>",
+            ),
+            (
+                "escaped value",
+                "<p>ok</p><div style=\"display:n\\6f ne\">SECRET</div>",
+            ),
+            (
+                "escaped hex property",
+                "<p>ok</p><div style=\"\\64isplay:none\">SECRET</div>",
+            ),
+            (
+                "font-size +0",
+                "<p>ok</p><div style=\"font-size:+0\">SECRET</div>",
+            ),
+            (
+                "font-size 0e0",
+                "<p>ok</p><div style=\"font-size:0e0\">SECRET</div>",
+            ),
+            (
+                "font-size calc",
+                "<p>ok</p><div style=\"font-size:calc(0px)\">SECRET</div>",
+            ),
+            (
+                "font-size 0em",
+                "<p>ok</p><div style=\"font-size: 0em\">SECRET</div>",
+            ),
+            (
+                "opacity 0%",
+                "<p>ok</p><div style=\"opacity:0%\">SECRET</div>",
+            ),
+            (
+                "opacity -1",
+                "<p>ok</p><div style=\"opacity:-1\">SECRET</div>",
+            ),
+            (
+                "max-height -0",
+                "<p>ok</p><div style=\"max-height:-0px;overflow:hidden\">SECRET</div>",
+            ),
+            (
+                "empty declaration",
+                "<p>ok</p><div style=\"color:red;;display:none\">SECRET</div>",
+            ),
+            (
+                "important",
+                "<p>ok</p><div style=\"display:none!important\">SECRET</div>",
+            ),
+            (
+                "important wins over a later one",
+                "<p>ok</p><div style=\"display:none ! important;display:block\">SECRET</div>",
+            ),
+            (
+                "an invalid later value changes nothing",
+                "<p>ok</p><div style=\"display:none;display:blok\">SECRET</div>",
+            ),
+            (
+                "entity in the value",
+                "<p>ok</p><div style=\"visibility:&#72;idden\">SECRET</div>",
+            ),
+            (
+                "entity without semicolon",
+                "<p>ok</p><div style=\"display&#58none\">SECRET</div>",
+            ),
+            (
+                "named entity",
+                "<p>ok</p><div style=\"display&colon;none\">SECRET</div>",
+            ),
+            (
+                "semicolon inside a url",
+                "<p>ok</p><div style=\"background:url('a;b');display:none\">SECRET</div>",
+            ),
+            // Elements a browser never renders.
+            ("title outside head", "<title>SECRET</title><p>ok</p>"),
+            ("canvas", "<p>ok</p><canvas>SECRET</canvas>"),
+            ("dialog", "<p>ok</p><dialog>SECRET</dialog>"),
+            (
+                "datalist",
+                "<p>ok</p><datalist><option>SECRET</option></datalist>",
+            ),
+            ("iframe", "<p>ok</p><iframe>SECRET</iframe>"),
+            ("video", "<p>ok</p><video>SECRET</video>"),
+            ("audio", "<p>ok</p><audio>SECRET</audio>"),
+            ("noembed", "<p>ok</p><noembed>SECRET</noembed>"),
+            ("noframes", "<p>ok</p><noframes>SECRET</noframes>"),
+            ("svg desc", "<p>ok</p><svg><desc>SECRET</desc></svg>"),
+            ("template", "<p>ok</p><template>SECRET</template>"),
+            // Attribute text is no body text.
+            ("> in a quoted attribute", "<p title=\"a>SECRET\">ok</p>"),
+            (
+                "> in a single-quoted attribute",
+                "<p title='SECRET>'>ok</p>",
+            ),
+            // An end tag that never ends closes nothing.
+            (
+                "unterminated end tag",
+                "<p>ok</p><div hidden>x</div foo SECRET",
+            ),
+            ("upper case", "<p>ok</p><DIV HIDDEN>SECRET</DIV>"),
+            (
+                "hidden with a value",
+                "<p>ok</p><div hidden=until-found>SECRET</div>",
+            ),
+            (
+                "foreign content inside",
+                "<p>ok</p><span hidden><svg><span></span></svg>SECRET</span>",
+            ),
+            ("wrong end tag inside", "<b hidden>SECRET</i></b>ok"),
+        ] {
+            let t = text_of(page);
+            assert!(!t.contains("SECRET"), "{case}: {t:?}");
+            assert!(t.contains("ok"), "{case}: {t:?}");
+        }
+    }
+
+    /// The other direction: what a reader sees stays.
+    #[test]
+    fn what_a_browser_shows_is_kept() {
+        for (case, page, expected) in [
+            // Only the first of two style attributes counts.
+            (
+                "second style attribute",
+                "<div style=\"\" style=\"display:none\">shown</div>",
+                "shown",
+            ),
+            // A later valid declaration replaces an earlier one.
+            (
+                "overridden",
+                "<div style=\"display:none;display:block\">shown</div>",
+                "shown",
+            ),
+            (
+                "overridden size",
+                "<div style=\"font-size:0;font-size:12px\">shown</div>",
+                "shown",
+            ),
+            (
+                "opacity",
+                "<div style=\"opacity:0.01\">shown</div>",
+                "shown",
+            ),
+            (
+                "display in a url",
+                "<div style=\"background:url('x;display:none')\">shown</div>",
+                "shown",
+            ),
+            (
+                "display as a value",
+                "<div style=\"content:'display:none'\">shown</div>",
+                "shown",
+            ),
+            (
+                "unknown function",
+                "<div style=\"font-size:var(--x)\">shown</div>",
+                "shown",
+            ),
+            ("head never closed", "<head><p>shown</p>", "shown"),
+            (
+                "template then text",
+                "<template>x</template><p>shown</p>",
+                "shown",
+            ),
+            (
+                "dialog that is open",
+                "<dialog open>shown</dialog>",
+                "shown",
+            ),
+            (
+                "textarea",
+                "<textarea>shown <b>as typed</b></textarea>",
+                "shown <b>as typed</b>",
+            ),
+            ("xmp", "<xmp>1 &lt; <i>2</i></xmp>", "1 &lt; <i>2</i>"),
+            ("noscript", "<noscript>shown</noscript>", "shown"),
+            (
+                "balanced nesting",
+                "<div hidden><div></div></div>shown<div hidden></div>",
+                "shown",
+            ),
+            ("misnested end", "<b hidden><i>x</b>shown</i>", "shown"),
+            ("empty comment", "<!-->shown<!--->too", "showntoo"),
+            (
+                "entities in text",
+                "a &amp; b &lt;p&gt; &#x263A;",
+                "a & b <p> \u{263A}",
+            ),
+            (
+                "line breaks",
+                "one<br>two<p>three</p>four</br>five",
+                "one\ntwothree\nfour\nfive",
+            ),
+        ] {
+            assert_eq!(text_of(page), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn random_markup_does_not_panic() {
+        let alphabet = [
+            "<",
+            ">",
+            "/",
+            "!",
+            "-",
+            "&",
+            ";",
+            "#",
+            "x",
+            "'",
+            "\"",
+            "=",
+            " ",
+            "a",
+            "div",
+            "style",
+            "hidden",
+            "script",
+            "p",
+            "br",
+            "ü",
+            "日",
+            "display:none",
+            "/*",
+            "*/",
+            "head",
+            "template",
+            "\n",
+            "\u{0}",
+            "textarea",
+            "\\",
+            "(",
+            ")",
+            "?",
+            "title",
+        ];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..40_000 {
+            let n = (next() % 24) as usize;
+            let page: String = (0..n)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let b = body(&[html(&page)], 50);
+            assert!(b.text.chars().count() <= 50);
+        }
     }
 
     #[test]
@@ -631,6 +1242,22 @@ mod tests {
             "<script>",
             "<!--",
             "<a b='>' c=\"",
+            "<!",
+            "</",
+            "</ x",
+            "<?",
+            "&#x41;",
+            "&",
+            "<br hidden>",
+            "<b hidden></b>",
+            "<a b='</b><b hidden>",
+            "<!-- </b><b hidden>",
+            "<!--x--",
+            "<script></script",
+            "<b hidden><script></b>",
+            "<textarea>",
+            "<p style=\"a;b:c;\\64 \">",
+            "<p style=\"calc(calc(calc(\">",
         ] {
             // On its own, and inside an element that is being skipped.
             for prefix in ["", "<div hidden>"] {

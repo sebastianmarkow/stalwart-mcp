@@ -263,24 +263,48 @@ stalwart-mcp converts HTML bodies with `mail-parser` 0.11.9
   space collapses.
 - A `<` in running text starts a "tag" up to the next `>`; that text is lost
   [R: the library's source].
-- It keeps text hidden with CSS. So stalwart-mcp removes hidden elements
-  first (below).
+- It keeps text hidden with CSS, and it ends a tag at the first `>`, so text
+  in a quoted attribute can end up in the body. stalwart-mcp therefore never
+  gives it the source's own tags (below).
 
 ### Text a reader cannot see
 
-Before conversion, stalwart-mcp removes elements with the `hidden` attribute
-or an inline `style` of `display:none`, `visibility:hidden`, or a `font-size`,
-`max-height` or `opacity` of zero (read through entities and CSS comments),
-with everything inside them; one without an end tag hides the rest, as in a
-browser [T]. From every mail text and from calendar text it removes zero-width
-characters (U+200B to U+200F, U+2060, U+FEFF) and Unicode tag characters
-(U+E0000 to U+E007F) [T].
+`html_to_text` ends a tag at the first `>`, quoted or not, and knows nothing of
+what a browser hides. So stalwart-mcp reads the markup first, the way a
+browser's tokenizer does, and hands on a plain form: the text, bare tags, and
+nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
+
+- elements with the `hidden` attribute, or with an inline `style` (the first
+  one of a tag) that says `display:none`, `visibility:hidden` or `collapse`, a
+  `font-size` or `max-height` of zero, or an `opacity` of zero or less. The
+  style is read through character references, CSS escapes and comments; zero
+  may be written `0`, `+0`, `0e0`, `0px`, `0em`, `calc(0px)`; of several
+  declarations the last valid one counts unless an earlier one is
+  `!important`. A style value over 8 KiB is not read and counts as hiding;
+- elements a browser never renders: `script`, `style`, `title`, `template`,
+  `iframe`, `noembed`, `noframes`, `canvas`, `video`, `audio`, `datalist`,
+  `dialog` without `open`, and `desc` and `metadata` (SVG);
+- comments, including what a browser reads as one (`<!x …>`, `<?x …>`, `</`
+  before anything but a letter), and all attribute text.
+
+A hidden element without an end tag hides the rest, as in a browser.
+
+From every mail text and from calendar text stalwart-mcp also removes control
+characters other than line feed and tab, zero-width characters, the soft
+hyphen, invisible operators, filler characters, bidirectional controls,
+variation selectors and Unicode tag characters [T: `src/text.rs`].
 
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
-the background, by position or clipping, by a tiny non-zero size, or in
-images. The removal lowers the risk; it is no guarantee, and the tools say so.
-Removing U+200C/U+200D also breaks emoji joined with them and some Persian and
-Indic shaping in what the agent reads.
+the background, by position or clipping, by a tiny non-zero size, by a CSS
+function that cannot be evaluated (`var()`, `min()`), in a closed `details`,
+or in images. The removal lowers the risk; it is no guarantee, and the tools
+say so.
+
+**Hidden from the agent although a reader sees it** (the safe side): what
+follows a hidden `p`, `li` or `td` whose end tag is left out (a browser closes
+those at the next one); an element whose inline style is larger than 8 KiB.
+Removing joiners and variation selectors also breaks joined emoji and some
+Persian and Indic shaping in what the agent reads.
 
 ### Where a message comes from
 
