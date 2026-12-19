@@ -16,6 +16,8 @@ use support::stalwart::{
 };
 
 struct Setup {
+    /// App password with `MAIL_READ_PERMISSIONS`: the level below.
+    read: String,
     /// App password with `MAIL_WRITE_PERMISSIONS`.
     write: String,
     /// App password with `MAIL_SEND_PERMISSIONS`.
@@ -43,7 +45,11 @@ async fn setup() -> (&'static TestStalwart, &'static Setup) {
             if !using.iter().any(|c| c == "urn:stalwart:jmap") {
                 using.push("urn:stalwart:jmap".into());
             }
+            // All passwords are made here, one after the other and before
+            // any test runs: created while other requests changed the
+            // account, one was once answered `serverUnavailable`.
             Setup {
+                read: s.create_app_password(MAIL_READ_PERMISSIONS).await,
                 write: s.create_app_password(MAIL_WRITE_PERMISSIONS).await,
                 send: s.create_app_password(MAIL_SEND_PERMISSIONS).await,
                 inbox: s.mailbox_id("inbox").await,
@@ -356,7 +362,6 @@ async fn neither_password_reaches_other_data() {
 #[tokio::test]
 async fn read_password_cannot_do_what_write_adds() {
     let (s, t) = setup().await;
-    let read = s.create_app_password(MAIL_READ_PERMISSIONS).await;
     let id = create_draft(s, t, &t.write, "write scope: read password target").await;
     let calls = [
         (
@@ -370,7 +375,7 @@ async fn read_password_cannot_do_what_write_adds() {
         ("Email/set", json!({"destroy": [id]})),
         ("Identity/get", json!({})),
     ];
-    let out = run(s, t, Some(&read), &calls).await;
+    let out = run(s, t, Some(&t.read), &calls).await;
     for ((method, _), outcome) in calls.iter().zip(out) {
         assert_eq!(outcome, forbidden(), "{method} with the read password");
     }
