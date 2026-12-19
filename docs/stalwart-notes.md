@@ -249,8 +249,13 @@ without `Email/import` or `Email/set`.
   HTML side when a message has one** (`body_source: "html"`): it is what a
   person reading the message is shown, so a plain side saying something else
   would otherwise be all the agent sees. The plain side of such a message is
-  not shown. Before a draft is sent, both sides are checked for invisible
-  characters, though only the HTML side can be reviewed [T]. Stalwart turns HTML
+  not shown. Stalwart lists every HTML part of a `multipart/alternative` in
+  `htmlBody` (and every plain part in `textBody`) [T]; a mail client shows
+  the last alternative it can (RFC 2046), so stalwart-mcp reads the
+  `bodyStructure` and keeps, within one `multipart/alternative`, only the
+  last branch of the kind in use. Parts outside an alternative are all read. A draft
+  that is not one plain text part (a second version, HTML, an attachment)
+  is not sent at all (`not_plain_text`) [T]. Stalwart turns HTML
   into text only for `preview` (at most 256 characters), and that preview
   includes text hidden with CSS (`display:none`) [O]. stalwart-mcp therefore
   does not pass that preview on: `search_emails` fetches the first 32,768
@@ -330,17 +335,35 @@ nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
 
 A hidden element without an end tag hides the rest, as in a browser.
 
-From every mail text and from calendar text stalwart-mcp also removes control
-characters other than line feed and tab, zero-width characters, the soft
-hyphen, invisible operators, filler characters, bidirectional controls,
-variation selectors and Unicode tag characters [T: `src/text.rs`]. Two of
-them stay where emoji are written with them: one presentation selector
-(U+FE0E, U+FE0F) directly after a visible character, and a zero-width joiner
-(U+200D) between two emoji. Everywhere else they go: a second selector in a
-row, the other selectors (U+FE00 to U+FE0D, U+E0100 to U+E01EF), a joiner
-next to anything but emoji. The draft tools refuse what this removes, by the
-same function, so a draft holds exactly what `get_email` shows of it [T].
-What remains to hide data in is one selector per character.
+From every mail text and from calendar text stalwart-mcp also removes [T:
+`src/text.rs`]:
+
+- control characters other than line feed and tab;
+- every code point with the Unicode property Default_Ignorable_Code_Point
+  (Unicode 17.0.0, `DerivedCoreProperties.txt`): zero-width characters, the
+  soft hyphen, invisible operators, fillers, bidirectional controls,
+  variation selectors, tag characters, shorthand and musical format
+  controls, and the unassigned code points reserved for more (all of
+  U+E0000 to U+E0FFF);
+- four more that show nothing: U+FFF9 to U+FFFC, the blank braille pattern
+  U+2800, and the Egyptian hieroglyph format controls U+13430 to U+1343F;
+- combining marks (general categories Mn and Me, Unicode 17.0.0) beyond the
+  fourth in a row.
+
+Two of them stay where emoji are written with them: one presentation
+selector (U+FE0E, U+FE0F) directly after an emoji (U+1F000 to U+1FAFF,
+U+2600 to U+27BF) or after a keycap base (`0`-`9`, `#`, `*`), and a zero-width
+joiner (U+200D) between two emoji. Everywhere else they go. The draft tools
+refuse what this removes, by the same function, so a draft holds exactly
+what `get_email` shows of it [T].
+
+**What no character check closes:** a selector on an emoji or digit and a
+joiner between two emoji that do not join each carry a bit; spaces of
+different widths, the choice of words, punctuation and line breaks carry
+more. An agent that wants to encode data in a mail it may send can. The
+bound on that is who the mail can go to: `mail.send_allowed_recipients`.
+Emoji outside the two blocks above (arrows, `▶`, `™`) lose their selector
+when read and are refused with it in a draft.
 
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
 the background, by position or clipping, by a tiny non-zero size, by a CSS
@@ -366,15 +389,16 @@ always false; `mailbox_role`; and `sender_authentication`.
   header arrived with the message and can be forged (RFC 8601).
 - **Null for a message without any `Received` header** [T]: it did not come
   in over SMTP from outside.
-- **It can still be forged** [R]: an account on the same server submitted a
-  message (port 465, authenticated) carrying an `Authentication-Results`
-  header with the server's authserv-id; Stalwart added neither its own
-  header nor a `Received` one, and the forged results were shown. The
-  `Received` rule above covers exactly that case; a forger who adds a
-  `Received` line of their own passes it. `Email/import`, IMAP `APPEND` and
-  migrated archives keep whatever headers the message has, too. So on a
-  server with other local accounts, or with imported mail, treat
-  `sender_authentication` as forgeable. A trusted Sieve script that removes
+- **It can still be forged, and stalwart-mcp cannot close that** [R]: an
+  account on the same server submitted a message (port 465, authenticated)
+  carrying an `Authentication-Results` header with the server's authserv-id;
+  Stalwart added neither its own header nor a `Received` one, and the
+  forged results were shown. The `Received` rule above stops only the
+  forger who forgets that line: with a `Received` line of their own the
+  message is believed (re-probed). `Email/import`, IMAP `APPEND` and
+  migrated archives keep whatever headers a message has, too. **So set
+  `mail.authserv_id` only on a server with no other accounts and no
+  imported mail.** A trusted Sieve script that removes
   `Authentication-Results` on authenticated sessions (`deleteheader`) closes
   the local-submission path; stalwart-mcp does not install one.
 - What is reported [T]:
@@ -382,7 +406,8 @@ always false; `mailbox_role`; and `sender_authentication`.
     says the From domain is authentic. Stated twice in one header, it is
     not believed.
   - `spf`: the statement with `smtp.mailfrom`, with its `domain`. Stalwart
-    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…` [R]; the HELO
+    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…`, and quotes
+    a sender with unusual characters (`smtp.mailfrom="a=b@…"`) [R]; the HELO
     statement is used only when there is no envelope sender (`identity`
     says which). An SPF pass is for that domain, which an attacker chooses.
   - `dkim`: up to ten signatures, each `result` with the signing `domain`
@@ -450,6 +475,16 @@ On top of the read set [T]:
 - **Finding a request's earlier draft** [T]: stalwart-mcp reads `messageId`
   of the newest 500 drafts and compares here. It does not search by header:
   text search lags behind a new message (see "Reading").
+- **The key of the draft Message-IDs** is SHA-256 over a fixed label and the
+  app password. An offline guess of a request (to test for a Bcc, say) then
+  needs the app password; Stalwart generates those secrets randomly [O], so
+  that is as hard as guessing the password. A password chosen by a person
+  would make the ids guessable.
+- Messages can carry `Message-ID` headers of any size: 520 ids of about 900
+  characters in one folded header are stored as 520 `messageId` values, and
+  about 75 such messages in one answer exceed 32 MiB [R]. `create_draft`
+  reads the ids with the same ask-again split as message headers [T,
+  against a stand-in].
 - **`Email/query` cannot find a message by its `Message-ID`** [O]: the
   filter `{"header": ["Message-ID", <id>]}` (with or without angle brackets,
   or with the header name alone) and `{"text": <id>}` answer with an empty
@@ -494,7 +529,7 @@ On top of the read set [T]:
   and destroys. The refusal (`stateMismatch`, a method error) is tested
   against a stand-in only. The state is the account's, so any other mail
   change in between refuses the destroy; stalwart-mcp checks and tries
-  three times.
+  eight times.
 - `update_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
   leaves other keywords alone; replacing `mailboxIds` moves a message, also
   into a mailbox created a moment ago and into and out of Trash.

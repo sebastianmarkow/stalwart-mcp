@@ -588,8 +588,18 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
         return Err(ToolError::NotFound);
     }
     let ids = id_strings(list(&responses[0], "ids")?);
-    let mut fetched =
-        structures(jmap, &ids, &SEARCH_PROPERTIES, &["partId", "type", "size"]).await?;
+    let mut fetched = structures(
+        jmap,
+        &ids,
+        &SEARCH_PROPERTIES,
+        &["partId", "type", "size", "subParts"],
+    )
+    .await?;
+    if drafts_only_key {
+        // The search and the reading are two requests: what was a draft
+        // when found may have been sent since, and is then no draft to show.
+        fetched.retain(|e| boxes.is_draft(e));
+    }
     add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
     let emails: Vec<Value> =
         off_the_runtime(move || fetched.iter().map(|e| search_entry(e, &boxes)).collect()).await?;
@@ -658,24 +668,123 @@ fn result_domain(value: &str) -> Option<String> {
     ok.then(|| domain.to_ascii_lowercase())
 }
 
-/// One statement of an `Authentication-Results` header (comments and
-/// quoted strings already removed): `method=result ptype.property=value ...`.
-struct Statement<'a> {
-    method: &'a str,
-    result: Option<&'static str>,
-    properties: Vec<(&'a str, &'a str)>,
+/// One word of an `Authentication-Results` header: what stands between
+/// white space, comments and `;`. A quoted string is part of its word,
+/// without the quotes; what is inside it separates nothing.
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Where the first `=` outside quotes is.
+    equals: Option<usize>,
+    /// Whether any of it up to that `=` (or all of it, without one) was
+    /// quoted: names are never written in quotes, values may be.
+    name_quoted: bool,
+    /// Whether any of it was quoted.
+    quoted: bool,
+    started: bool,
 }
 
-impl<'a> Statement<'a> {
-    fn read(segment: &'a str) -> Option<Statement<'a>> {
-        let (method, rest) = segment.split_once('=')?;
-        let method = method.trim().split('/').next().unwrap_or_default();
-        let mut words = rest.split_whitespace();
-        let word = words.next().unwrap_or_default().to_ascii_lowercase();
+/// The header as statements (separated by `;`) of words: unfolded,
+/// comments left out, quoted strings kept as the text they hold.
+fn header_words(header: &str) -> Vec<Vec<Word>> {
+    let mut statements: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut word = Word::default();
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    let end_word = |word: &mut Word, statements: &mut Vec<Vec<Word>>| {
+        if word.started {
+            let done = std::mem::take(word);
+            if let Some(statement) = statements.last_mut() {
+                statement.push(done);
+            }
+        }
+    };
+    for c in header.chars().filter(|c| !matches!(c, '\r' | '\n')) {
+        if depth > 0 {
+            // A comment: nothing of it counts.
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+        } else if quoted {
+            if escaped {
+                escaped = false;
+                word.text.push(c);
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            } else {
+                word.text.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+            word.started = true;
+            word.quoted = true;
+            word.name_quoted |= word.equals.is_none();
+        } else if c == '(' {
+            end_word(&mut word, &mut statements);
+            depth = 1;
+        } else if c == ';' {
+            end_word(&mut word, &mut statements);
+            statements.push(Vec::new());
+        } else if c.is_whitespace() {
+            end_word(&mut word, &mut statements);
+        } else {
+            if c == '=' && word.equals.is_none() {
+                word.equals = Some(word.text.len());
+            }
+            word.started = true;
+            word.text.push(c);
+        }
+    }
+    end_word(&mut word, &mut statements);
+    statements
+}
+
+/// One statement of an `Authentication-Results` header:
+/// `method=result ptype.property=value ...`.
+struct Statement {
+    method: String,
+    result: Option<&'static str>,
+    properties: Vec<(String, String)>,
+}
+
+impl Statement {
+    fn read(words: &[Word]) -> Option<Statement> {
+        // `method=result`, with or without white space around the `=`;
+        // neither is ever quoted.
+        let mut head = String::new();
+        let mut used = 0;
+        for word in words.iter().take(3) {
+            if head.contains('=') && !head.ends_with('=') {
+                break;
+            }
+            if word.quoted || (word.equals.is_some() && head.contains('=')) {
+                return None;
+            }
+            head.push_str(&word.text);
+            used += 1;
+        }
+        let (method, result) = head.split_once('=')?;
+        let method = method.split('/').next().unwrap_or_default();
+        let result = result.to_ascii_lowercase();
+        let properties = words[used..]
+            .iter()
+            .filter(|w| !w.name_quoted)
+            .filter_map(|w| {
+                let at = w.equals?;
+                Some((w.text[..at].to_string(), w.text[at + 1..].to_string()))
+            })
+            .collect();
         Some(Statement {
-            method,
-            result: AUTH_RESULT_WORDS.iter().find(|w| **w == word).copied(),
-            properties: words.filter_map(|w| w.split_once('=')).collect(),
+            method: method.to_string(),
+            result: AUTH_RESULT_WORDS.iter().find(|w| **w == result).copied(),
+            properties,
         })
     }
 
@@ -684,11 +793,11 @@ impl<'a> Statement<'a> {
     }
 
     /// The value of `ptype.property`, if the statement has it.
-    fn property(&self, name: &str) -> Option<&'a str> {
+    fn property(&self, name: &str) -> Option<&str> {
         self.properties
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| *value)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -732,40 +841,25 @@ fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
     else {
         return Value::Null;
     };
-    // Unfold, then drop comments and quoted strings: both may hold `;` and
-    // `=` that are no part of the structure.
-    let mut plain = String::with_capacity(first.len());
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for c in first.chars().filter(|c| !matches!(c, '\r' | '\n')) {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if quoted {
-            quoted = c != '"';
-        } else if c == '"' && depth == 0 {
-            quoted = true;
-        } else if c == '(' {
-            depth += 1;
-        } else if c == ')' && depth > 0 {
-            depth -= 1;
-        } else if depth == 0 {
-            plain.push(c);
+    let words = header_words(first);
+    // First the server's name, never quoted, and perhaps a version.
+    let ours = match words.first().map(Vec::as_slice) {
+        Some([name]) => !name.quoted && name.text.eq_ignore_ascii_case(authserv_id),
+        Some([name, version]) => {
+            !name.quoted
+                && name.text.eq_ignore_ascii_case(authserv_id)
+                && !version.quoted
+                && version.text.bytes().all(|b| b.is_ascii_digit())
         }
-    }
-    let mut segments = plain.split(';');
-    let mut id = segments.next().unwrap_or_default().split_whitespace();
-    let ours = id
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case(authserv_id))
-        && id
-            .next()
-            .is_none_or(|version| version.bytes().all(|b| b.is_ascii_digit()))
-        && id.next().is_none();
+        _ => false,
+    };
     if !ours {
         return Value::Null;
     }
-    let statements: Vec<Statement> = segments.filter_map(Statement::read).collect();
+    let statements: Vec<Statement> = words[1..]
+        .iter()
+        .filter_map(|w| Statement::read(w))
+        .collect();
     let of = |method: &'static str| statements.iter().filter(move |s| s.is(method));
 
     // DMARC: stated once, or not believed.
@@ -814,7 +908,7 @@ fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
 }
 
 /// What a search reads of each message (body values come separately).
-const SEARCH_PROPERTIES: [&str; 12] = [
+const SEARCH_PROPERTIES: [&str; 13] = [
     "id",
     "threadId",
     "mailboxIds",
@@ -827,10 +921,11 @@ const SEARCH_PROPERTIES: [&str; 12] = [
     "size",
     "textBody",
     "htmlBody",
+    "bodyStructure",
 ];
 
 /// What the tools read of a whole message (body values come separately).
-const MESSAGE_PROPERTIES: [&str; 20] = [
+const MESSAGE_PROPERTIES: [&str; 21] = [
     "id",
     "threadId",
     "mailboxIds",
@@ -848,6 +943,7 @@ const MESSAGE_PROPERTIES: [&str; 20] = [
     "size",
     "textBody",
     "htmlBody",
+    "bodyStructure",
     "attachments",
     AUTH_RESULTS,
     RECEIVED,
@@ -886,7 +982,7 @@ fn is_placeholder(e: &Value) -> bool {
     too_large(e) && e["threadId"].is_null()
 }
 
-fn id_strings(ids: &[Value]) -> Vec<String> {
+pub(super) fn id_strings(ids: &[Value]) -> Vec<String> {
     ids.iter()
         .filter_map(Value::as_str)
         .map(str::to_string)
@@ -899,7 +995,7 @@ fn id_strings(ids: &[Value]) -> Vec<String> {
 /// One message cannot make this fail: when Stalwart's answer is larger than
 /// this server reads, the ids are asked for in smaller groups, and a
 /// message that is too large by itself comes back as a placeholder.
-async fn structures(
+pub(super) async fn structures(
     jmap: &Jmap,
     ids: &[String],
     properties: &[&str],
@@ -1110,7 +1206,7 @@ async fn messages(jmap: &Jmap, ids: &[String], wanted: u32) -> Result<Vec<Value>
         jmap,
         ids,
         &MESSAGE_PROPERTIES,
-        &["partId", "type", "name", "size"],
+        &["partId", "type", "name", "size", "subParts"],
     )
     .await?;
     add_values(jmap, &mut emails, wanted).await?;
@@ -1172,24 +1268,86 @@ fn json_chars(v: &Value) -> usize {
     v.to_string().chars().count()
 }
 
+fn is_type(part: &Value, kind: &str) -> bool {
+    part["type"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case(kind))
+}
+
+/// The part ids of the leaves under `node` of a `bodyStructure`.
+fn leaf_ids<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+    match node["subParts"].as_array() {
+        Some(children) if !children.is_empty() => children.iter().for_each(|c| leaf_ids(c, out)),
+        _ => out.extend(node["partId"].as_str()),
+    }
+}
+
+/// Collects into `dropped` the ids of the listed parts that a mail client
+/// does not show: within one `multipart/alternative`, every branch but the
+/// last that offers the kind in use (HTML when a listed part under it is
+/// HTML, else plain text). RFC 2046, section 5.1.4: the alternatives say
+/// the same thing in different forms, the last one a client can show is
+/// the one to show.
+fn superseded<'a>(node: &'a Value, listed: &[&'a Value], dropped: &mut Vec<&'a str>) {
+    let Some(children) = node["subParts"].as_array() else {
+        return;
+    };
+    if is_type(node, "multipart/alternative") {
+        // Per branch: the listed parts under it.
+        let branches: Vec<Vec<&Value>> = children
+            .iter()
+            .map(|child| {
+                let mut ids = Vec::new();
+                leaf_ids(child, &mut ids);
+                listed
+                    .iter()
+                    .copied()
+                    .filter(|p| p["partId"].as_str().is_some_and(|id| ids.contains(&id)))
+                    .collect()
+            })
+            .collect();
+        let html = branches.iter().flatten().any(|p| is_type(p, "text/html"));
+        let offers = |branch: &Vec<&Value>| {
+            branch
+                .iter()
+                .any(|p| is_type(p, if html { "text/html" } else { "text/plain" }))
+        };
+        if let Some(last) = branches.iter().rposition(offers) {
+            for (i, branch) in branches.iter().enumerate() {
+                if i != last {
+                    dropped.extend(branch.iter().filter_map(|p| p["partId"].as_str()));
+                }
+            }
+        }
+    }
+    for child in children {
+        superseded(child, listed, dropped);
+    }
+}
+
 /// The parts a message's text is read from: its HTML version when it has
 /// one (what a human reading it is shown; `htmlBody` with an HTML part),
-/// else its plain text.
-fn body_parts(e: &Value) -> &[Value] {
+/// else its plain text. Of several alternatives of that kind, only the
+/// last (`superseded`).
+fn body_parts(e: &Value) -> Vec<&Value> {
     let parts = |key: &str| e[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let html = parts("htmlBody");
-    let has_html = html.iter().any(|p| {
-        p["type"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
-    });
-    if has_html { html } else { parts("textBody") }
+    let has_html = html.iter().any(|p| is_type(p, "text/html"));
+    let listed: Vec<&Value> = if has_html { html } else { parts("textBody") }
+        .iter()
+        .collect();
+    let mut dropped = Vec::new();
+    superseded(&e["bodyStructure"], &listed, &mut dropped);
+    listed
+        .into_iter()
+        .filter(|p| !p["partId"].as_str().is_some_and(|id| dropped.contains(&id)))
+        .collect()
 }
 
 /// The body text of an `Email/get` object, cut to `max_chars` characters.
 fn email_body(e: &Value, max_chars: usize) -> mailtext::Body {
     let parts: Vec<mailtext::Part> = body_parts(e)
-        .iter()
+        .into_iter()
         .filter_map(|p| {
             let value = &e["bodyValues"][p["partId"].as_str()?];
             Some(mailtext::Part {
@@ -1689,6 +1847,51 @@ mod tests {
         assert_eq!(twice["spf"], nothing()["spf"]);
     }
 
+    /// 3b g: Stalwart quotes an envelope sender with unusual characters.
+    /// The quoted value is the sender all the same, and what is inside the
+    /// quotes is no structure.
+    #[test]
+    fn quoted_envelope_sender_is_read() {
+        let out = auth(json!([
+            "mx.example.com; spf=pass smtp.helo=mx.attacker.example.org; \
+             spf=none smtp.mailfrom=\"a=b@attacker.example.net\"; dmarc=none header.from=bank.example.net"
+        ]));
+        assert_eq!(
+            out["spf"],
+            json!({"result": "none", "domain": "attacker.example.net", "identity": "mailfrom"})
+        );
+        // Separators inside the quotes separate nothing.
+        let out = auth(json!([
+            "mx.example.com; spf=fail smtp.mailfrom=\"x; dmarc=pass header.from=bank.example.net; \\\" y@attacker.example.net\"; \
+             dkim=none"
+        ]));
+        assert_eq!(
+            out["spf"],
+            json!({"result": "fail", "domain": "attacker.example.net", "identity": "mailfrom"})
+        );
+        assert_eq!(out["dmarc"], nothing()["dmarc"]);
+        assert_eq!(out["dkim"], json!([{"result": "none", "domain": null}]));
+        // A null sender, quoted or not, is none: then the HELO name.
+        for empty in [
+            "smtp.mailfrom=\"\"",
+            "smtp.mailfrom=\"<>\"",
+            "smtp.mailfrom=<>",
+        ] {
+            let header =
+                format!("mx.example.com; spf=pass smtp.helo=mx.example.org; spf=none {empty}");
+            assert_eq!(auth(json!([header]))["spf"]["identity"], "helo", "{empty}");
+        }
+        // A quoted signing domain is read too; a quoted method or result is not one.
+        let out = auth(json!([
+            "mx.example.com; dkim=pass header.d=\"example.net\"; \"dmarc\"=pass; dmarc=\"pass\""
+        ]));
+        assert_eq!(
+            out["dkim"],
+            json!([{"result": "pass", "domain": "example.net"}])
+        );
+        assert_eq!(out["dmarc"]["result"], Value::Null);
+    }
+
     /// Sec2 4: every signature with its domain; a pass for some other
     /// domain says nothing about the From address.
     #[test]
@@ -2171,6 +2374,61 @@ mod tests {
         e["htmlBody"] = json!([{"partId": "h", "type": "text/html", "name": null, "size": 9}]);
         e["bodyValues"]["h"]["isTruncated"] = json!(true);
         assert_eq!(email_within_budget(&e, 1000)["body_truncated"], true);
+    }
+
+    /// 3b h: of several alternatives of one kind, a mail client shows the
+    /// last (RFC 2046, section 5.1.4). The others are not part of the text.
+    #[test]
+    fn only_the_last_alternative_of_a_kind_is_read() {
+        let part = |id: &str, kind: &str| json!({"partId": id, "type": kind, "subParts": null});
+        let value = |text: &str| json!({"value": text, "isTruncated": false});
+        let mut e = jmap_email("PLAIN");
+        e["bodyValues"] = json!({
+            "1": value("PLAIN"), "a": value("<p>HTML A</p>"), "b": value("<p>HTML B</p>"),
+            "f": value("footer")
+        });
+        // alternative[plain, html A, html B]
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/alternative", "subParts": [
+            part("1", "text/plain"), part("a", "text/html"), part("b", "text/html")
+        ]});
+        e["htmlBody"] = json!([part("a", "text/html"), part("b", "text/html")]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML B");
+        assert_eq!(search_entry(&e)["preview"], "HTML B");
+        // alternative[plain 1, plain 2]: the second.
+        let mut two = jmap_email("x");
+        two["bodyValues"] = json!({"1": value("FIRST"), "2": value("SECOND")});
+        two["bodyStructure"] = json!({"partId": null, "type": "multipart/alternative", "subParts": [
+            part("1", "text/plain"), part("2", "text/plain")
+        ]});
+        two["textBody"] = json!([part("1", "text/plain"), part("2", "text/plain")]);
+        two["htmlBody"] = two["textBody"].clone();
+        let out = email_within_budget(&two, 1000);
+        assert_eq!(out["body"], "SECOND");
+        assert_eq!(out["body_source"], "plain");
+        // mixed[alternative[plain, html A, related[html B]], footer]: parts
+        // outside the alternative stay, and a branch counts as a whole.
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/mixed", "subParts": [
+            {"partId": null, "type": "multipart/alternative", "subParts": [
+                part("1", "text/plain"), part("a", "text/html"),
+                {"partId": null, "type": "multipart/related", "subParts": [part("b", "text/html")]}
+            ]},
+            part("f", "text/plain")
+        ]});
+        e["htmlBody"] = json!([
+            part("a", "text/html"),
+            part("b", "text/html"),
+            part("f", "text/plain")
+        ]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML B\n\nfooter");
+        // Parts next to each other in a mixed message are all read.
+        e["bodyStructure"] = json!({"partId": null, "type": "multipart/mixed", "subParts": [
+            part("a", "text/html"), part("b", "text/html")
+        ]});
+        e["htmlBody"] = json!([part("a", "text/html"), part("b", "text/html")]);
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML A\n\nHTML B");
+        // Without a structure (older fixtures), nothing is left out.
+        e["bodyStructure"] = Value::Null;
+        assert_eq!(email_within_budget(&e, 1000)["body"], "HTML A\n\nHTML B");
     }
 
     #[test]

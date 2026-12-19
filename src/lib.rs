@@ -11,4 +11,5 @@ pub mod mailtext;
 pub mod mcp;
 pub mod text;
 pub mod tools;
+mod unicode_tables;
 mod upstream;

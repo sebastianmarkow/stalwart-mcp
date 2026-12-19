@@ -175,6 +175,23 @@ pub fn refusal(spec: &ToolSpec, access: Access, mail: MailAccess) -> Option<Tool
     }
 }
 
+/// Whether an error says the call changed nothing at Stalwart. A count
+/// taken for the call (a deletion) is given back for these, and for no
+/// other: after a timeout or an upstream error the change may have
+/// happened.
+pub fn changed_nothing(e: &ToolError) -> bool {
+    matches!(
+        e,
+        ToolError::Refused { .. }
+            | ToolError::InvalidArgument(_)
+            | ToolError::InvalidId
+            | ToolError::NotFound
+            | ToolError::Conflict
+            | ToolError::MailNotEnabled
+            | ToolError::ReadOnlyKey
+    )
+}
+
 /// The tools a key with these levels may see and call.
 pub fn visible(specs: Vec<ToolSpec>, access: Access, mail: MailAccess) -> Vec<ToolSpec> {
     specs
@@ -263,7 +280,7 @@ pub async fn call(
         "get_thread" => mail::get_thread(ctx, args).await,
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
-        "update_email" => mail_write::update_email(ctx, args).await,
+        "update_email" => mail_write::update_email(ctx, caller, args).await,
         "send_draft" => mail_send::send_draft(ctx, caller, args).await,
         other => Err(ToolError::InvalidArgument(format!(
             "unknown tool {other:?}"
@@ -382,6 +399,30 @@ mod tests {
             spec("w", Access::Write),
             mail_spec("m", Access::Read, MailAccess::Read),
         ]
+    }
+
+    /// 3b d: which errors give a deletion back.
+    #[test]
+    fn only_errors_that_changed_nothing_give_a_count_back() {
+        for nothing in [
+            ToolError::refused("x", "y"),
+            ToolError::InvalidArgument("x".into()),
+            ToolError::InvalidId,
+            ToolError::NotFound,
+            ToolError::Conflict,
+            ToolError::MailNotEnabled,
+            ToolError::ReadOnlyKey,
+        ] {
+            assert!(changed_nothing(&nothing), "{nothing:?}");
+        }
+        for unknown in [
+            ToolError::Upstream,
+            ToolError::UpstreamTooLarge,
+            ToolError::UpstreamAuth,
+            ToolError::UpstreamForbidden,
+        ] {
+            assert!(!changed_nothing(&unknown), "{unknown:?}");
+        }
     }
 
     #[test]

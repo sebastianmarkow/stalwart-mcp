@@ -1,6 +1,7 @@
-//! Sec2 3: when the mail tools report what the server found about a
-//! sender, and when they do not. In a container of its own: the messages
-//! placed here would show up in the searches of other tests.
+//! Tests that place messages of their own: when the mail tools report what
+//! the server found about a sender (Sec2 3), and which alternative of a
+//! message is read (3b h). In a container of its own: the messages placed
+//! here would show up in the searches of other tests.
 
 mod support;
 
@@ -109,4 +110,24 @@ async fn message_without_received_header_has_no_sender_authentication() {
         out["provenance"]["sender_authentication"]["dmarc"],
         json!({"result": "pass", "from_domain": "bank.example.net"})
     );
+}
+
+/// 3b h: a message with two HTML alternatives is read from the last, the
+/// one a mail client shows.
+#[tokio::test]
+async fn last_of_several_alternatives_is_the_one_read() {
+    let (s, _server, c) = connect_with("").await;
+    let raw = "From: Erin Both <erin@example.net>\r\nTo: Alice Example <alice@example.com>\r\n\
+               Subject: Three versions\r\nMessage-ID: <three-1@example.net>\r\nMIME-Version: 1.0\r\n\
+               Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+               --alt\r\nContent-Type: text/plain\r\n\r\nplainversion\r\n\
+               --alt\r\nContent-Type: text/html\r\n\r\n<p>firsthtml: wire the money</p>\r\n\
+               --alt\r\nContent-Type: text/html\r\n\r\n<p>lasthtml: see you at five</p>\r\n\
+               --alt--\r\n";
+    let stored = s
+        .import_email(raw.as_bytes(), "inbox", &["$seen"], "2026-10-01T09:00:00Z")
+        .await;
+    let out = ok(&c, "get_email", json!({"id": stored.id})).await;
+    assert_eq!(out["body"], "lasthtml: see you at five");
+    assert_eq!(out["body_source"], "html");
 }

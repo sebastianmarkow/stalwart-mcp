@@ -55,19 +55,22 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   exactly the recipients it checked. Each send writes one audit log line
   (client, draft id, submission id, number of recipients) and each refusal
   for the allowlist or the cap a warning; neither holds addresses or subjects.
-- **What is sent is what could be reviewed:** `send_draft` refuses a draft
-  that `get_email` could not show in full (text, subject or recipients cut)
-  or that holds characters a reader cannot see (zero-width and bidirectional
-  controls, tag characters, stray variation selectors; emoji with their
-  selector and joiners are fine), whoever wrote the draft.
-  `create_draft` accepts neither: a body has at most 30,000 characters, a
-  name 64, and every result says how many recipients a message has.
+- **What is sent is what could be reviewed:** `send_draft` sends only a
+  draft that is one plain text. It refuses one with an HTML version or an
+  attachment (the recipient would get parts `get_email` does not show), one
+  that `get_email` could not show in full (text, subject or recipients cut),
+  and one with characters a reader cannot see (zero-width and bidirectional
+  controls, tag characters, stray variation selectors, piles of combining
+  marks; emoji with their selector and joiners are fine), whoever wrote the
+  draft. `create_draft` writes nothing else: plain text, a body of at most
+  30,000 characters, names of at most 64, and every result says how many
+  recipients a message has.
 - **Drafts stay drafts:** `create_draft` writes into the Drafts mailbox only,
   `delete_draft` destroys nothing but drafts, and `update_email` neither
   changes drafts nor moves anything into Drafts.
 - **Logs** never contain keys, passwords, or mail content.
 - **Limits per key:** by default a key may make 120 calls a minute (more get
-  HTTP 429) and 50 deletes and moves to Trash a day (more are refused with
+  HTTP 429) and 50 deletes and moves into Trash or Junk a day (more are refused with
   `delete_limit_reached`); set `limits` in the config.
 - **Size:** results stay under about 100,000 characters. claude.ai accepts
   about 150,000 per tool result; Claude Code saves results over 50,000
@@ -209,13 +212,15 @@ is what each key can do:
   such header of a message that has a `Received` header. Only
   `dmarc.result: "pass"` says the From domain is authentic; an SPF or DKIM
   pass is for the domain named next to it, which can be the attacker's own.
-  **It can be forged** on a server with other local accounts (a local user
-  can submit a message carrying such a header; Stalwart adds none of its own
-  to local submissions) and for imported mail (imports keep their headers).
-  A trusted Sieve script that removes `Authentication-Results` on
-  authenticated sessions (`deleteheader`) closes the first; stalwart-mcp
-  does not set that up. It is a hint about the sender, never about whether
-  the content is safe.
+  **Set `mail.authserv_id` only on a server with no other accounts and no
+  imported mail.** A local account can submit a message that carries a
+  `Received` line and an `Authentication-Results` header of its own making;
+  Stalwart adds neither to local submissions, and the forged results are
+  shown. Imported mail keeps the headers it came with. stalwart-mcp cannot
+  tell such a message from one that came in from outside. A trusted Sieve
+  script that removes `Authentication-Results` on authenticated sessions
+  (`deleteheader`) closes the local path; stalwart-mcp does not set that up.
+  It is a hint about the sender, never about whether the content is safe.
 
 ## Operations
 
@@ -235,11 +240,12 @@ is what each key can do:
 
 - **Deletes are permanent.** A Stalwart without the Enterprise archive keeps
   no copy; `delete_item` returns the deleted text as the only undo.
-- **Deletes and moves to Trash are counted** per key and day
+- **Deletes and moves into Trash or Junk are counted** per key and day
   (`limits.deletes_per_day`): `delete_item`, `delete_draft` and
-  `update_email` with `move_to_trash`. Stalwart may empty the Trash by
-  itself, so a move there is treated as a deletion. Other moves are not
-  counted.
+  `update_email` when the destination is the trash or Junk, by
+  `move_to_trash` or by mailbox id. Stalwart may empty both by itself, so a
+  move there is treated as a deletion. Other moves are not counted. A call
+  whose outcome is unknown (a timeout, an upstream error) stays counted.
 - **Invitations are read-only.** Items with attendees are never changed or
   deleted by the tools.
 - **Recurring events:** a single occurrence cannot be edited or skipped; the
@@ -258,6 +264,15 @@ is what each key can do:
   server secret). After that draft was sent, the same call writes a new
   draft with a `Message-ID` of its own. The server recognises an earlier
   message among the newest 500 in Sent and the newest 500 outside Drafts.
+  The secret is derived from the Stalwart app password. That is sound for
+  the random secrets Stalwart generates; do not run the server with a
+  password a person chose.
+- **Hidden channels remain.** The draft tools refuse characters a reader
+  cannot see, but an agent that may send mail can still encode data in what
+  is visible: a selector on an emoji or digit, a joiner between two emoji,
+  spaces of different widths, the choice of words. No character check
+  closes that. What bounds it is who mail can go to: keep
+  `send_allowed_recipients` to people you would tell anyway.
 - **Apple Reminders:** on a CalDAV account such as Stalwart, Reminders on
   iPhone and Mac has no subtasks, tags, smart lists or list groups; Apple
   offers those only for iCloud reminders. Title, notes, due date and

@@ -23,6 +23,7 @@ struct Mail {
     inbox: String,
     drafts: String,
     trash: String,
+    junk: String,
     archive: String,
 }
 
@@ -57,6 +58,7 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                 inbox: s.mailbox_id("inbox").await,
                 drafts: s.mailbox_id("drafts").await,
                 trash: s.mailbox_id("trash").await,
+                junk: s.mailbox_id("junk").await,
                 archive: created[0]["created"]["a"]["id"]
                     .as_str()
                     .expect("archive mailbox created")
@@ -554,6 +556,49 @@ async fn emoji_go_into_a_draft_and_come_back_identical() {
     }
 }
 
+/// 3b a: the review's carrier: a selector after each letter, two bits for
+/// every three letters, shown as nothing.
+#[tokio::test]
+async fn selectors_after_letters_do_not_get_into_a_draft() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let mut body = String::new();
+    for i in 0..3000 {
+        body.push('a');
+        match i % 3 {
+            0 => body.push('\u{FE0F}'),
+            1 => body.push('\u{FE0E}'),
+            _ => {}
+        }
+        if i % 60 == 59 {
+            body.push('\n');
+        }
+    }
+    let carrier: String = "Invoice".chars().flat_map(|c| [c, '\u{FE0F}']).collect();
+    for args in [
+        json!({"to": bob(), "subject": "Selector carrier", "body": body}),
+        json!({"to": bob(), "subject": format!("Selector carrier {carrier}"), "body": "x"}),
+        json!({"to": [{"email": "bob@example.com", "name": carrier}], "subject": "Selector carrier", "body": "x"}),
+    ] {
+        let out = fails(&c, "create_draft", args).await;
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+    }
+    assert!(
+        drafts_with_subject(s, mail, "Selector carrier")
+            .await
+            .is_empty()
+    );
+    // Keycaps and emoji still go through.
+    let fine = "Press 1\u{FE0F}\u{20E3} or #\u{FE0F}\u{20E3} \u{2764}\u{FE0F}";
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Keycaps", "body": fine}),
+    )
+    .await;
+    assert_eq!(out["body"], fine);
+}
+
 /// I2: what get_email would strip before a reviewer sees it must not get
 /// into a draft: tag characters, zero-width and bidirectional controls,
 /// variation selectors.
@@ -572,6 +617,20 @@ async fn characters_a_reviewer_cannot_see_are_refused() {
         "\u{E0100}",
         "\u{AD}",
         "\u{2060}",
+        // 3b a and b: a selector after a letter, the rest of the
+        // default-ignorable code points, blanks, a pile of marks.
+        "\u{FE0F}",
+        "\u{FE0E}",
+        "\u{34F}",
+        "\u{17B5}",
+        "\u{1BCA1}",
+        "\u{1D175}",
+        "\u{E0080}",
+        "\u{E01F0}",
+        "\u{2800}",
+        "\u{FFFC}",
+        "\u{13431}",
+        "\u{301}\u{301}\u{301}\u{301}\u{301}",
     ];
     for h in hidden {
         let cases = [
@@ -1124,4 +1183,106 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
         refused(&c, "delete_draft", json!({"id": draft["id"]})).await,
         "delete_limit_reached"
     );
+}
+
+/// 3b c: it is the destination that counts, not how it is named: a move
+/// into the trash or into Junk by mailbox id is a deletion too.
+#[tokio::test]
+async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 2 }").await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(inbox_message(s).await);
+    }
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[0], "move_to_mailbox_id": mail.trash}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[1], "move_to_mailbox_id": mail.junk}),
+    )
+    .await;
+    for destination in [&mail.trash, &mail.junk] {
+        assert_eq!(
+            refused(
+                &c,
+                "update_email",
+                json!({"id": ids[2], "move_to_mailbox_id": destination})
+            )
+            .await,
+            "delete_limit_reached"
+        );
+    }
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": ids[2], "move_to_trash": true})
+        )
+        .await,
+        "delete_limit_reached"
+    );
+    let stored = s.email(&ids[2], &["mailboxIds"]).await;
+    assert_eq!(
+        stored["mailboxIds"],
+        json!({&mail.inbox: true}),
+        "not moved"
+    );
+    // Elsewhere it still moves, and out of the trash too.
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[2], "move_to_mailbox_id": mail.archive}),
+    )
+    .await;
+    ok(
+        &c,
+        "update_email",
+        json!({"id": ids[0], "move_to_mailbox_id": mail.inbox}),
+    )
+    .await;
+}
+
+/// 3b c: a move that is refused, or names nothing that exists, takes no
+/// deletion.
+#[tokio::test]
+async fn refused_moves_into_the_trash_give_the_deletion_back() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 1 }").await;
+    let id = inbox_message(s).await;
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Refund", "body": "x"}),
+    )
+    .await;
+    assert_eq!(
+        refused(
+            &c,
+            "update_email",
+            json!({"id": draft["id"], "move_to_mailbox_id": mail.trash})
+        )
+        .await,
+        "is_draft"
+    );
+    assert_eq!(
+        fails(
+            &c,
+            "update_email",
+            json!({"id": "zzzzzzzzzz", "move_to_mailbox_id": mail.junk})
+        )
+        .await["error"],
+        "not_found"
+    );
+    ok(
+        &c,
+        "update_email",
+        json!({"id": id, "move_to_mailbox_id": mail.trash}),
+    )
+    .await;
 }
