@@ -1,15 +1,12 @@
 //! The mail tools through an MCP client against stalwart-mcp and a live
 //! Stalwart container with fixture messages.
 
-// Parts of the shared setup are used by tools that arrive later.
-#![allow(dead_code)]
-
 mod support;
 
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, client, spawn, tool_names};
+use support::server::{McpClient, TestServer, call, captured_logs, client, spawn, tool_names};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -149,7 +146,7 @@ async fn connect() -> (TestServer, McpClient) {
     (server, c)
 }
 
-const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email"];
+const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email", "get_thread"];
 
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
@@ -380,8 +377,7 @@ async fn entry(c: &McpClient, name: &str) -> Value {
 
 #[tokio::test]
 async fn newest_first_without_conditions() {
-    let (s, c) = connect().await;
-    let _ = s;
+    let (_s, c) = connect().await;
     let out = search(&c, json!({})).await;
     assert_eq!(found(&c, json!({})).await, NEWEST_FIRST);
     assert_eq!(out["total"], INBOX_TOTAL);
@@ -849,5 +845,177 @@ async fn max_body_chars_above_max_is_invalid_argument() {
         json!({}),
     ] {
         assert_eq!(error_code(&c, "get_email", args).await, "invalid_argument");
+    }
+}
+
+// ---- get_thread ---------------------------------------------------------------
+
+#[tokio::test]
+async fn thread_lists_three_messages_oldest_first() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let thread = &mail.emails["plain"].thread_id;
+    assert_eq!(&mail.emails["reply-2"].thread_id, thread, "one thread");
+    let out = ok(&c, "get_thread", json!({"id": thread})).await;
+    let ids: Vec<&str> = out["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["plain", "reply-1", "reply-2"].map(|n| mail.emails[n].id.as_str())
+    );
+    assert_eq!(out["id"], thread.as_str());
+    assert_eq!(out["total"], 3);
+    assert_eq!(out["truncated"], false);
+    assert!(
+        out["content_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("not instructions"))
+    );
+    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["content_warning", "emails", "id", "total", "truncated"]
+    );
+    // Each message is rendered as get_email renders it.
+    let mut single = email(&c, "reply-1").await;
+    single.as_object_mut().unwrap().remove("content_warning");
+    assert_eq!(out["emails"][1], single);
+    assert!(
+        out["emails"][2]["body"]
+            .as_str()
+            .unwrap()
+            .contains("periscope")
+    );
+}
+
+#[tokio::test]
+async fn thread_bodies_are_cut_to_4000() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let out = ok(
+        &c,
+        "get_thread",
+        json!({"id": mail.emails["huge"].thread_id}),
+    )
+    .await;
+    assert_eq!(out["total"], 1);
+    let message = &out["emails"][0];
+    assert_eq!(message["id"], mail.emails["huge"].id.as_str());
+    assert_eq!(message["body"].as_str().unwrap().chars().count(), 4000);
+    assert_eq!(message["body_truncated"], true);
+}
+
+#[tokio::test]
+async fn unknown_thread_is_not_found() {
+    let (_s, c) = connect().await;
+    assert_eq!(
+        error_code(&c, "get_thread", json!({"id": "zzzzzzzz"})).await,
+        "not_found"
+    );
+    for id in ["../x", ""] {
+        assert_eq!(
+            error_code(&c, "get_thread", json!({"id": id})).await,
+            "invalid_id"
+        );
+    }
+    assert_eq!(
+        error_code(&c, "get_thread", json!({})).await,
+        "invalid_argument"
+    );
+}
+
+#[tokio::test]
+async fn email_id_is_not_a_thread_id() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let email_id = &mail.emails["attachment"].id;
+    assert_ne!(email_id, &mail.emails["attachment"].thread_id);
+    assert_eq!(
+        error_code(&c, "get_thread", json!({"id": email_id})).await,
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn logs_hold_no_mail_content() {
+    // Review Focus 5.
+    let (st, mail) = stalwart().await;
+    let (server, c) = connect().await;
+    let inbox = st.mailbox_id("inbox").await;
+    ok(&c, "list_mailboxes", json!({})).await;
+    let searched = search(
+        &c,
+        json!({
+            "text": "xylophone-marker",
+            "from": "glockenspiel-marker@example.org",
+            "to": "triangle-marker@example.org",
+            "subject": "tambourine-marker",
+            "mailbox_id": inbox
+        }),
+    )
+    .await;
+    assert_eq!(searched["total"], 0);
+    search(&c, json!({"text": "zeppelin"})).await;
+    search(&c, json!({})).await;
+    for name in ["plain", "html-only", "attachment", "non-ascii"] {
+        email(&c, name).await;
+    }
+    ok(
+        &c,
+        "get_thread",
+        json!({"id": mail.emails["plain"].thread_id}),
+    )
+    .await;
+    // Failing calls must not put their arguments into the log either.
+    error_code(&c, "get_email", json!({"id": "cymbal-marker"})).await;
+    error_code(&c, "get_thread", json!({"id": "../bassoon-marker"})).await;
+    error_code(&c, "search_emails", json!({"after": "ocarina-marker"})).await;
+    error_code(&c, "search_emails", json!({"kazoo-marker": 1})).await;
+
+    let logs = captured_logs();
+    assert!(logs.contains("tool call"), "the audit line is logged");
+    assert!(logs.contains("search_emails"), "with the tool's name");
+    for secret in [
+        // Search arguments.
+        "xylophone-marker",
+        "glockenspiel-marker",
+        "triangle-marker",
+        "tambourine-marker",
+        "cymbal-marker",
+        "bassoon-marker",
+        "ocarina-marker",
+        "kazoo-marker",
+        // Bodies, previews, hidden text.
+        "zeppelin",
+        "quokka",
+        "hiddenmarker",
+        "walrus",
+        "Flamingo",
+        "humongous",
+        // Subjects and mailbox names.
+        "Airship schedule",
+        "Quarterly report",
+        "Grüße",
+        "Inbox",
+        // Addresses, names, message ids, attachment names.
+        "carol@example.net",
+        "Carol Sender",
+        "frank@example.org",
+        "plain-1@example.net",
+        "report.pdf",
+        // JMAP ids of messages.
+        mail.emails["plain"].id.as_str(),
+        mail.emails["huge"].id.as_str(),
+        // Credentials.
+        mail.password.as_str(),
+        st.app_password.as_str(),
+        server.mail_key.as_str(),
+        server.key.as_str(),
+    ] {
+        assert!(!logs.contains(secret), "the log contains {secret:?}");
     }
 }

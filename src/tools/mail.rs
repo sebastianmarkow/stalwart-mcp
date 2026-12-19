@@ -37,6 +37,10 @@ const MESSAGE_ID_MAX: usize = 10;
 const HEADER_CHARS: usize = 256;
 /// Characters of a subject.
 const SUBJECT_CHARS: usize = 1000;
+/// Messages of a thread that get_thread reads: the newest ones.
+const THREAD_MAX: usize = 50;
+/// Characters of each body in a thread.
+const THREAD_BODY_CHARS: usize = 4000;
 /// Kept free of the result budget for the fields a tool adds around a
 /// rendered message.
 const BUDGET_RESERVE: usize = 1000;
@@ -107,6 +111,19 @@ pub fn specs() -> Vec<ToolSpec> {
                 untrusted!()
             ),
             schema::<GetEmailArgs>(),
+        ),
+        spec(
+            "get_thread",
+            "Read a conversation",
+            concat!(
+                "Read a whole conversation by its thread_id (from search_emails or get_email): \
+                 its messages oldest first, each as get_email returns it but with the body cut \
+                 to 4000 characters (use get_email for a full body). total counts the messages \
+                 of the thread; at most the newest 50 are returned, and when truncated is true \
+                 the oldest were left out. ",
+                untrusted!()
+            ),
+            schema::<GetThreadArgs>(),
         ),
     ]
 }
@@ -540,6 +557,69 @@ pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     Ok(out)
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetThreadArgs {
+    /// The thread_id of a message, from search_emails or get_email.
+    id: String,
+}
+
+/// The ids of the newest messages of a thread; Stalwart lists a thread's
+/// messages oldest first.
+fn newest_ids(email_ids: &[Value]) -> &[Value] {
+    &email_ids[email_ids.len().saturating_sub(THREAD_MAX)..]
+}
+
+/// The result of get_thread from the fetched messages of a thread of
+/// `total` messages: oldest first, bodies cut; when they do not fit the
+/// result budget, the oldest are left out.
+fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
+    let mut newest_first: Vec<&Value> = fetched.iter().collect();
+    newest_first.sort_by(|a, b| {
+        let received = |e: &Value| e["receivedAt"].as_str().unwrap_or_default().to_string();
+        received(b).cmp(&received(a))
+    });
+    let rendered: Vec<Value> = newest_first
+        .into_iter()
+        .map(|e| email_json_with(e, THREAD_BODY_CHARS, ADDRESS_MAX))
+        .collect();
+    let (mut emails, _) = fit(rendered, THREAD_MAX);
+    emails.reverse();
+    json!({
+        "id": id,
+        "total": total,
+        "truncated": emails.len() < total,
+        "emails": emails,
+        "content_warning": CONTENT_WARNING,
+    })
+}
+
+pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let args: GetThreadArgs = parse(args)?;
+    let id = valid_id(&args.id)?;
+    let jmap = ctx.jmap().await?;
+    let threads = jmap
+        .call(vec![("Thread/get", json!({"ids": [id]}))])
+        .await?;
+    let thread = list(&threads[0], "list")?
+        .first()
+        .ok_or(ToolError::NotFound)?;
+    let email_ids = list(thread, "emailIds")?;
+    let messages = jmap
+        .call(vec![(
+            "Email/get",
+            email_get("ids", json!(newest_ids(email_ids))),
+        )])
+        .await?;
+    let fetched = list(&messages[0], "list")?;
+    // Stalwart also answers Thread/get for a message's id (with that
+    // message's thread, under the id asked for). Only a thread_id is one.
+    if fetched.iter().any(|e| e["threadId"] != id) {
+        return Err(ToolError::NotFound);
+    }
+    Ok(thread_json(id, email_ids.len(), fetched))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,6 +890,73 @@ mod tests {
             chars(&out)
         );
         assert_eq!(out["body_truncated"], true);
+    }
+
+    fn thread_message(n: usize, body_chars: usize) -> Value {
+        let mut e = jmap_email(&"b".repeat(body_chars));
+        e["id"] = json!(format!("e{n}"));
+        e["receivedAt"] = json!(format!("2026-11-02T09:{n:02}:00Z"));
+        e
+    }
+
+    fn ids(out: &Value) -> Vec<&str> {
+        out["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn thread_is_oldest_first_with_short_bodies() {
+        // Fetched in any order; sorted by time of receipt.
+        let fetched = vec![
+            thread_message(2, 10),
+            thread_message(0, 5000),
+            thread_message(1, 10),
+        ];
+        let out = thread_json("t1", 3, &fetched);
+        assert_eq!(ids(&out), ["e0", "e1", "e2"]);
+        assert_eq!(out["id"], "t1");
+        assert_eq!(out["total"], 3);
+        assert_eq!(out["truncated"], false);
+        assert_eq!(out["content_warning"], CONTENT_WARNING);
+        assert_eq!(out["emails"][0]["body"].as_str().unwrap().len(), 4000);
+        assert_eq!(out["emails"][0]["body_truncated"], true);
+        assert_eq!(out["emails"][1]["body_truncated"], false);
+    }
+
+    #[test]
+    fn thread_over_budget_drops_the_oldest() {
+        let fetched: Vec<Value> = (0..50).map(|n| thread_message(n, 4000)).collect();
+        let out = thread_json("t1", 50, &fetched);
+        let kept = ids(&out);
+        assert!(kept.len() > 15 && kept.len() < 50, "{}", kept.len());
+        assert_eq!(kept.last(), Some(&"e49"), "the newest stays");
+        let first: usize = kept[0][1..].parse().unwrap();
+        assert_eq!(first, 50 - kept.len(), "a run without gaps");
+        assert_eq!(out["total"], 50);
+        assert_eq!(out["truncated"], true);
+        assert!(chars(&out) <= crate::tools::RESULT_BUDGET_CHARS + BUDGET_RESERVE);
+    }
+
+    #[test]
+    fn thread_longer_than_fetched_is_truncated() {
+        let fetched = vec![thread_message(0, 10)];
+        let out = thread_json("t1", 70, &fetched);
+        assert_eq!(out["total"], 70);
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[test]
+    fn newest_ids_of_a_long_thread() {
+        let all: Vec<Value> = (0..60).map(|n| json!(format!("e{n}"))).collect();
+        let newest = newest_ids(&all);
+        assert_eq!(newest.len(), 50);
+        assert_eq!(newest[0], "e10");
+        assert_eq!(newest[49], "e59");
+        assert_eq!(newest_ids(&all[..3]).len(), 3);
     }
 
     #[test]
