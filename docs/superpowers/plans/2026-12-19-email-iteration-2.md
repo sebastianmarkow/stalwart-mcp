@@ -19,7 +19,7 @@
 
 ## Review Focus
 
-1. `send_draft` with a recipient outside the allowlist (also in `bcc`), with no allowlist configured, over the daily cap, or for a non-draft: refused, and bob's inbox stays empty. Task 5.
+1. `send_draft` with a recipient outside the allowlist (also in `bcc`), with no allowlist configured, over the daily cap, for a non-draft, or twice concurrently: refused (or sent once), and bob's inbox stays empty (or holds one copy). Task 5.
 2. `delete_draft` on a non-draft (an inbox message) is refused and the message survives. Task 3.
 3. `create_draft` never places mail outside the drafts mailbox, and a reply gets correct `In-Reply-To`/`References`. Task 3.
 4. A key below the level of a tool neither lists nor can call it (`mail_not_enabled`). Tasks 1, 3, 5.
@@ -43,18 +43,18 @@
 
 - `create_draft` as the spec says (identity lookup, drafts mailbox by role, keywords, reply headers, idempotency header, result as `get_email` plus `existing`).
 - `delete_draft` refuses non-drafts (`not_a_draft`).
-- Tests: new draft appears in drafts with `$draft`; reply headers and `Re:` subject; retry returns `existing: true`; different requests create different drafts; deleting an inbox message is refused and it survives; read key and `mail = "read"` key get `mail_not_enabled`.
+- Tests: new draft appears in drafts with `$draft`; reply headers and `Re:` subject; retry returns `existing: true` and the Message-ID is the derived one; no `X-` header is added; input bounds (51 recipients, 1,001-character subject, CR in a name or subject, address without `@`) → `invalid_argument`; different requests create different drafts; deleting an inbox message is refused and it survives; read key and `mail = "read"` key get `mail_not_enabled`.
 
 ### Task 4: `update_email`
 
 - Keywords `$seen`/`$flagged`; move to a mailbox by id (must exist); move to trash (role `trash`); drafts refused (`is_draft`).
-- Tests: mark read/unread, flag, move, trash; unknown mailbox id → `invalid_id`/`not_found`; draft refused.
+- Tests: mark read/unread, flag, move, trash; unknown mailbox id → `invalid_id`/`not_found`; draft refused; move into the drafts mailbox → `refused` (`drafts_mailbox`).
 
 ### Task 5: `send_draft`
 
 - Checks in the spec's order; then `EmailSubmission/set` with `onSuccessUpdateEmail` (drafts → sent, `$draft` removed).
 - In-memory counter per UTC day in `Ctx`.
-- Tests: a `send` key does not list `list_mailboxes`, `get_thread`, `create_draft`, `update_email`; its `search_emails` returns only drafts; its `get_email` on an inbox message is `refused` (`not_a_draft`); send to bob (allowlist `*@example.com`) → bob's inbox has it within 5 s and the draft moved to sent; recipient outside allowlist (in `to`, in `bcc`) refused and bob gets nothing; no allowlist → `send_not_configured`; cap 1 → second send `send_limit_reached`; non-draft refused; `mail = "write"` key → `mail_not_enabled`.
+- Tests: a `send` key does not list `list_mailboxes`, `get_thread`, `create_draft`, `update_email`; its `search_emails` returns only drafts, and with another `mailbox_id` or `include_junk` is `refused` (`drafts_only`); its `get_email` on an inbox message is `refused` (`not_a_draft`); send to bob (allowlist `*@example.com`) → bob's inbox has it within 5 s and the draft moved to sent; recipient outside allowlist (in `to`, in `bcc`) refused and bob gets nothing; no allowlist → `send_not_configured`; cap 1 → second send `send_limit_reached`; two concurrent `send_draft` calls on one draft → bob gets one copy, one call `not_a_draft`; a draft with `bcc` bob and `to` alice → bob gets it and neither copy has a `Bcc` header (else the spec's `has_bcc` fallback); the submission's envelope `rcptTo` equals the checked list (read back with `EmailSubmission/get` if the permission set allows, else a unit test on the request built); draft without recipients → `no_recipients`; `From` matching no identity → `unknown_sender`; non-draft refused; `mail = "write"` key → `mail_not_enabled`.
 
 ### Task 6: Log check, notes, iteration check
 
