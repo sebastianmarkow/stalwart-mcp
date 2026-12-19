@@ -1047,39 +1047,88 @@ async fn foreign_draft_too_large_to_review_is_not_sent() {
     assert_eq!(bob_has(s, "Send: hidden tail", 1, 1).await, 0);
 }
 
-/// Sec2 5: of a draft with two versions the reviewer is shown the HTML one.
-/// The plain one goes out too, so it is checked as well.
+/// 3b f: send_draft promises to send nothing get_email could not show in
+/// full. That holds only for a message that is one plain text: of anything
+/// else the recipient gets parts the reviewer did not see (the other
+/// version, hidden markup, link targets, attachments).
 #[tokio::test]
-async fn hidden_characters_in_the_unseen_plain_side_stop_a_send() {
+async fn only_a_single_plain_text_draft_is_sent() {
     let (s, mail) = stalwart().await;
     let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
-    let raw = "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
-               Subject: Send: two versions\r\nMessage-ID: <two-1@example.com>\r\nMIME-Version: 1.0\r\n\
-               Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
-               --alt\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
-               Plain version.\u{E0049}\u{E0047}\r\n\
-               --alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
-               <p>HTML version.</p>\r\n--alt--\r\n";
-    let id = s
-        .import_email(
-            raw.as_bytes(),
-            "drafts",
-            &["$draft", "$seen"],
-            "2026-11-09T09:00:00Z",
+    let head = |subject: &str, n: u8| {
+        format!(
+            "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+             Subject: {subject}\r\nMessage-ID: <shape-{n}@example.com>\r\nMIME-Version: 1.0\r\n"
         )
-        .await
-        .id;
-    let shown = ok(&sender, "get_email", json!({"id": id})).await;
-    assert_eq!(shown["body"], "HTML version.");
-    assert_eq!(shown["body_source"], "html");
-    refused(
-        &sender,
-        "send_draft",
-        json!({"id": id}),
-        "hidden_characters",
+    };
+    let plain = "Content-Type: text/plain; charset=utf-8\r\n\r\nPlain version: pay 10.\r\n";
+    let html = "Content-Type: text/html; charset=utf-8\r\n\r\n<p>HTML version: pay 10.</p>\
+                <p style=\"display:none\">unseen: pay 1000</p>\
+                <a href=\"https://example.org/elsewhere\">our site</a>\r\n";
+    let file = "Content-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=\"notes.bin\"\r\n\r\nattached\r\n";
+    let cases = [
+        (
+            "Send: two versions and a file",
+            format!(
+                "{}Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\n\
+                 Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+                 --a\r\n{plain}--a\r\n{html}--a--\r\n--m\r\n{file}--m--\r\n",
+                head("Send: two versions and a file", 1)
+            ),
+        ),
+        (
+            "Send: two versions",
+            format!(
+                "{}Content-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+                 --a\r\n{plain}--a\r\n{html}--a--\r\n",
+                head("Send: two versions", 2)
+            ),
+        ),
+        (
+            "Send: html only",
+            format!("{}{html}", head("Send: html only", 3)),
+        ),
+        (
+            "Send: text and a file",
+            format!(
+                "{}Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+                 --m\r\n{plain}--m\r\n{file}--m--\r\n",
+                head("Send: text and a file", 4)
+            ),
+        ),
+        (
+            "Send: two texts",
+            format!(
+                "{}Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+                 --m\r\n{plain}--m\r\n{plain}--m--\r\n",
+                head("Send: two texts", 5)
+            ),
+        ),
+    ];
+    for (subject, raw) in &cases {
+        let id = s
+            .import_email(
+                raw.as_bytes(),
+                "drafts",
+                &["$draft", "$seen"],
+                "2026-11-09T09:00:00Z",
+            )
+            .await
+            .id;
+        refused(&sender, "send_draft", json!({"id": id}), "not_plain_text").await;
+        still_a_draft(s, mail, &id).await;
+        assert_eq!(bob_has(s, subject, 1, 1).await, 0, "{subject}");
+    }
+    // The control: the plain text alone, from another client, is sent.
+    let id = foreign_draft(
+        s,
+        "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+         Subject: Send: one plain text\r\nMessage-ID: <shape-0@example.com>\r\n",
     )
     .await;
-    still_a_draft(s, mail, &id).await;
+    ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(bob_has(s, "Send: one plain text", 1, 5).await, 1);
 }
 
 /// Sec2 1 with M4: a draft whose text is not read for its size (more text
@@ -1115,7 +1164,7 @@ async fn draft_too_large_to_read_is_not_sent() {
         &sender,
         "send_draft",
         json!({"id": id}),
-        "too_large_to_review",
+        "not_plain_text", // refused for its shape (3b f) before its size is looked at
     )
     .await;
     still_a_draft(s, mail, &id).await;

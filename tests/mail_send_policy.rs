@@ -63,6 +63,8 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
         "Email/get" => {
             let mut email = state.draft.clone();
             email["id"] = json!(DRAFT);
+            email["bodyStructure"] = json!({"partId": "1", "type": "text/plain", "subParts": null});
+            email["attachments"] = json!([]);
             email["mailboxIds"] = if state.moved {
                 json!({"ms": true})
             } else {

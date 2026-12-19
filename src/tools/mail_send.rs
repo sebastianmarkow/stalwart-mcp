@@ -32,10 +32,12 @@ pub fn spec() -> ToolSpec {
              when its operator allowed every recipient (else refused: send_not_configured or \
              recipient_not_allowed), from the account's own address (unknown_sender), to at \
              most 50 recipients, and up to a number of messages per day (send_limit_reached). \
-             It sends nothing get_email could not show you in full: a draft with invisible \
-             characters (hidden_characters) or with text, subject or recipients too long to \
-             be shown whole (too_large_to_review) is refused; read the draft with \
-             max_body_chars 80000 when body_truncated is true. \
+             It sends nothing get_email could not show you in full. Refused are: a draft \
+             that is not one plain text (it has an HTML version or an attachment: \
+             not_plain_text), one with invisible characters (hidden_characters), and one \
+             whose text, subject or recipients are too long to be shown whole \
+             (too_large_to_review). Read the draft with max_body_chars 80000 when \
+             body_truncated is true. \
              After sending, the message is in the Sent mailbox and no draft any more. Returns \
              the id, the submission_id, the number of recipients and moved_to_sent. ",
             untrusted!()
@@ -107,6 +109,22 @@ impl Recipients {
         }
         out
     }
+}
+
+/// Whether the message is nothing but one `text/plain` part: no second
+/// version, no HTML, no attachment. Only of such a message does a reviewer
+/// see all the recipient gets. Decided on the structure Stalwart reports;
+/// a message without one is not sent.
+fn is_one_plain_text(email: &Value) -> bool {
+    let structure = &email["bodyStructure"];
+    let single = structure["subParts"].as_array().is_none_or(Vec::is_empty);
+    let plain = structure["type"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("text/plain"));
+    let attachments = email["attachments"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    plain && single && !attachments
 }
 
 /// Whether the subject, a name or the text of a draft (an `Email/get`
@@ -197,6 +215,14 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         ));
     }
 
+    if !is_one_plain_text(email) {
+        return Err(refused(
+            "not_plain_text",
+            "only a draft that is one plain text, without an HTML version and without \
+             attachments, can be sent: of anything else the recipient would get parts that \
+             get_email does not show. Write it again with create_draft",
+        ));
+    }
     if has_hidden_characters(email) {
         return Err(refused(
             "hidden_characters",
