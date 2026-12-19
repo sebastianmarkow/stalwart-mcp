@@ -800,3 +800,20 @@ async fn delete_collection_id_is_invalid_id() {
     assert!(err);
     assert_eq!(out["error"], "invalid_id");
 }
+
+#[tokio::test]
+async fn protocol_2026_07_28_lists_and_calls() {
+    let s = stalwart().await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let writer = support::server::client_2026(&server, &server.key).await;
+    let version = writer.peer_info().map(|i| i.protocol_version.to_string());
+    assert_eq!(version.as_deref(), Some("2026-07-28"));
+    assert!(
+        support::server::tool_names(&writer)
+            .await
+            .contains(&"delete_item".to_string())
+    );
+    ok(&writer, "list_collections", json!({})).await;
+    let reader = support::server::client_2026(&server, &server.read_key).await;
+    assert_eq!(support::server::tool_names(&reader).await.len(), 4);
+}

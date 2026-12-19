@@ -69,6 +69,23 @@ pub async fn client(server: &TestServer, key: &str) -> McpClient {
         .unwrap()
 }
 
+/// A client on the 2026-07-28 protocol: `server/discover` and per-request
+/// metadata instead of `initialize` (what claude.ai uses when offered).
+pub async fn client_2026(server: &TestServer, key: &str) -> McpClient {
+    use rmcp::model::ProtocolVersion;
+    use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
+    let cfg =
+        StreamableHttpClientTransportConfig::with_uri(server.url()).auth_header(key.to_string());
+    ().serve_with_lifecycle(
+        StreamableHttpClientTransport::from_config(cfg),
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap()
+}
+
 pub async fn tool_names(c: &McpClient) -> Vec<String> {
     let mut names: Vec<String> = c
         .list_all_tools()

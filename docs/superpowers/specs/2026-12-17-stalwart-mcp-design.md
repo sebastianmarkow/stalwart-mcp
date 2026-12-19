@@ -206,23 +206,23 @@ Rules:
   were truncated; descriptions are cut to a few hundred characters in lists and
   given in full by `get_item`. The whole result stays well under claude.ai's
   limit.
-- **Recurrence expansion:** server-side `expand` in the CalDAV query if
-  Stalwart supports it, else client-side with the iCalendar library
-  (**untested**; builder's call after iteration 1).
-- Deleted events are archived by Stalwart for a retention period (**read**:
-  changelog 1.2.3); the default retention is **unknown** and goes in the README
-  once checked.
+- **Recurrence expansion:** client-side (settled in iteration 1: Stalwart's
+  `expand` returns all-day and floating times as UTC; see
+  `docs/stalwart-notes.md`).
+- Deleted events are **not** archived on a fresh Stalwart (archiving is an
+  Enterprise feature; settled in iteration 2). `delete_item` is permanent and
+  returns the deleted text.
 
 ## 6. Libraries
 
 - `rmcp` (server, Streamable HTTP), `axum`, `tokio`, `reqwest` with rustls,
   `jiff` for time zones, `serde`, `tracing`, `clap`, at their current versions when
   iteration 1 starts.
-- iCalendar: Stalwart's own `calcard` crate is the first choice, so parsing
-  matches the server (**read**: `crates/calcard` in the Stalwart workspace and
-  `stalwartlabs/calcard`, version 0.3.14, licence `Apache-2.0 OR MIT`).
-  Iteration 1 checks that it round-trips unknown properties; if not, another
-  crate that does.
+- iCalendar: the crates.io `calcard` crate (0.3.14, `Apache-2.0 OR MIT`)
+  for reading. It is **not** the library Stalwart 1.3.1 runs (an unpublished
+  in-tree `calcard` under AGPL/SEL) and its writer rewrites URI values and
+  inline attachments, so stored objects are edited by splicing content lines,
+  never by re-serialising (settled in iteration 2; `docs/stalwart-notes.md`).
 - Licence and visibility: private repo, `UNLICENSED`; the
   container image is built locally or by the user, not published *(my call)*.
 - No CalDAV client crate is assumed; a thin client over `reqwest`
