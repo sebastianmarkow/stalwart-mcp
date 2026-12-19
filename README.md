@@ -1,0 +1,182 @@
+# stalwart-mcp
+
+An MCP server that lets AI agents (claude.ai custom connectors, Claude Code,
+any MCP client) work with one account on a [Stalwart](https://stalw.art) mail
+server: calendars and tasks over CalDAV, mail over JMAP.
+
+Status: MVP. Every tool is tested against a fresh Stalwart **1.3.1** in Docker.
+
+## What agents can do
+
+Each client gets its own API key with a calendar level and a mail level.
+A key sees and can call only the tools its levels allow.
+
+| Level | Tools |
+| --- | --- |
+| calendar `read` | `list_collections`, `list_events`, `list_tasks`, `get_item` |
+| calendar `write` | + `create_event`, `update_event`, `create_task`, `update_task`, `delete_item` |
+| mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
+| mail `write` | + `create_draft`, `delete_draft`, `update_email` (read/unread, flag, move, trash) |
+| mail `send` | + `send_draft` |
+
+Mail is off unless a key says otherwise (`mail = "none"` by default).
+
+## How it keeps your data safe
+
+- **Keys:** long random keys, one per client, stored only as SHA-256 hashes.
+  Accepted in `Authorization: Bearer <key>` (or the bare key), `X-Api-Key` or
+  `X-Auth-Token`; never in the URL.
+- **Stalwart access:** the server logs in with a Stalwart *app password*
+  limited to the permissions its tools need (below), never with your account
+  password. The app password cannot change account settings or create
+  credentials, and without the scheduling permission it sends no invitations.
+- **No lost edits:** updates and deletes need the `etag` from the agent's read.
+  If the item changed in the meantime (on your phone, say), the call fails
+  with `conflict` and nothing is overwritten.
+- **Nothing else changes:** edits replace only the lines they change in the
+  stored event or task; alarms, attachments, links and app-specific data stay
+  byte for byte, and a check refuses the write if anything else differs.
+- **Refusals with a reason:** the server refuses, with a stable `reason`, to
+  change or delete items with attendees (so nobody is notified behind your
+  back), to move or delete a whole recurring series unless the agent says
+  `whole_series: true`, and to retime a series that has moved or removed
+  occurrences.
+- **Sending mail is fail-closed:** `send_draft` needs the key's `send` level,
+  a configured recipient allowlist, an existing draft, and stays under a daily
+  cap. Each send writes one audit log line (no addresses or subjects).
+- **Logs** never contain keys, passwords, or mail content.
+- **Size:** results stay under about 100,000 characters (claude.ai accepts
+  about 150,000 per tool result).
+
+## Quick start
+
+### 1. Create the Stalwart app password
+
+Create it for the account the agents should use, with `Replace` permissions.
+Pick the rows for the highest levels any of your keys will have:
+
+| For | Permissions |
+| --- | --- |
+| calendars and tasks | `authenticate`, `davCalPropFind`, `davCalGet`, `davCalQuery`, `davCalPut`, `davCalDelete` |
+| mail read | `jmapMailboxGet`, `jmapEmailGet`, `jmapEmailQuery`, `jmapThreadGet` |
+| mail write | `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
+| mail send | `emailSend`, `jmapEmailSubmissionCreate` |
+
+Do **not** add `calendarSchedulingSend`. Give it an expiry (`expiresAt`) and
+put the date in the config (`password_expires`) so the server warns you.
+
+Over JMAP, logged in as the account (shell, replace the values):
+
+```sh
+cat > app-password.json <<'JSON'
+{"using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+ "methodCalls": [["x:AppPassword/set", {"create": {"p": {
+   "description": "stalwart-mcp",
+   "expiresAt": "2027-06-30T00:00:00Z",
+   "permissions": {"@type": "Replace", "permissions": {
+     "authenticate": true, "davCalPropFind": true, "davCalGet": true,
+     "davCalQuery": true, "davCalPut": true, "davCalDelete": true}}}}}, "0"]]}
+JSON
+curl -s -u you@example.com -H 'Content-Type: application/json' \
+  --data @app-password.json https://mail.example.com/jmap/ \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["methodResponses"][0][1]["created"]["p"]["secret"])' \
+  > stalwart-app-password
+chmod 600 stalwart-app-password
+```
+
+Stalwart shows the secret only once. An account can hold at most five app
+passwords, expired ones included: delete old ones when you rotate.
+
+### 2. Build
+
+```sh
+cargo build --release          # target/release/stalwart-mcp
+# or
+docker build -t stalwart-mcp .
+```
+
+### 3. Configure
+
+Copy `examples/config.toml` and adjust it. Create one key per client:
+
+```sh
+stalwart-mcp keygen --name claude-ai --access write --mail read
+```
+
+It prints the key once (give it to the client) and the `[[keys]]` entry for
+the config (only the hash is stored). To allow sending, give a key
+`--mail send` **and** configure the allowlist:
+
+```toml
+[mail]
+send_allowed_recipients = ["*@example.com", "friend@example.org"]  # or ["*"]
+send_limit_per_day = 20
+```
+
+### 4. Run behind TLS
+
+```sh
+stalwart-mcp serve --config config.toml
+```
+
+It listens on `127.0.0.1:8080` by default and speaks plain HTTP: put a TLS
+reverse proxy in front and list the public host name in `allowed_hosts`.
+For example with Caddy:
+
+```
+mcp.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Rate limiting and IP filtering belong in the proxy. `GET /healthz` answers
+`ok` without a key.
+
+### 5. Connect claude.ai
+
+claude.ai connects from Anthropic's cloud, so the URL must be reachable over
+public HTTPS on port 443. Add a custom connector with the URL
+`https://mcp.example.com/mcp`, choose the API key sign-in, and send the key in
+the `Authorization` (or `X-Api-Key`) header. Set the write tools, and above all
+`send_draft`, to ask before each use.
+
+## Operations
+
+- **Rotating a key:** `keygen` a new one, add it, update the client, remove the
+  old entry, restart.
+- **Rotating the app password:** create a new one, replace the file, restart,
+  then delete the old one in Stalwart.
+- **Failed logins get you banned:** Stalwart bans an address after 100 failed
+  logins a day, for every client behind it, until an administrator lifts it.
+  After Stalwart rejects the app password (wrong or expired), stalwart-mcp
+  stops calling it for 15 minutes; fix the password and restart.
+- **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
+  with your phone and other clients. The server uses at most 3 and retries
+  when Stalwart is busy.
+
+## Limits worth knowing
+
+- **Deletes are permanent.** A Stalwart without the Enterprise archive keeps
+  no copy; `delete_item` returns the deleted text as the only undo.
+- **Invitations are read-only.** Items with attendees are never changed or
+  deleted by the tools.
+- **Recurring events:** a single occurrence cannot be edited or skipped; the
+  whole series can (with `whole_series: true`) unless it has exceptions.
+- **The app password reaches files by id:** Stalwart's blob download and
+  upload endpoints ignore its permission list, so it can fetch any blob of the
+  account whose id it knows. `jmapEmailDestroy` (mail write) lets it destroy
+  any email; the server uses it only on drafts.
+- Mail bodies are plain text (HTML converted); no attachments in drafts, no
+  forwarding.
+
+Stalwart behaviour this relies on, with what was verified how:
+[docs/stalwart-notes.md](docs/stalwart-notes.md).
+
+## Development
+
+```sh
+cargo test        # needs Docker; starts Stalwart 1.3.1 containers itself
+STALWART_IMAGE=stalwartlabs/stalwart:v1.3.2 cargo test   # try a new release
+```
+
+Design documents and plans: [docs/superpowers/](docs/superpowers/).
