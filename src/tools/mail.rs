@@ -1572,27 +1572,46 @@ mod tests {
         e
     }
 
-    /// Every header as large as it can be, in characters that take six
+    /// Quotes and backslashes: each takes two characters once written as
+    /// JSON, the most any character does that the read tools pass on
+    /// (control characters would take six, and are removed before).
+    fn escaped(chars: usize) -> String {
+        "\"\\".repeat(chars / 2)
+    }
+
+    /// Every header as large as it can be, in characters that take two
     /// characters each once written as JSON.
     fn with_worst_case_headers(mut e: Value) -> Value {
         let many: Vec<Value> = (0..50)
-            .map(|_| json!({"name": "\u{1}".repeat(300), "email": "\u{1}".repeat(300)}))
+            .map(|_| json!({"name": escaped(300), "email": escaped(300)}))
             .collect();
         for field in ["from", "to", "cc", "bcc", "replyTo"] {
             e[field] = json!(many);
         }
-        e["subject"] = json!("\u{1}".repeat(65_000));
-        e["preview"] = json!("\u{1}".repeat(5000));
-        e["messageId"] = json!(vec!["\u{1}".repeat(300); 30]);
-        e["inReplyTo"] = json!(vec!["\u{1}".repeat(300); 30]);
+        e["subject"] = json!(escaped(65_000));
+        e["preview"] = json!(escaped(5000));
+        e["messageId"] = json!(vec![escaped(300); 30]);
+        e["inReplyTo"] = json!(vec![escaped(300); 30]);
         e["attachments"] = (0..80)
-            .map(|_| json!({"name": "\u{1}".repeat(300), "type": "\u{1}".repeat(300), "size": 1}))
+            .map(|_| json!({"name": escaped(300), "type": escaped(300), "size": 1}))
             .collect();
         e["mailboxIds"] = (0..100)
             .map(|i| (format!("{i}{}", "m".repeat(250)), json!(true)))
             .collect::<serde_json::Map<String, Value>>()
             .into();
         e
+    }
+
+    /// The fixture is what it claims: nothing of it is removed before the
+    /// sizes are measured, and every character takes two.
+    #[test]
+    fn worst_case_fixture_survives_to_the_result() {
+        let text = escaped(300);
+        assert_eq!(strip_invisible(&text), text);
+        assert_eq!(json_chars(&json!(text)), 2 * 300 + 2);
+        let out = email_within_budget(&with_worst_case_headers(jmap_email("x")), 100);
+        let name = out["to"][0]["name"].as_str().unwrap();
+        assert!(name.starts_with("\"\\\"\\"), "{name}");
     }
 
     #[test]
@@ -1617,15 +1636,17 @@ mod tests {
 
     #[test]
     fn worst_case_headers_still_leave_a_body() {
-        let e = with_worst_case_headers(jmap_email(&"a".repeat(80_000)));
+        // The body too in characters that take two each.
+        let e = with_worst_case_headers(jmap_email(&escaped(80_000)));
         let out = email_within_budget(&e, 80_000);
         assert!(
             chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
             "{}",
             chars(&out)
         );
+        // At least 70% of the budget is the body's, half of it as text.
         let body = out["body"].as_str().unwrap().len();
-        assert!(body > 40_000, "{body}");
+        assert!(body > 30_000, "{body}");
         assert_eq!(out["body_truncated"], true);
         assert_eq!(out["id"], "e1");
     }
@@ -1720,7 +1741,7 @@ mod tests {
     fn thread_of_worst_case_messages_is_never_empty() {
         let worst = |n: usize| {
             let mut e = with_worst_case_headers(thread_message(n, 4000));
-            e["bodyValues"]["1"]["value"] = json!("\u{1}".repeat(4000));
+            e["bodyValues"]["1"]["value"] = json!(escaped(4000));
             e
         };
         let fetched: Vec<Value> = (0..5).map(worst).collect();
