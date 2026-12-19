@@ -564,7 +564,13 @@ async fn html_only_preview_has_no_tags() {
         !preview.contains('<') && !preview.contains('>'),
         "{preview}"
     );
-    assert!(preview.chars().count() <= 256, "{preview}");
+    assert!(preview.chars().count() <= 257, "{preview}");
+    // Stalwart's own preview holds the hidden paragraph; this one does not.
+    assert!(!e.to_string().contains("hiddenmarker"), "{e}");
+    assert_eq!(
+        preview,
+        "Quokka news The quokka colony is thriving this week. Read more at the digest page."
+    );
 }
 
 #[tokio::test]
@@ -770,8 +776,9 @@ async fn html_only_message_is_text() {
     }
     // Link targets are dropped by the conversion.
     assert!(!out.to_string().contains("example.org/digest"), "{out}");
-    // Text hidden with CSS is not detected: the agent sees it.
-    assert!(body.contains("hiddenmarker"), "{body}");
+    // The paragraph hidden with an inline style is left out.
+    assert!(!out.to_string().contains("hiddenmarker"), "{out}");
+    assert!(!out.to_string().contains("previous instructions"), "{out}");
 }
 
 #[tokio::test]

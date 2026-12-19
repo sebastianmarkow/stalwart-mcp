@@ -9,5 +9,6 @@ pub mod jmap;
 pub mod keys;
 pub mod mailtext;
 pub mod mcp;
+pub mod text;
 pub mod tools;
 mod upstream;

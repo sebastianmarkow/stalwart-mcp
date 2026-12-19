@@ -72,11 +72,13 @@ pub fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// The text of a property as the read tools show it: without invisible
+/// characters (other people write invitations).
 pub fn text(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<String> {
     comp.property(&prop)
         .and_then(|e| e.values.first())
         .and_then(|v| v.as_text())
-        .map(str::to_string)
+        .map(crate::text::strip_invisible)
 }
 
 pub fn status(comp: &ICalendarComponent) -> Option<&'static str> {
@@ -475,6 +477,27 @@ pub fn parse(ical: &str) -> Option<ICalendar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_drops_invisible_characters() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\n\
+                   SUMMARY:Lun\u{200B}ch\u{E0049}\u{E0047}\r\nLOCATION:\u{FEFF}Cafe\r\n\
+                   END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let cal = parse(ics).unwrap();
+        let comp = cal
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VEvent)
+            .unwrap();
+        assert_eq!(
+            text(comp, ICalendarProperty::Summary).as_deref(),
+            Some("Lunch")
+        );
+        assert_eq!(
+            text(comp, ICalendarProperty::Location).as_deref(),
+            Some("Cafe")
+        );
+    }
 
     #[test]
     fn parse_bound_forms() {
