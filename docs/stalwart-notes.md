@@ -256,8 +256,30 @@ without `Email/import` or `Email/set`.
   does not pass that preview on: `search_emails` fetches the first 32,768
   bytes of each text part and makes its own from the visible text [T]. Body
   values arrive with LF line ends [T]. `maxBodyValueBytes` cuts a value and
-  sets `isTruncated`; stalwart-mcp asks for 1,000,000 bytes per part in
-  `get_email` and 128,000 in `get_thread`, and cuts after converting.
+  sets `isTruncated`; stalwart-mcp asks for at most 1,000,000 bytes per
+  part in `get_email`, 128,000 in `get_thread` and 32,768 in `search_emails`,
+  and cuts after converting.
+- **One message can make an answer larger than the 32 MiB stalwart-mcp
+  reads** [T: `tests/mail_bombs.rs`]: `fetchTextBodyValues` returns a value
+  for every text part, each up to `maxBodyValueBytes`, and JSON writes a
+  control character in six bytes and a quote in two. A 5.8 MB message of 175
+  parts of U+0001, a 17 MB one of 520 parts of quotes, or a conversation of
+  50 replies of 128 KB each took `search_emails`, `get_thread` and
+  `get_email` down with it. Stalwart accepts messages of 100 MB over SMTP
+  [R]. So the tools read in two steps:
+  1. the messages without body values (`bodyProperties`: `partId`, `type`,
+     `name`, `size`), which says how many text parts each has;
+  2. the values, with `maxBodyValueBytes` scaled so that all requests of one
+     call ask for at most 4 MiB (24 MiB at six bytes each): half for the
+     ordinary messages together, half for up to four messages with more
+     than 20 text parts, each asked for by itself.
+  A message with more than 1,000 text parts, or a fifth one of many parts,
+  is shown without text and with `too_large: true`. Should an answer still
+  be too large (headers alone can be: very many parts, recipients or
+  attachments), the messages are asked for in smaller groups, and one that
+  is too large by itself becomes an entry of its id and `too_large: true`
+  [T, against a stand-in]. The same holds for drafts; `send_draft` refuses a
+  draft whose text was not read whole (`too_large_to_review`) [T].
 - `header:Authentication-Results:asRaw:all` returns every such header of a
   message as stored, topmost first, still folded; an imported message keeps
   the headers it came with [T].

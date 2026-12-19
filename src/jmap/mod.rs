@@ -630,7 +630,7 @@ mod tests {
         huge["padding"] = json!("x".repeat(crate::upstream::MAX_RESPONSE_BYTES));
         let (cfg, _hits) = stand_in_with(StatusCode::OK, huge.to_string(), String::new()).await;
         let r = Jmap::connect(&cfg).await;
-        assert_eq!(r.err(), Some(ToolError::Upstream));
+        assert_eq!(r.err(), Some(ToolError::UpstreamTooLarge));
     }
 
     #[tokio::test]

@@ -8,6 +8,10 @@ pub enum ToolError {
     NotFound,
     UpstreamAuth,
     Upstream,
+    /// Stalwart's answer was larger than this server reads. To a client it
+    /// is an upstream error like any other; inside, it tells a tool to ask
+    /// again for less.
+    UpstreamTooLarge,
     /// The client's key is read-only and the tool writes.
     ReadOnlyKey,
     /// The client's key was not given mail access and the tool reads mail.
@@ -31,6 +35,7 @@ impl ToolError {
             ToolError::NotFound => "not_found",
             ToolError::UpstreamAuth => "upstream_auth",
             ToolError::Upstream => "upstream_error",
+            ToolError::UpstreamTooLarge => "upstream_error",
             ToolError::ReadOnlyKey => "read_only_key",
             ToolError::MailNotEnabled => "mail_not_enabled",
             ToolError::UpstreamForbidden => "upstream_forbidden",
@@ -47,7 +52,9 @@ impl ToolError {
             ToolError::UpstreamAuth => "Stalwart rejected the server's app password (wrong, \
                 expired, or missing a permission this tool needs)"
                 .into(),
-            ToolError::Upstream => "Stalwart could not be reached or answered with an error".into(),
+            ToolError::Upstream | ToolError::UpstreamTooLarge => {
+                "Stalwart could not be reached or answered with an error".into()
+            }
             ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
             ToolError::MailNotEnabled => "this key has no access to mail".into(),
             ToolError::UpstreamForbidden => "Stalwart refused this change".into(),

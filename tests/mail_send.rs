@@ -1081,3 +1081,43 @@ async fn hidden_characters_in_the_unseen_plain_side_stop_a_send() {
     .await;
     still_a_draft(s, mail, &id).await;
 }
+
+/// Sec2 1 with M4: a draft whose text is not read for its size (more text
+/// parts than are fetched) cannot be reviewed, so it is not sent.
+#[tokio::test]
+async fn draft_too_large_to_read_is_not_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let mut raw = String::from(
+        "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+         Subject: Send: a thousand parts\r\nMessage-ID: <parts-1@example.com>\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"p\"\r\n\r\n",
+    );
+    for n in 0..1100 {
+        raw.push_str(&format!(
+            "--p\r\nContent-Type: text/plain\r\n\r\npart {n}\r\n"
+        ));
+    }
+    raw.push_str("--p--\r\n");
+    let id = s
+        .import_email(
+            raw.as_bytes(),
+            "drafts",
+            &["$draft", "$seen"],
+            "2026-11-10T09:00:00Z",
+        )
+        .await
+        .id;
+    let shown = ok(&sender, "get_email", json!({"id": id})).await;
+    assert_eq!(shown["too_large"], true);
+    assert_eq!(shown["body_truncated"], true);
+    refused(
+        &sender,
+        "send_draft",
+        json!({"id": id}),
+        "too_large_to_review",
+    )
+    .await;
+    still_a_draft(s, mail, &id).await;
+    assert_eq!(bob_has(s, "Send: a thousand parts", 1, 1).await, 0);
+}

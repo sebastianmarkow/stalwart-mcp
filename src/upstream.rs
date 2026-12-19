@@ -141,7 +141,7 @@ pub(crate) async fn read_capped(mut resp: reqwest::Response) -> Result<String, T
     while let Some(chunk) = resp.chunk().await.map_err(|_| ToolError::Upstream)? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
             tracing::warn!("Stalwart response larger than the limit; refused");
-            return Err(ToolError::Upstream);
+            return Err(ToolError::UpstreamTooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -164,7 +164,7 @@ mod tests {
     #[tokio::test]
     async fn response_bodies_are_capped() {
         let big = reqwest::Response::from(http::Response::new("x".repeat(MAX_RESPONSE_BYTES + 1)));
-        assert_eq!(read_capped(big).await, Err(ToolError::Upstream));
+        assert_eq!(read_capped(big).await, Err(ToolError::UpstreamTooLarge));
         let small = reqwest::Response::from(http::Response::new("ok".to_string()));
         assert_eq!(read_capped(small).await.as_deref(), Ok("ok"));
     }

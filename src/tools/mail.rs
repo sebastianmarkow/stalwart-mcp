@@ -8,7 +8,7 @@ use super::{Ctx, Hints, RESULT_BUDGET_CHARS, ToolSpec, fit, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
 use crate::ical;
-use crate::jmap::valid_id;
+use crate::jmap::{Jmap, valid_id};
 use crate::mailtext;
 use crate::text::strip_invisible;
 
@@ -109,7 +109,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  unread, flagged, has_attachment and size in bytes. total counts all matches; \
                  when truncated is true, ask for the next page with offset. The Junk mailbox is \
                  left out unless include_junk is true or mailbox_id names it; a message in \
-                 Junk has in_junk: true and deserves extra distrust. ",
+                 Junk has in_junk: true and deserves extra distrust. A message too large to \
+                 be read has too_large: true and, at worst, nothing but its id. ",
                 untrusted!()
             ),
             schema::<SearchArgs>(),
@@ -138,7 +139,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  elements hidden by an inline style are left out, other hidden text is not \
                  detected; a plain-text version next to it is not shown), \"plain\" (a \
                  message of plain text only) or \"none\". When body_truncated is true the body was \
-                 longer than max_body_chars. ",
+                 longer than max_body_chars. A message whose text is too large to be read \
+                 (very many parts) has too_large: true and an empty body. ",
                 untrusted!()
             ),
             schema::<GetEmailArgs>(),
@@ -486,6 +488,9 @@ fn preview_of(e: &Value, max_chars: usize) -> String {
 /// would take more than `SEARCH_ENTRY_CHARS` (forged headers) is shown in
 /// a short form, so a page never comes back empty for one oversized match.
 fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
+    if is_placeholder(e) {
+        return json!({"id": e["id"], "too_large": true});
+    }
     let entry = |addresses_max, strings, subject, preview, mailboxes| {
         let mut entry = json!({
             "id": e["id"],
@@ -503,6 +508,9 @@ fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
         });
         if boxes.in_junk(e) {
             entry["in_junk"] = json!(true);
+        }
+        if too_large(e) {
+            entry["too_large"] = json!(true);
         }
         entry
     };
@@ -522,11 +530,6 @@ fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
 
 pub(super) fn has_keyword(email: &Value, keyword: &str) -> bool {
     email["keywords"][keyword] == true
-}
-
-/// A back-reference to the result of an earlier call in the same request.
-fn result_of(call: usize, name: &str, path: &str) -> Value {
-    json!({"resultOf": call.to_string(), "name": name, "path": path})
 }
 
 /// Limits a search to the account's drafts, for a key of the level `send`:
@@ -571,23 +574,7 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
     if let Some(f) = filter {
         query["filter"] = f;
     }
-    let mut calls = vec![
-        ("Email/query", query),
-        (
-            "Email/get",
-            json!({
-                    "#ids": result_of(0, "Email/query", "/ids"),
-                    "properties": [
-                        "id", "threadId", "mailboxIds", "keywords", "from", "to", "subject",
-                        "receivedAt", "hasAttachment", "size", "textBody", "htmlBody", "bodyValues"
-                    ],
-                    "bodyProperties": ["partId", "type"],
-                    "fetchTextBodyValues": true,
-            "fetchHTMLBodyValues": true,
-                    "maxBodyValueBytes": PREVIEW_VALUE_BYTES
-                }),
-        ),
-    ];
+    let mut calls = vec![("Email/query", query)];
     // Stalwart answers a query in an unknown mailbox with an empty result;
     // asking for the mailbox in the same request tells the two apart.
     if let Some(id) = &args.mailbox_id {
@@ -595,19 +582,16 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
     }
     let jmap = ctx.jmap().await?;
     let responses = jmap.call(calls).await?;
-    if let Some(mailbox) = responses.get(2)
+    if let Some(mailbox) = responses.get(1)
         && list(mailbox, "list")?.is_empty()
     {
         return Err(ToolError::NotFound);
     }
-    let ids = list(&responses[0], "ids")?;
-    let fetched = list(&responses[1], "list")?;
-    // Email/get need not answer in the order of the ids.
-    let emails: Vec<Value> = ids
-        .iter()
-        .filter_map(|id| fetched.iter().find(|e| e["id"] == *id))
-        .map(|e| search_entry(e, &boxes))
-        .collect();
+    let ids = id_strings(list(&responses[0], "ids")?);
+    let mut fetched =
+        structures(jmap, &ids, &SEARCH_PROPERTIES, &["partId", "type", "size"]).await?;
+    add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
+    let emails: Vec<Value> = fetched.iter().map(|e| search_entry(e, &boxes)).collect();
     let total = responses[0]["total"].as_u64().ok_or(ToolError::Upstream)?;
     let (emails, cut) = fit(emails, limit as usize);
     let truncated = cut || u64::from(offset) + (emails.len() as u64) < total;
@@ -828,22 +812,286 @@ fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
     json!({"dmarc": dmarc, "spf": spf, "dkim": dkim})
 }
 
-/// Arguments of the `Email/get` that reads whole messages; `ids_key` is
-/// `ids` for a list of ids. Stalwart cuts each body value at
-/// `max_body_value_bytes`.
-pub(super) fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) -> Value {
-    json!({
-        ids_key: ids,
-        "properties": [
-            "id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "from", "to",
-            "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody", "htmlBody",
-            "bodyValues", "attachments", AUTH_RESULTS, RECEIVED
-        ],
-        "bodyProperties": ["partId", "type", "name", "size"],
-        "fetchTextBodyValues": true,
-        "fetchHTMLBodyValues": true,
-        "maxBodyValueBytes": max_body_value_bytes
-    })
+/// What a search reads of each message (body values come separately).
+const SEARCH_PROPERTIES: [&str; 12] = [
+    "id",
+    "threadId",
+    "mailboxIds",
+    "keywords",
+    "from",
+    "to",
+    "subject",
+    "receivedAt",
+    "hasAttachment",
+    "size",
+    "textBody",
+    "htmlBody",
+];
+
+/// What the tools read of a whole message (body values come separately).
+const MESSAGE_PROPERTIES: [&str; 20] = [
+    "id",
+    "threadId",
+    "mailboxIds",
+    "keywords",
+    "messageId",
+    "inReplyTo",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "replyTo",
+    "subject",
+    "sentAt",
+    "receivedAt",
+    "size",
+    "textBody",
+    "htmlBody",
+    "attachments",
+    AUTH_RESULTS,
+    RECEIVED,
+];
+
+/// Raw bytes of body values asked of Stalwart for one tool call. A value
+/// grows when Stalwart writes it as JSON: a control character takes six
+/// bytes, a quote two. Six times this is 24 MiB, which with the rest of an
+/// answer stays under the 32 MiB this server reads. It is also the most
+/// text one call converts.
+const VALUE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const _: () =
+    assert!(VALUE_BUDGET_BYTES * 6 + 4 * 1024 * 1024 <= crate::upstream::MAX_RESPONSE_BYTES);
+
+/// Text parts of one message whose values are asked for. A message with
+/// more is shown without its text and marked `too_large`.
+const PART_LIMIT: usize = 1000;
+
+/// Messages with more parts than the tools read (`mailtext::MAX_PARTS`)
+/// that one call asks about by themselves; further ones are marked
+/// `too_large`.
+const SOLO_MAX: usize = 4;
+
+/// Marks an `Email/get` object, in here only, as one whose text (or all of
+/// it, see `is_placeholder`) could not be read for its size.
+const TOO_LARGE: &str = "tooLarge";
+
+/// Whether the message's text could not be read for its size.
+pub(super) fn too_large(e: &Value) -> bool {
+    e[TOO_LARGE] == true
+}
+
+/// Whether nothing but the id is known of the message: even its headers
+/// made Stalwart's answer larger than this server reads.
+fn is_placeholder(e: &Value) -> bool {
+    too_large(e) && e["threadId"].is_null()
+}
+
+fn id_strings(ids: &[Value]) -> Vec<String> {
+    ids.iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// The messages `ids` with `properties`, without body values, in the order
+/// of `ids` (ids Stalwart does not know are left out).
+///
+/// One message cannot make this fail: when Stalwart's answer is larger than
+/// this server reads, the ids are asked for in smaller groups, and a
+/// message that is too large by itself comes back as a placeholder.
+async fn structures(
+    jmap: &Jmap,
+    ids: &[String],
+    properties: &[&str],
+    body_properties: &[&str],
+) -> Result<Vec<Value>, ToolError> {
+    let mut found: std::collections::HashMap<String, Value> = Default::default();
+    let mut groups: Vec<Vec<String>> = vec![ids.to_vec()];
+    while let Some(group) = groups.pop() {
+        if group.is_empty() {
+            continue;
+        }
+        let answer = jmap
+            .call(vec![(
+                "Email/get",
+                json!({"ids": group, "properties": properties, "bodyProperties": body_properties}),
+            )])
+            .await;
+        match answer {
+            Ok(responses) => {
+                for e in list(&responses[0], "list")? {
+                    if let Some(id) = e["id"].as_str() {
+                        found.insert(id.to_string(), e.clone());
+                    }
+                }
+            }
+            Err(ToolError::UpstreamTooLarge) if group.len() == 1 => {
+                tracing::warn!("a message is too large to read even without its text");
+                let id = group[0].clone();
+                found.insert(id.clone(), json!({"id": id, TOO_LARGE: true}));
+            }
+            Err(ToolError::UpstreamTooLarge) => {
+                let size = group.len().div_ceil(10);
+                groups.extend(group.chunks(size).map(<[String]>::to_vec));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+}
+
+/// How many body values Stalwart returns for a message when asked for
+/// those of its text and HTML bodies.
+fn value_parts(e: &Value) -> usize {
+    let ids: std::collections::BTreeSet<&str> = ["textBody", "htmlBody"]
+        .into_iter()
+        .filter_map(|key| e[key].as_array())
+        .flatten()
+        .filter_map(|p| p["partId"].as_str())
+        .collect();
+    ids.len()
+}
+
+/// How the body values of some messages are asked for, by position.
+#[derive(Debug, Default, PartialEq)]
+struct ValuePlan {
+    /// Asked for together, each value cut at `batch_bytes`.
+    batch: Vec<usize>,
+    batch_bytes: u32,
+    /// Asked for by themselves: (message, bytes per value).
+    solo: Vec<(usize, u32)>,
+    /// Not asked for.
+    too_large: Vec<usize>,
+}
+
+/// Plans the requests for the body values of messages with `parts` values
+/// each, of which `wanted` bytes per value would be read if size were no
+/// concern. Whatever the messages, all requests together ask for at most
+/// `VALUE_BUDGET_BYTES`: half for the ordinary messages together, half for
+/// up to `SOLO_MAX` messages of many parts, so that such a message cannot
+/// shrink what is read of the others.
+fn value_plan(parts: &[usize], wanted: u32) -> ValuePlan {
+    let per_value = |budget: usize, values: usize| -> u32 {
+        (budget / values.max(1)).clamp(1, wanted.max(1) as usize) as u32
+    };
+    let mut plan = ValuePlan::default();
+    if let [only] = parts {
+        // One message has the whole budget.
+        if *only > PART_LIMIT {
+            plan.too_large.push(0);
+        } else {
+            plan.solo.push((0, per_value(VALUE_BUDGET_BYTES, *only)));
+        }
+        return plan;
+    }
+    for (i, n) in parts.iter().copied().enumerate() {
+        if n > PART_LIMIT {
+            plan.too_large.push(i);
+        } else if n <= mailtext::MAX_PARTS {
+            plan.batch.push(i);
+        } else if plan.solo.len() < SOLO_MAX {
+            plan.solo
+                .push((i, per_value(VALUE_BUDGET_BYTES / 2 / SOLO_MAX, n)));
+        } else {
+            plan.too_large.push(i);
+        }
+    }
+    let values: usize = plan.batch.iter().map(|i| parts[*i]).sum();
+    plan.batch_bytes = per_value(VALUE_BUDGET_BYTES / 2, values);
+    plan
+}
+
+/// The body values of the messages `ids`, each cut at `bytes`, by id.
+async fn body_values(
+    jmap: &Jmap,
+    ids: &[&str],
+    bytes: u32,
+) -> Result<std::collections::HashMap<String, Value>, ToolError> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let responses = jmap
+        .call(vec![(
+            "Email/get",
+            json!({
+                "ids": ids,
+                "properties": ["id", "bodyValues"],
+                "fetchTextBodyValues": true,
+                "fetchHTMLBodyValues": true,
+                "maxBodyValueBytes": bytes
+            }),
+        )])
+        .await?;
+    Ok(list(&responses[0], "list")?
+        .iter()
+        .filter_map(|e| Some((e["id"].as_str()?.to_string(), e["bodyValues"].clone())))
+        .collect())
+}
+
+/// Adds `bodyValues` to messages read with `structures`, as `value_plan`
+/// says; a message whose values are not read is marked too large. Should
+/// an answer still be larger than this server reads, the messages of that
+/// request are asked for one by one, and marked if that fails as well.
+async fn add_values(jmap: &Jmap, emails: &mut [Value], wanted: u32) -> Result<(), ToolError> {
+    let parts: Vec<usize> = emails
+        .iter()
+        .map(|e| if is_placeholder(e) { 0 } else { value_parts(e) })
+        .collect();
+    let plan = value_plan(&parts, wanted);
+    for i in &plan.too_large {
+        emails[*i][TOO_LARGE] = json!(true);
+    }
+    let id_of = |emails: &[Value], i: usize| emails[i]["id"].as_str().map(str::to_string);
+    let mut one_by_one: Vec<(usize, u32)> = plan.solo.clone();
+    let batch: Vec<usize> = plan
+        .batch
+        .iter()
+        .copied()
+        .filter(|i| parts[*i] > 0 && !is_placeholder(&emails[*i]))
+        .collect();
+    let batch_ids: Vec<String> = batch.iter().filter_map(|i| id_of(emails, *i)).collect();
+    let refs: Vec<&str> = batch_ids.iter().map(String::as_str).collect();
+    match body_values(jmap, &refs, plan.batch_bytes).await {
+        Ok(mut values) => {
+            for i in &batch {
+                if let Some(v) = id_of(emails, *i).and_then(|id| values.remove(&id)) {
+                    emails[*i]["bodyValues"] = v;
+                }
+            }
+        }
+        Err(ToolError::UpstreamTooLarge) => {
+            one_by_one.extend(batch.iter().map(|i| (*i, plan.batch_bytes)));
+        }
+        Err(e) => return Err(e),
+    }
+    for (i, bytes) in one_by_one {
+        let Some(id) = id_of(emails, i) else { continue };
+        match body_values(jmap, &[id.as_str()], bytes).await {
+            Ok(mut values) => {
+                if let Some(v) = values.remove(&id) {
+                    emails[i]["bodyValues"] = v;
+                }
+            }
+            Err(ToolError::UpstreamTooLarge) => {
+                tracing::warn!("the text of a message is too large to read");
+                emails[i][TOO_LARGE] = json!(true);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Whole messages by id, with body values of at most `wanted` bytes each.
+async fn messages(jmap: &Jmap, ids: &[String], wanted: u32) -> Result<Vec<Value>, ToolError> {
+    let mut emails = structures(
+        jmap,
+        ids,
+        &MESSAGE_PROPERTIES,
+        &["partId", "type", "name", "size"],
+    )
+    .await?;
+    add_values(jmap, &mut emails, wanted).await?;
+    Ok(emails)
 }
 
 /// How much of a message's headers is shown.
@@ -1006,6 +1254,15 @@ fn email_within(
     level: usize,
     boxes: &Mailboxes,
 ) -> Value {
+    if is_placeholder(e) {
+        return json!({
+            "id": e["id"],
+            "too_large": true,
+            "body": "",
+            "body_source": "none",
+            "body_truncated": true,
+        });
+    }
     let header_share = budget / 10 * 3;
     let mut level = level.min(LEVELS.len() - 1);
     let size = |(headers, attachments): &(serde_json::Map<String, Value>, Value)| {
@@ -1040,6 +1297,11 @@ fn email_within(
     if boxes.in_junk(e) {
         out.insert("in_junk".into(), json!(true));
     }
+    if too_large(e) {
+        // Its text was not read: nothing of it is shown, and it says so.
+        out.insert("too_large".into(), json!(true));
+        body.truncated = true;
+    }
     out.insert("body".into(), json!(body.text));
     out.insert("body_source".into(), json!(body.source));
     out.insert("body_truncated".into(), json!(body.truncated));
@@ -1069,17 +1331,11 @@ fn email_within_budget(e: &Value, max_body_chars: usize, boxes: &Mailboxes) -> V
 
 /// The whole message `id` as `Email/get` returns it.
 pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Value, ToolError> {
-    let responses = ctx
-        .jmap()
+    let jmap = ctx.jmap().await?;
+    messages(jmap, &[id.to_string()], MAX_BODY_VALUE_BYTES)
         .await?
-        .call(vec![(
-            "Email/get",
-            email_get("ids", json!([id]), MAX_BODY_VALUE_BYTES),
-        )])
-        .await?;
-    list(&responses[0], "list")?
-        .first()
-        .cloned()
+        .into_iter()
+        .next()
         .ok_or(ToolError::NotFound)
 }
 
@@ -1169,16 +1425,14 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .first()
         .ok_or(ToolError::NotFound)?;
     let email_ids = list(thread, "emailIds")?;
-    let messages = jmap
-        .call(vec![(
-            "Email/get",
-            email_get("ids", json!(newest_ids(email_ids)), THREAD_BODY_VALUE_BYTES),
-        )])
-        .await?;
-    let fetched = list(&messages[0], "list")?;
+    let newest = id_strings(newest_ids(email_ids));
+    let fetched = &messages(jmap, &newest, THREAD_BODY_VALUE_BYTES).await?;
     // Stalwart also answers Thread/get for a message's id (with that
     // message's thread, under the id asked for). Only a thread_id is one.
-    if fetched.iter().any(|e| e["threadId"] != id) {
+    if fetched
+        .iter()
+        .any(|e| !is_placeholder(e) && e["threadId"] != id)
+    {
         return Err(ToolError::NotFound);
     }
     let boxes = Mailboxes::of(ctx).await?;
@@ -2004,14 +2258,106 @@ mod tests {
         );
     }
 
+    /// Sec2 1: whatever the messages, the values asked of Stalwart for one
+    /// call stay within the budget, so its answer stays within what this
+    /// server reads even when every byte takes six.
     #[test]
-    fn thread_asks_stalwart_for_smaller_body_values() {
-        let full = email_get("ids", json!(["a"]), MAX_BODY_VALUE_BYTES);
-        assert_eq!(full["maxBodyValueBytes"], 1_000_000);
+    fn value_plan_never_asks_for_more_than_the_budget() {
+        let asked = |parts: &[usize], wanted: u32| -> usize {
+            let plan = value_plan(parts, wanted);
+            let batch: usize = plan.batch.iter().map(|i| parts[*i]).sum();
+            batch * plan.batch_bytes as usize
+                + plan
+                    .solo
+                    .iter()
+                    .map(|(i, bytes)| parts[*i] * *bytes as usize)
+                    .sum::<usize>()
+        };
+        for (parts, wanted) in [
+            (vec![1; 100], PREVIEW_VALUE_BYTES),
+            (vec![20; 100], PREVIEW_VALUE_BYTES),
+            (vec![1; 50], THREAD_BODY_VALUE_BYTES),
+            (vec![2; 50], THREAD_BODY_VALUE_BYTES),
+            (vec![1], MAX_BODY_VALUE_BYTES),
+            (vec![20], MAX_BODY_VALUE_BYTES),
+            (vec![520], MAX_BODY_VALUE_BYTES),
+            (vec![1000], MAX_BODY_VALUE_BYTES),
+            (
+                vec![175, 520, 1000, 21, 999, 1, 2, 3],
+                THREAD_BODY_VALUE_BYTES,
+            ),
+            (vec![1000; 50], THREAD_BODY_VALUE_BYTES),
+            (vec![0, 0, 0], PREVIEW_VALUE_BYTES),
+        ] {
+            let total = asked(&parts, wanted);
+            assert!(total <= VALUE_BUDGET_BYTES, "{parts:?}: {total}");
+        }
+    }
+
+    #[test]
+    fn value_plan_keeps_ordinary_messages_apart_from_those_of_many_parts() {
+        // Ordinary messages get what was wanted when it fits.
+        let plan = value_plan(&[1, 2, 1], PREVIEW_VALUE_BYTES);
+        assert_eq!(plan.batch, [0, 1, 2]);
+        assert_eq!(plan.batch_bytes, PREVIEW_VALUE_BYTES);
+        assert!(plan.solo.is_empty() && plan.too_large.is_empty());
+        // 50 messages of a thread cannot all have 128,000 bytes.
+        let thread = value_plan(&[1; 50], THREAD_BODY_VALUE_BYTES);
+        assert_eq!(thread.batch_bytes as usize, VALUE_BUDGET_BYTES / 2 / 50);
+        // A message of many parts does not shrink what the others get.
+        let mixed = value_plan(&[1, 520, 1], PREVIEW_VALUE_BYTES);
+        assert_eq!(mixed.batch, [0, 2]);
+        assert_eq!(mixed.batch_bytes, PREVIEW_VALUE_BYTES);
+        assert_eq!(mixed.solo.len(), 1);
+        assert_eq!(mixed.solo[0].0, 1);
+        assert!(mixed.solo[0].1 >= 1);
+        // Over the part limit, and beyond four of many parts: not read.
+        let crowd = value_plan(&[1, 1001, 21, 22, 23, 24, 25], PREVIEW_VALUE_BYTES);
+        assert_eq!(crowd.too_large, [1, 6]);
+        assert_eq!(crowd.solo.len(), SOLO_MAX);
+        // One message alone has the whole budget.
+        let one = value_plan(&[1], MAX_BODY_VALUE_BYTES);
+        assert_eq!(one.solo, [(0, MAX_BODY_VALUE_BYTES)]);
+        assert_eq!(value_plan(&[1001], MAX_BODY_VALUE_BYTES).too_large, [0]);
+        assert_eq!(MAX_BODY_VALUE_BYTES, 1_000_000);
         assert_eq!(THREAD_BODY_VALUE_BYTES, 128_000);
-        let thread = email_get("ids", json!(["a"]), THREAD_BODY_VALUE_BYTES);
-        assert_eq!(thread["maxBodyValueBytes"], 128_000);
-        assert_eq!(thread["ids"], json!(["a"]));
+    }
+
+    #[test]
+    fn messages_that_could_not_be_read_are_marked() {
+        // Nothing but the id is known.
+        let placeholder = json!({"id": "big", TOO_LARGE: true});
+        assert_eq!(
+            search_entry(&placeholder),
+            json!({"id": "big", "too_large": true})
+        );
+        let shown = email_within_budget(&placeholder, 100);
+        assert_eq!(shown["id"], "big");
+        assert_eq!(shown["too_large"], true);
+        assert_eq!(shown["body_truncated"], true);
+        // The headers are known, the text was not read.
+        let mut e = jmap_email("x");
+        e[TOO_LARGE] = json!(true);
+        e["bodyValues"] = json!({});
+        let entry = search_entry(&e);
+        assert_eq!(entry["too_large"], true);
+        assert_eq!(entry["subject"], "Hello");
+        assert_eq!(entry["preview"], "");
+        let shown = email_within_budget(&e, 100);
+        assert_eq!(shown["too_large"], true);
+        assert_eq!(shown["body"], "");
+        assert_eq!(shown["body_truncated"], true);
+        // An ordinary message has no such field.
+        assert!(search_entry(&jmap_email("x")).get("too_large").is_none());
+        assert!(
+            email_within_budget(&jmap_email("x"), 100)
+                .get("too_large")
+                .is_none()
+        );
+        // Parts are counted once when both bodies list them.
+        let mut both = jmap_email("x");
+        both["htmlBody"] = json!([{"partId": "1"}, {"partId": "h"}]);
+        assert_eq!(value_parts(&both), 2);
     }
 
     fn thread_message(n: usize, body_chars: usize) -> Value {
