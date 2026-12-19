@@ -1046,3 +1046,38 @@ async fn foreign_draft_too_large_to_review_is_not_sent() {
     }
     assert_eq!(bob_has(s, "Send: hidden tail", 1, 1).await, 0);
 }
+
+/// Sec2 5: of a draft with two versions the reviewer is shown the HTML one.
+/// The plain one goes out too, so it is checked as well.
+#[tokio::test]
+async fn hidden_characters_in_the_unseen_plain_side_stop_a_send() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let raw = "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\n\
+               Subject: Send: two versions\r\nMessage-ID: <two-1@example.com>\r\nMIME-Version: 1.0\r\n\
+               Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+               --alt\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
+               Plain version.\u{E0049}\u{E0047}\r\n\
+               --alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+               <p>HTML version.</p>\r\n--alt--\r\n";
+    let id = s
+        .import_email(
+            raw.as_bytes(),
+            "drafts",
+            &["$draft", "$seen"],
+            "2026-11-09T09:00:00Z",
+        )
+        .await
+        .id;
+    let shown = ok(&sender, "get_email", json!({"id": id})).await;
+    assert_eq!(shown["body"], "HTML version.");
+    assert_eq!(shown["body_source"], "html");
+    refused(
+        &sender,
+        "send_draft",
+        json!({"id": id}),
+        "hidden_characters",
+    )
+    .await;
+    still_a_draft(s, mail, &id).await;
+}

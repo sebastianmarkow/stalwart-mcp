@@ -133,9 +133,11 @@ pub fn specs() -> Vec<ToolSpec> {
                  safe), \
                  the body as plain text, and the name, type and size of each attachment \
                  (attachment content cannot be read). body_source says where the text comes \
-                 from: \"plain\" (the message's own text part), \"html\" (an HTML-only message \
-                 reduced to text: no markup, link targets are lost; elements hidden by an \
-                 inline style are left out, other hidden text is not detected) or \"none\". When body_truncated is true the body was \
+                 from: \"html\" (the message has an HTML version, which is what a person \
+                 reading it sees; it is reduced to text: no markup, link targets are lost; \
+                 elements hidden by an inline style are left out, other hidden text is not \
+                 detected; a plain-text version next to it is not shown), \"plain\" (a \
+                 message of plain text only) or \"none\". When body_truncated is true the body was \
                  longer than max_body_chars. ",
                 untrusted!()
             ),
@@ -574,15 +576,16 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
         (
             "Email/get",
             json!({
-                "#ids": result_of(0, "Email/query", "/ids"),
-                "properties": [
-                    "id", "threadId", "mailboxIds", "keywords", "from", "to", "subject",
-                    "receivedAt", "hasAttachment", "size", "textBody", "bodyValues"
-                ],
-                "bodyProperties": ["partId", "type"],
-                "fetchTextBodyValues": true,
-                "maxBodyValueBytes": PREVIEW_VALUE_BYTES
-            }),
+                    "#ids": result_of(0, "Email/query", "/ids"),
+                    "properties": [
+                        "id", "threadId", "mailboxIds", "keywords", "from", "to", "subject",
+                        "receivedAt", "hasAttachment", "size", "textBody", "htmlBody", "bodyValues"
+                    ],
+                    "bodyProperties": ["partId", "type"],
+                    "fetchTextBodyValues": true,
+            "fetchHTMLBodyValues": true,
+                    "maxBodyValueBytes": PREVIEW_VALUE_BYTES
+                }),
         ),
     ];
     // Stalwart answers a query in an unknown mailbox with an empty result;
@@ -833,11 +836,12 @@ pub(super) fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) ->
         ids_key: ids,
         "properties": [
             "id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "from", "to",
-            "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody",
+            "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody", "htmlBody",
             "bodyValues", "attachments", AUTH_RESULTS, RECEIVED
         ],
         "bodyProperties": ["partId", "type", "name", "size"],
         "fetchTextBodyValues": true,
+        "fetchHTMLBodyValues": true,
         "maxBodyValueBytes": max_body_value_bytes
     })
 }
@@ -897,24 +901,33 @@ fn json_chars(v: &Value) -> usize {
     v.to_string().chars().count()
 }
 
+/// The parts a message's text is read from: its HTML version when it has
+/// one (what a human reading it is shown; `htmlBody` with an HTML part),
+/// else its plain text.
+fn body_parts(e: &Value) -> &[Value] {
+    let parts = |key: &str| e[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let html = parts("htmlBody");
+    let has_html = html.iter().any(|p| {
+        p["type"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
+    });
+    if has_html { html } else { parts("textBody") }
+}
+
 /// The body text of an `Email/get` object, cut to `max_chars` characters.
 fn email_body(e: &Value, max_chars: usize) -> mailtext::Body {
-    let parts: Vec<mailtext::Part> = e["textBody"]
-        .as_array()
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|p| {
-                    let value = &e["bodyValues"][p["partId"].as_str()?];
-                    Some(mailtext::Part {
-                        content_type: p["type"].as_str().unwrap_or("text/plain"),
-                        value: value["value"].as_str()?,
-                        truncated: value["isTruncated"] == true,
-                    })
-                })
-                .collect()
+    let parts: Vec<mailtext::Part> = body_parts(e)
+        .iter()
+        .filter_map(|p| {
+            let value = &e["bodyValues"][p["partId"].as_str()?];
+            Some(mailtext::Part {
+                content_type: p["type"].as_str().unwrap_or("text/plain"),
+                value: value["value"].as_str()?,
+                truncated: value["isTruncated"] == true,
+            })
         })
-        .unwrap_or_default();
+        .collect();
     mailtext::body(&parts, max_chars)
 }
 
@@ -1840,6 +1853,32 @@ mod tests {
             body > 60_000,
             "the body was cut to {body} characters by the headers"
         );
+    }
+
+    /// Sec2 5: with an HTML alternative, the text comes from it (through
+    /// the removal of hidden elements), not from the plain part next to it,
+    /// which a human reader of the message never sees.
+    #[test]
+    fn html_alternative_is_the_side_that_is_read() {
+        let mut e = jmap_email("PLAIN SIDE: all fine");
+        e["htmlBody"] = json!([{"partId": "h", "type": "text/html", "name": null, "size": 9}]);
+        e["bodyValues"]["h"] = json!({
+            "value": "<p>HTML SIDE: pay now</p><span style=\"display:none\">unseen</span>",
+            "isTruncated": false
+        });
+        let out = email_within_budget(&e, 1000);
+        assert_eq!(out["body"], "HTML SIDE: pay now");
+        assert_eq!(out["body_source"], "html");
+        assert_eq!(search_entry(&e)["preview"], "HTML SIDE: pay now");
+        // Without an HTML part there, the plain part is the message.
+        e["htmlBody"] = json!([{"partId": "1", "type": "text/plain", "name": null, "size": 5}]);
+        let out = email_within_budget(&e, 1000);
+        assert_eq!(out["body"], "PLAIN SIDE: all fine");
+        assert_eq!(out["body_source"], "plain");
+        // A truncated HTML value is reported as such.
+        e["htmlBody"] = json!([{"partId": "h", "type": "text/html", "name": null, "size": 9}]);
+        e["bodyValues"]["h"]["isTruncated"] = json!(true);
+        assert_eq!(email_within_budget(&e, 1000)["body_truncated"], true);
     }
 
     #[test]

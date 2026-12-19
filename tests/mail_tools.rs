@@ -777,17 +777,22 @@ async fn reply_has_cc_and_in_reply_to() {
     assert_eq!(out["unread"], false);
 }
 
+/// Sec2 5: a human reading the message is shown its HTML side, so that is
+/// the side the agent reads too.
 #[tokio::test]
-async fn alternative_message_returns_plain_side() {
-    // Review Focus 3.
+async fn alternative_message_is_read_from_its_html_side() {
     let (_s, c) = connect().await;
     let out = email(&c, "alternative").await;
     let body = out["body"].as_str().unwrap();
-    assert!(body.contains("plainside"), "{body}");
-    assert!(!body.contains("htmlside"), "{body}");
+    assert!(body.contains("htmlside"), "{body}");
+    assert!(!body.contains("plainside"), "{body}");
     assert!(!body.contains('<'), "{body}");
-    assert_eq!(out["body_source"], "plain");
+    assert_eq!(out["body_source"], "html");
     assert_eq!(out["attachments"], json!([]));
+    // The preview of a search comes from the same side.
+    let found = search(&c, json!({"subject": "Two versions"})).await;
+    let preview = found["emails"][0]["preview"].as_str().unwrap();
+    assert!(preview.contains("htmlside"), "{preview}");
 }
 
 #[tokio::test]

@@ -244,7 +244,13 @@ without `Email/import` or `Email/set`.
   longer thread and sorts what it returns by time of receipt itself.
 - Bodies: with `fetchTextBodyValues`, a message that has only an HTML part
   gets that part in `textBody`, and its body value is the **raw HTML**; a
-  `multipart/alternative` message gets its plain part [T]. Stalwart turns HTML
+  `multipart/alternative` message gets its plain part there and its HTML
+  part in `htmlBody` (`fetchHTMLBodyValues`) [T]. **stalwart-mcp reads the
+  HTML side when a message has one** (`body_source: "html"`): it is what a
+  person reading the message is shown, so a plain side saying something else
+  would otherwise be all the agent sees. The plain side of such a message is
+  not shown. Before a draft is sent, both sides are checked for invisible
+  characters, though only the HTML side can be reviewed [T]. Stalwart turns HTML
   into text only for `preview` (at most 256 characters), and that preview
   includes text hidden with CSS (`display:none`) [O]. stalwart-mcp therefore
   does not pass that preview on: `search_emails` fetches the first 32,768
