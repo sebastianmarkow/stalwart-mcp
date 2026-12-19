@@ -4,7 +4,10 @@
 use serde_json::{Value, json};
 use sha2::Digest;
 
-use super::mail::{DEFAULT_BODY_CHARS, Mailboxes, email_result, fetch_email, has_keyword, list};
+use super::mail::{
+    ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
+    fetch_email, has_keyword, list,
+};
 use super::{Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
 use crate::error::ToolError;
@@ -14,7 +17,16 @@ use crate::text::{has_invisible, is_address, is_invisible};
 /// Recipients of one message: `to`, `cc` and `bcc` together.
 pub(super) const MAX_RECIPIENTS: usize = 50;
 const MAX_SUBJECT_CHARS: usize = 1000;
-const MAX_DRAFT_BODY_CHARS: usize = 100_000;
+/// Characters of a draft's body: what get_email can always show in full
+/// (`ALWAYS_SHOWN_BODY_CHARS`, 34,600), rounded down. A draft is reviewed
+/// before it is sent, so it holds nothing that cannot be shown.
+const MAX_DRAFT_BODY_CHARS: usize = 30_000;
+// Checked when compiling: the bound never exceeds what can be shown.
+const _: () = assert!(
+    MAX_DRAFT_BODY_CHARS <= ALWAYS_SHOWN_BODY_CHARS
+        && ALWAYS_SHOWN_BODY_CHARS == 34_600
+        && MAX_DRAFT_BODY_CHARS <= MAX_BODY_CHARS as usize
+);
 /// Characters of a recipient's display name: short enough that the most
 /// recipients a draft may have are always shown in full by get_email.
 const MAX_NAME_CHARS: usize = 64;
@@ -62,7 +74,7 @@ pub fn specs() -> Vec<ToolSpec> {
                  send_draft does, with a key that may). The body is plain text; the sender is \
                  the account's own address. Recipients are lists of {email, name} (a name has \
                  at most 64 characters); to, cc and bcc together hold at most 50. The subject has at most 1,000 characters, the \
-                 body at most 100,000. With reply_to_email_id the draft answers that message: \
+                 body at most 30,000. With reply_to_email_id the draft answers that message: \
                  it joins its conversation, and without a subject gets \"Re: \" and the \
                  original's; it quotes nothing and addresses nobody by itself, so name the \
                  recipients. Repeating the same call returns the draft made the first time \
@@ -128,7 +140,7 @@ struct CreateDraftArgs {
     /// Subject, at most 1,000 characters, on one line.
     subject: Option<String>,
     /// The text of the message: plain text, lines ended by a line feed, at
-    /// most 100,000 characters.
+    /// most 30,000 characters.
     body: String,
     /// Id of the message this draft answers (from search_emails or
     /// get_email).

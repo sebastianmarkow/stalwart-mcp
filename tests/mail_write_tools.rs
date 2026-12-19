@@ -490,8 +490,8 @@ async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
             json!({"bcc": [{"email": format!("{}@example.com", "b".repeat(243))}], "to": bob(), "subject": subject, "body": "x"}),
         ),
         (
-            "body of 100,001 characters",
-            json!({"to": bob(), "subject": subject, "body": "b".repeat(100_001)}),
+            "body of 30,001 characters",
+            json!({"to": bob(), "subject": subject, "body": "b".repeat(30_001)}),
         ),
         (
             "control character in the body",
@@ -512,14 +512,14 @@ async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
         assert_eq!(out["error"], "invalid_argument", "{what}: {out}");
     }
     assert!(drafts_with_subject(s, mail, subject).await.is_empty());
-    // At the bounds it works: 50 recipients, 1,000 and 100,000 characters.
+    // At the bounds it works: 50 recipients, 1,000 and 30,000 characters.
     let out = ok(
         &c,
         "create_draft",
         json!({
             "to": spread(17), "cc": spread(17), "bcc": spread(16),
             "subject": "s".repeat(1000),
-            "body": "b".repeat(100_000)
+            "body": "b".repeat(30_000)
         }),
     )
     .await;
@@ -626,6 +626,48 @@ async fn fifty_recipients_of_the_largest_size_are_shown_in_full() {
         fails(&c, "create_draft", long).await["error"],
         "invalid_argument"
     );
+}
+
+/// M4: whatever a draft may hold, get_email can show all of it, so it can
+/// be reviewed before it is sent. The largest draft of the worst kind:
+/// every character takes two in the result.
+#[tokio::test]
+async fn largest_draft_is_readable_in_full() {
+    let (_s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let name = "\"".repeat(64);
+    let list = |field: &str, n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let local = format!(
+                    "{field}{i:02}{}",
+                    "a".repeat(254 - 4 - "@example.com".len())
+                );
+                json!({"email": format!("{local}@example.com"), "name": name})
+            })
+            .collect()
+    };
+    let body = format!("{}TAIL", "\"".repeat(30_000 - 4));
+    let out = ok(
+        &c,
+        "create_draft",
+        json!({
+            "to": list("to", 17), "cc": list("cc", 17), "bcc": list("bc", 16),
+            "subject": "\"".repeat(1000),
+            "body": body
+        }),
+    )
+    .await;
+    let read = ok(
+        &c,
+        "get_email",
+        json!({"id": out["id"], "max_body_chars": 80000}),
+    )
+    .await;
+    assert_eq!(read["body_truncated"], false);
+    assert_eq!(read["body"], json!(body), "to the last character");
+    assert_eq!(read["recipients_truncated"], false);
+    assert_eq!(read["to"].as_array().map(Vec::len), Some(17));
 }
 
 #[tokio::test]

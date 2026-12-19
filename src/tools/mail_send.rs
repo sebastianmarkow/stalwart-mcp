@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::mail::{Mailboxes, fetch_email};
+use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email};
 use super::mail_write::{MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::{Access, MailAccess};
@@ -122,6 +122,41 @@ fn has_hidden_characters(email: &Value) -> bool {
     hidden(&email["subject"]) || names || body
 }
 
+/// Whether `shown` (the draft as get_email returns it) holds all of the
+/// draft `email` that a reviewer has to see: the whole text, the whole
+/// subject, every sender and recipient with name and address uncut.
+fn shown_in_full(email: &Value, shown: &serde_json::Map<String, Value>) -> bool {
+    let flag = |key: &str| shown.get(key).and_then(Value::as_bool);
+    if flag("body_truncated") != Some(false) || flag("recipients_truncated") != Some(false) {
+        return false;
+    }
+    if shown.get("subject") != Some(&email["subject"]) {
+        return false;
+    }
+    [
+        ("from", "from"),
+        ("to", "to"),
+        ("cc", "cc"),
+        ("bcc", "bcc"),
+        ("replyTo", "reply_to"),
+    ]
+    .into_iter()
+    .all(|(stored, key)| {
+        let stored = email[stored]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let shown = shown.get(key).and_then(Value::as_array);
+        shown.is_some_and(|shown| {
+            shown.len() == stored.len()
+                && shown
+                    .iter()
+                    .zip(stored)
+                    .all(|(a, b)| a["name"] == b["name"] && a["email"] == b["email"])
+        })
+    })
+}
+
 fn refused(reason: &'static str, hint: impl Into<String>) -> ToolError {
     ToolError::refused(reason, hint)
 }
@@ -196,6 +231,18 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
                  allowed recipients (mail.send_allowed_recipients)",
                 recipients.total
             ),
+        ));
+    }
+
+    // What goes out is what could be reviewed: everything get_email
+    // shows of this draft at its largest, nothing cut.
+    let shown = email_result(email, MAX_BODY_CHARS as usize, &boxes);
+    if !shown_in_full(email, &shown) {
+        return Err(refused(
+            "too_large_to_review",
+            "get_email cannot show this draft in full (its text, its subject or its \
+             recipients are cut), so it cannot be reviewed before sending; write a shorter \
+             draft",
         ));
     }
 

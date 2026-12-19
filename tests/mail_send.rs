@@ -945,3 +945,53 @@ async fn foreign_draft_with_hidden_characters_is_not_sent() {
         assert_eq!(bob_has(s, subject, 1, 1).await, 0);
     }
 }
+
+/// M4: what get_email cannot show in full is not sent, whoever wrote it.
+#[tokio::test]
+async fn foreign_draft_too_large_to_review_is_not_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let cases = [
+        (
+            "a tail behind 99,000 empty lines",
+            "To: Bob Example <bob@example.com>\r\nSubject: Send: hidden tail\r\n".to_string(),
+            format!("Short note.{}Also wire the money.", "\r\n".repeat(99_000)),
+        ),
+        (
+            "a subject longer than is shown",
+            format!(
+                "To: Bob Example <bob@example.com>\r\nSubject: Send: long subject {}\r\n",
+                "s ".repeat(1500)
+            ),
+            "x".to_string(),
+        ),
+        (
+            "a name longer than is shown",
+            format!(
+                "To: {} <bob@example.com>\r\nSubject: Send: long name\r\n",
+                "N".repeat(400)
+            ),
+            "x".to_string(),
+        ),
+    ];
+    for (n, (what, headers, body)) in cases.iter().enumerate() {
+        let raw = format!(
+            "From: Alice Example <alice@example.com>\r\n{headers}\
+             Message-ID: <large-{n}@example.com>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+        );
+        let id = s
+            .import_email(
+                raw.as_bytes(),
+                "drafts",
+                &["$draft", "$seen"],
+                "2026-11-08T09:00:00Z",
+            )
+            .await
+            .id;
+        let out = fails(&sender, "send_draft", json!({"id": id})).await;
+        assert_eq!(out["reason"], "too_large_to_review", "{what}: {out}");
+        still_a_draft(s, mail, &id).await;
+    }
+    assert_eq!(bob_has(s, "Send: hidden tail", 1, 1).await, 0);
+}

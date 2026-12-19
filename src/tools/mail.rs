@@ -927,6 +927,14 @@ fn email_within(
 
 /// A message for get_email: within the result budget, less the room kept
 /// for the fields around it.
+/// Characters of body text get_email can always return in full when
+/// asked for them, whatever the text (a quote, a backslash and a line feed
+/// each take two characters in a result) and however large the headers:
+/// the headers take at most their share of the budget, the rest is the
+/// body's.
+pub(super) const ALWAYS_SHOWN_BODY_CHARS: usize =
+    ((RESULT_BUDGET_CHARS - BUDGET_RESERVE) / 10 * 7 - 100) / 2;
+
 fn email_within_budget(e: &Value, max_body_chars: usize, boxes: &Mailboxes) -> Value {
     email_within(
         e,
