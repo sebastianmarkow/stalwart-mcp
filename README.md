@@ -8,18 +8,35 @@ Status: MVP. Every tool is tested against a fresh Stalwart **1.3.1** in Docker.
 
 ## What agents can do
 
-Each client gets its own API key with a calendar level and a mail level.
-A key sees and can call only the tools its levels allow.
+Each client gets its own API key with three levels: one for the calendar
+(events), one for tasks, one for mail. A key sees and can call only the
+tools its levels allow.
 
 | Level | Tools |
 | --- | --- |
-| calendar `read` | `list_collections`, `list_events`, `list_tasks`, `get_item` |
-| calendar `write` | + `create_event`, `update_event`, `create_task`, `update_task`, `delete_item` |
+| calendar `read` | `list_events`; `list_collections` and `get_item` for calendars and events |
+| calendar `write` | + `create_event`, `update_event`; `delete_item` for events |
+| tasks `read` | `list_tasks`; `list_collections` and `get_item` for task lists and tasks |
+| tasks `write` | + `create_task`, `update_task`; `delete_item` for tasks |
 | mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
 | mail `write` | + `create_draft`, `delete_draft`, `update_email` (read/unread, flag, move, trash) |
 | mail `send` | drafts only: `search_emails` and `get_email` limited to the Drafts mailbox, `delete_draft`, `send_draft` |
 
-Mail is off unless a key says otherwise (`mail = "none"` by default).
+Every level is `none` unless the key says otherwise, and a key has to grant
+something. `access = "read"` or `"write"` is the shorthand for that level on
+both the calendar and tasks; a `calendar` or `tasks` line next to it
+overrides it for that side.
+
+The calendar and the tasks level are apart: a key with `tasks = "write"` and
+no calendar level manages task lists and never sees an event, and the other
+way round. `list_collections`, `get_item` and `delete_item` work for both
+kinds, so they look at what is stored: a key gets, changes and deletes only
+items of a kind it has the level for (`calendar_not_enabled` or
+`tasks_not_enabled` otherwise, `read_only_key` where it may only read), and
+`list_collections` shows it only the collections that hold such items. A
+calendar that holds events and tasks appears for a tasks key as holding
+tasks. Tasks are mostly your own notes, while calendars carry other
+people's invitations: a tasks key reads far less text written by strangers.
 
 `send` is not `write` and more. A key that can send cannot read the inbox,
 list mailboxes, read threads, write drafts or organise mail: reading mail
@@ -36,6 +53,11 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   limited to the permissions its tools need (below), never with your account
   password. The app password cannot change account settings or create
   credentials, and without the scheduling permission it sends no invitations.
+- **Events and tasks are kept apart by this server:** Stalwart's calendar
+  permissions cover events and tasks alike, so the app password cannot
+  separate them. stalwart-mcp checks each key's calendar and tasks level
+  itself, per tool and per stored item, before it returns or changes
+  anything.
 - **No lost edits:** updates and deletes need the `etag` from the agent's read.
   If the item changed in the meantime (on your phone, say), the call fails
   with `conflict` and nothing is overwritten.
@@ -133,11 +155,17 @@ docker build -t stalwart-mcp .
 Copy `examples/config.toml` and adjust it. Create one key per client:
 
 ```sh
-stalwart-mcp keygen --name claude-ai --access write --mail read
+stalwart-mcp keygen --name claude-ai --access write     # events and tasks
+stalwart-mcp keygen --name task-agent --tasks write     # tasks only
+stalwart-mcp keygen --name planner --calendar write --tasks read
+stalwart-mcp keygen --name mail-reader --mail read      # mail only
 ```
 
-It prints the key once (give it to the client) and the `[[keys]]` entry for
-the config (only the hash is stored). To allow sending, give a key of its
+`--calendar` and `--tasks` take `none`, `read` or `write`; `--access` is the
+shorthand for both and either of the two overrides it for its side. It
+prints the key once (give it to the client) and the `[[keys]]` entry for
+the config (only the hash is stored), and refuses a key that would grant
+nothing. To allow sending, give a key of its
 own `--mail send` **and** configure the allowlist:
 
 ```toml
@@ -198,7 +226,8 @@ filter reliably stops an instruction hidden in a message. What protects you
 is what each key can do:
 
 - Give each use its own key with the lowest levels it needs. An agent that
-  reads mail should not also hold `send`.
+  reads mail should not also hold `send`; an agent that keeps your task
+  lists needs no calendar level.
 - Send from a separate `send` key in a separate chat (in claude.ai, a second
   connector). That key sees only drafts, never incoming mail.
 - Keep the write tools, and above all `send_draft`, on "ask before each use",

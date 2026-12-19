@@ -88,6 +88,17 @@ Minimum set, enough for every tool [T]: `authenticate`, `davCalPropFind`,
 list all accounts if an administrator enabled directory queries [R]), and
 everything outside CalDAV calendars.
 
+- The `davCal*` permissions cover every calendar object, VEVENT and VTODO
+  alike: the one app password of the tests reads and writes both [T]. They
+  are one per WebDAV method (`DavCalGet`, `DavCalPut`, `DavCalDelete`, …);
+  none names a component [R: the `Permission` enum in
+  `crates/registry/src/schema/enums.rs` at v1.3.1]. An app password cannot
+  be limited to events or to tasks; stalwart-mcp enforces a key's calendar
+  and tasks levels itself [T: `tests/levels.rs`].
+- One calendar object holds one kind: a PUT with a VEVENT and a VTODO is
+  refused (412, `valid-calendar-object-resource`) [T]. A VJOURNAL or a
+  VFREEBUSY alone is stored [T: VJOURNAL; O: VFREEBUSY]; stalwart-mcp gives
+  such an object only to keys with both levels.
 - `Replace` is intersected with the account's own permissions and cannot
   exceed them; creating one with permissions the account lacks is refused [R].
 - `davCalDelete` also deletes whole non-default calendars (DELETE on a
