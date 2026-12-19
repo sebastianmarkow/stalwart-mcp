@@ -38,6 +38,8 @@ struct Args {
     text: Option<String>,
     /// Maximum number of tasks (default 100, at most 500).
     limit: Option<u32>,
+    /// Number of tasks to skip, for the next page (see total).
+    offset: Option<u32>,
 }
 
 pub fn spec() -> ToolSpec {
@@ -141,9 +143,18 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.1.cmp(&b.1),
     });
-    let (tasks, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
-    let mut out =
-        json!({"tasks": tasks, "truncated": truncated || cut_by_server, "time_zone": tz.name()});
+    let total = found.len();
+    let offset = args.offset.unwrap_or(0) as usize;
+    let page: Vec<Value> = found.into_iter().skip(offset).map(|(_, _, v)| v).collect();
+    let (tasks, truncated) = super::fit(page, limit);
+    let mut out = json!({
+        "tasks": tasks,
+        "total": total,
+        "offset": offset,
+        "truncated": truncated || cut_by_server,
+        "time_zone": tz.name(),
+        "content_warning": super::CALENDAR_CONTENT_WARNING,
+    });
     if cut_by_server {
         out["warnings"] = json!([
             "Stalwart returned only part of the tasks (its maxResults limit); pass collection_ids to narrow"

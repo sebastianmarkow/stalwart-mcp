@@ -161,7 +161,12 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
                 .into(),
         );
     }
-    let mut out = json!({"events": events, "truncated": truncated, "time_zone": tz.name()});
+    let mut out = json!({
+        "events": events,
+        "truncated": truncated,
+        "time_zone": tz.name(),
+        "content_warning": super::CALENDAR_CONTENT_WARNING,
+    });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }

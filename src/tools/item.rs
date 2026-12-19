@@ -254,6 +254,10 @@ pub async fn item_json(
             out.insert("warnings".into(), json!([w]));
         }
     }
+    out.insert(
+        "content_warning".into(),
+        json!(super::CALENDAR_CONTENT_WARNING),
+    );
     Ok(Value::Object(out))
 }
 

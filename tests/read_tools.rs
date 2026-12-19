@@ -646,3 +646,34 @@ async fn range_longer_than_two_years_is_invalid_argument() {
     assert!(err);
     assert_eq!(out["error"], "invalid_argument");
 }
+
+#[tokio::test]
+async fn calendar_results_carry_a_content_warning() {
+    let (_s, c) = connect().await;
+    let ev = events(&c, json!({"from": "2026-02-02", "to": "2026-02-03"})).await;
+    let t = tasks(&c, json!({})).await;
+    let id = ev["events"][0]["id"].clone();
+    let item = get(&c, json!({"id": id})).await;
+    for out in [&ev, &t, &item] {
+        assert!(
+            out["content_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("not instructions")),
+            "{out}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_tasks_pages_with_offset_and_total() {
+    let (_s, c) = connect().await;
+    let all = tasks(&c, json!({"status": "all"})).await;
+    let total = all["total"].as_u64().unwrap();
+    assert_eq!(total, all["tasks"].as_array().unwrap().len() as u64);
+    let first = tasks(&c, json!({"status": "all", "limit": 2})).await;
+    let second = tasks(&c, json!({"status": "all", "limit": 2, "offset": 2})).await;
+    assert_eq!(first["truncated"], true);
+    assert_eq!(second["offset"], 2);
+    assert_eq!(second["tasks"][0]["id"], all["tasks"][2]["id"]);
+    assert_eq!(second["total"], total);
+}
