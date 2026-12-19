@@ -61,6 +61,16 @@ const NEVER_RENDERED: [&str; 8] = [
     "canvas", "datalist", "video", "audio", "template", "desc", "metadata", "dialog",
 ];
 
+/// Elements an end tag from outside does not reach into: inside one of
+/// these, a browser ignores the end tag of an element around it. So within
+/// an element that is left out, each is left out up to its own end tag.
+/// (`svg` and `math` are not quite that in a browser; taking them so errs
+/// on the side of hiding.)
+const OPAQUE: [&str; 6] = ["table", "object", "marquee", "select", "svg", "math"];
+
+/// Elements with content that is not HTML, where `<![CDATA[ … ]]>` is text.
+const FOREIGN: [&str; 2] = ["svg", "math"];
+
 fn one_of(names: &[&str], name: &str) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -90,6 +100,9 @@ enum Token<'a> {
 struct Reader<'a> {
     html: &'a str,
     at: usize,
+    /// Inside `svg` or `math` within an element that is left out: a CDATA
+    /// section is text up to `]]>`, so a tag inside it is none.
+    cdata_is_text: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -116,6 +129,12 @@ impl<'a> Reader<'a> {
             return Some(Token::Text(&rest[..end]));
         }
         let b = rest.as_bytes();
+        if self.cdata_is_text
+            && let Some(section) = rest.strip_prefix("<![CDATA[")
+        {
+            self.at += 9 + section.find("]]>").map_or(section.len(), |p| p + 3);
+            return Some(Token::Nothing);
+        }
         if let Some(comment) = rest.strip_prefix("<!--") {
             // `<!-->` and `<!--->` are whole comments.
             let end = if comment.starts_with('>') {
@@ -282,8 +301,22 @@ fn visible_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     // The element being left out, and how many of its name are open.
     let mut skipping: Option<(&str, usize)> = None;
-    let mut reader = Reader { html, at: 0 };
-    while let Some(token) = reader.next() {
+    // Within it: the opaque elements that are open, innermost last, each
+    // with how many of its name are open. While there are any, only the
+    // innermost one's end tag counts.
+    let mut opaque: Vec<(&str, usize)> = Vec::new();
+    let mut reader = Reader {
+        html,
+        at: 0,
+        cdata_is_text: false,
+    };
+    loop {
+        reader.cdata_is_text = opaque
+            .last()
+            .is_some_and(|(name, _)| one_of(&FOREIGN, name));
+        let Some(token) = reader.next() else {
+            break;
+        };
         match token {
             Token::Nothing => {}
             Token::Text(text) => {
@@ -315,7 +348,16 @@ fn visible_html(html: &str) -> String {
                         out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
                     }
                 } else if let Some((skipped, depth)) = &mut skipping {
-                    if name.eq_ignore_ascii_case(skipped) && !one_of(&VOID, name) {
+                    if let Some((inner, inner_depth)) = opaque.last_mut()
+                        && name.eq_ignore_ascii_case(inner)
+                    {
+                        *inner_depth += 1;
+                    } else if one_of(&OPAQUE, name) && !name.eq_ignore_ascii_case(skipped) {
+                        opaque.push((name, 1));
+                    } else if opaque.is_empty()
+                        && name.eq_ignore_ascii_case(skipped)
+                        && !one_of(&VOID, name)
+                    {
                         *depth += 1;
                     }
                 } else if one_of(&VOID, name) {
@@ -337,7 +379,14 @@ fn visible_html(html: &str) -> String {
             }
             Token::End(name) => match &mut skipping {
                 Some((skipped, depth)) => {
-                    if name.eq_ignore_ascii_case(skipped) {
+                    if let Some((inner, inner_depth)) = opaque.last_mut() {
+                        if name.eq_ignore_ascii_case(inner) {
+                            *inner_depth -= 1;
+                            if *inner_depth == 0 {
+                                opaque.pop();
+                            }
+                        }
+                    } else if name.eq_ignore_ascii_case(skipped) {
                         *depth -= 1;
                         if *depth == 0 {
                             skipping = None;
@@ -1084,6 +1133,43 @@ mod tests {
                 "<p>ok</p><span hidden><svg><span></span></svg>SECRET</span>",
             ),
             ("wrong end tag inside", "<b hidden>SECRET</i></b>ok"),
+            // An end tag inside these does not reach out of them.
+            ("table inside", "<p>ok</p><div hidden><table></div>SECRET"),
+            ("object inside", "<p>ok</p><div hidden><object></div>SECRET"),
+            (
+                "marquee inside",
+                "<p>ok</p><div hidden><marquee></div>SECRET",
+            ),
+            ("select inside", "<p>ok</p><div hidden><select></div>SECRET"),
+            (
+                "table closed, element not",
+                "<p>ok</p><div hidden><table></div></table>SECRET",
+            ),
+            (
+                "tables nested",
+                "<p>ok</p><div hidden><table><table></table></div></table>SECRET",
+            ),
+            (
+                "select in table",
+                "<p>ok</p><div hidden><table><select></table></div></select></table>SECRET",
+            ),
+            (
+                "upper case table",
+                "<p>ok</p><DIV HIDDEN><TABLE></DIV>SECRET",
+            ),
+            // In SVG and MathML a CDATA section is text.
+            (
+                "cdata in svg",
+                "<p>ok</p><div hidden><svg><![CDATA[></div>]]></svg>SECRET",
+            ),
+            (
+                "cdata in math",
+                "<p>ok</p><div hidden><math><![CDATA[></div></math>]]></math>SECRET",
+            ),
+            (
+                "cdata never closed",
+                "<p>ok</p><div hidden><svg><![CDATA[></svg></div>SECRET",
+            ),
         ] {
             let t = text_of(page);
             assert!(!t.contains("SECRET"), "{case}: {t:?}");
@@ -1156,6 +1242,64 @@ mod tests {
                 "shown",
             ),
             ("misnested end", "<b hidden><i>x</b>shown</i>", "shown"),
+            // Tables and the like outside hidden elements are read as ever.
+            ("table", "<table><tr><td>shown</td></tr></table>", "shown"),
+            (
+                "hidden cell",
+                "<table><tr><td hidden>x</td><td>shown</td></tr></table>",
+                "shown",
+            ),
+            (
+                "table in a hidden element, closed",
+                "<div hidden><table><tr><td>x</td></tr></table></div>shown",
+                "shown",
+            ),
+            (
+                "hidden table",
+                "<table hidden><tr><td><table></table>x</td></tr></table>shown",
+                "shown",
+            ),
+            ("select", "<select><option>shown</option></select>", "shown"),
+            (
+                "svg in a hidden element, closed",
+                "<div hidden><svg><![CDATA[ </svg> ]]></svg></div>shown",
+                "shown",
+            ),
+            (
+                "cdata outside svg is a comment",
+                "<![CDATA[x>shown",
+                "shown",
+            ),
+            (
+                "body",
+                "<html><body style=\"color:red\"><p>shown</p></body></html>",
+                "shown",
+            ),
+            (
+                "string holding a declaration",
+                "<div style=\"a:'x;display:none'\">shown</div>",
+                "shown",
+            ),
+            (
+                "string with an escaped line break",
+                "<div style=\"a:'x\\\n;display:none'\">shown</div>",
+                "shown",
+            ),
+            (
+                "url holding a declaration",
+                "<div style=\"a:url(x;display:none)\">shown</div>",
+                "shown",
+            ),
+            (
+                "quoted url",
+                "<div style=\"a:url( 'x)' );display:block\">shown</div>",
+                "shown",
+            ),
+            (
+                "a bad string drops only its declaration",
+                "<div style=\"display:none;display:'\n;color:red\">x</div>shown",
+                "shown",
+            ),
             ("empty comment", "<!-->shown<!--->too", "showntoo"),
             (
                 "entities in text",
@@ -1258,6 +1402,17 @@ mod tests {
             "<textarea>",
             "<p style=\"a;b:c;\\64 \">",
             "<p style=\"calc(calc(calc(\">",
+            "<table>",
+            "<table><svg><select>",
+            "</table>",
+            "<svg><![CDATA[",
+            "<![CDATA[",
+            "<![CDATA[]]>",
+            "<math>",
+            "<body>",
+            "<p style=\"a:'\n;b:'\n;\">",
+            "<p style=\"a:url(x(;b:url(\">",
+            "<p style=\"url(url(url(\">",
         ] {
             // On its own, and inside an element that is being skipped.
             for prefix in ["", "<div hidden>"] {
