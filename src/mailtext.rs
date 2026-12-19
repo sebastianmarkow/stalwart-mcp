@@ -30,14 +30,24 @@ fn is_html(content_type: &str) -> bool {
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
 }
 
+/// Text parts looked at per message; a message with more is cut there.
+pub const MAX_PARTS: usize = 20;
+
 /// The body text of the given parts: each HTML part reduced to text (no
 /// markup, scripts or styles; link targets are dropped; text hidden with CSS
 /// stays), other parts as they are, joined by a blank line and cut to
-/// `max_chars` characters.
+/// `max_chars` characters. Parts after the cut, or after the first
+/// `MAX_PARTS`, are not converted.
 pub fn body(parts: &[Part], max_chars: usize) -> Body {
     let mut source = if parts.is_empty() { "none" } else { "plain" };
     let mut text = String::new();
+    let mut truncated = false;
+    let mut chars = 0;
     for (i, part) in parts.iter().enumerate() {
+        if i == MAX_PARTS || (i > 0 && chars >= max_chars) {
+            truncated = true;
+            break;
+        }
         if i > 0 {
             text.push_str("\n\n");
         }
@@ -47,8 +57,9 @@ pub fn body(parts: &[Part], max_chars: usize) -> Body {
         } else {
             text.push_str(part.value);
         }
+        truncated |= part.truncated;
+        chars = text.chars().count();
     }
-    let mut truncated = parts.iter().any(|p| p.truncated);
     if let Some((cut, _)) = text.char_indices().nth(max_chars) {
         text.truncate(cut);
         truncated = true;
@@ -191,6 +202,29 @@ mod tests {
         );
         assert_eq!(arrived_cut.text, "ab");
         assert!(arrived_cut.truncated);
+    }
+
+    #[test]
+    fn only_the_first_parts_are_converted() {
+        let many: Vec<Part> = (0..MAX_PARTS + 5).map(|_| html("<p>x</p>")).collect();
+        let b = body(&many, 10_000);
+        assert_eq!(b.text.matches('x').count(), MAX_PARTS);
+        assert!(b.truncated, "parts were left out");
+        let exactly: Vec<Part> = (0..MAX_PARTS).map(|_| plain("x")).collect();
+        assert!(!body(&exactly, 10_000).truncated);
+    }
+
+    #[test]
+    fn parts_after_the_cut_are_not_looked_at() {
+        // The second part is never converted once the first fills the body.
+        let b = body(&[plain("abcdef"), html("<p>later</p>")], 4);
+        assert_eq!(b.text, "abcd");
+        assert_eq!(b.source, "plain", "the HTML part was not used");
+        assert!(b.truncated);
+        // A part that only just fits still leaves the next one out.
+        let exact = body(&[plain("abcd"), plain("later")], 4);
+        assert_eq!(exact.text, "abcd");
+        assert!(exact.truncated);
     }
 
     #[test]

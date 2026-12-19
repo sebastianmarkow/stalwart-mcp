@@ -41,6 +41,16 @@ const SUBJECT_CHARS: usize = 1000;
 const THREAD_MAX: usize = 50;
 /// Characters of each body in a thread.
 const THREAD_BODY_CHARS: usize = 4000;
+/// Characters of a preview in a search entry (Stalwart sends at most 256).
+const PREVIEW_CHARS: usize = 300;
+/// Most characters one search entry may take; a larger one is shown in a
+/// short form, so a page always has room for its entries.
+const SEARCH_ENTRY_CHARS: usize = 20_000;
+/// Most characters one message of a thread may take.
+const THREAD_MESSAGE_CHARS: usize = 20_000;
+/// Bytes of one body part asked of Stalwart for a thread: its bodies are
+/// cut to a few thousand characters anyway.
+const THREAD_BODY_VALUE_BYTES: u32 = 128_000;
 /// Kept free of the result budget for the fields a tool adds around a
 /// rendered message.
 const BUDGET_RESERVE: usize = 1000;
@@ -87,7 +97,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "Search the account's mail, newest first by time of receipt. All conditions \
                  must match; without conditions it lists the newest mail of all mailboxes. \
                  Each entry has an id (for get_email), a thread_id (for get_thread), \
-                 mailbox_ids, from and to (lists of name and email; to shows at most 10), \
+                 mailbox_ids, from and to (lists of name and email; each shows at most 10), \
                  subject, received_at (UTC), a preview of the text (at most 256 characters), \
                  unread, flagged, has_attachment and size in bytes. total counts all matches; \
                  when truncated is true, ask for the next page with offset. The preview of an \
@@ -287,14 +297,15 @@ fn page(args: &SearchArgs) -> Result<(u32, u32), ToolError> {
     Ok((limit, args.offset.unwrap_or(0)))
 }
 
-/// A JMAP address list as `[{"name", "email"}]`, at most `max` entries.
-fn addresses(list: &Value, max: usize) -> Value {
+/// A JMAP address list as `[{"name", "email"}]`: at most `max` entries,
+/// names and addresses of at most `chars` characters.
+fn addresses(list: &Value, max: usize, chars: usize) -> Value {
     let out: Vec<Value> = list
         .as_array()
         .map(|l| {
             l.iter()
                 .take(max)
-                .map(|a| json!({"name": capped(&a["name"], HEADER_CHARS), "email": capped(&a["email"], HEADER_CHARS)}))
+                .map(|a| json!({"name": capped(&a["name"], chars), "email": capped(&a["email"], chars)}))
                 .collect()
         })
         .unwrap_or_default();
@@ -323,17 +334,52 @@ fn capped_list(v: &Value, max_entries: usize, max_chars: usize) -> Value {
     Value::Array(out)
 }
 
-/// The ids of the mailboxes a message is in.
-fn mailbox_ids(email: &Value) -> Vec<&String> {
+/// The ids of the mailboxes a message is in, at most `max`.
+fn mailbox_ids(email: &Value, max: usize) -> Vec<&String> {
     email["mailboxIds"]
         .as_object()
         .map(|m| {
             m.iter()
                 .filter(|(_, v)| **v == true)
                 .map(|(k, _)| k)
+                .take(max)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One entry of a search result from an `Email/get` object. An entry that
+/// would take more than `SEARCH_ENTRY_CHARS` (forged headers) is shown in
+/// a short form, so a page never comes back empty for one oversized match.
+fn search_entry(e: &Value) -> Value {
+    let entry = |addresses_max, strings, subject, preview, mailboxes| {
+        json!({
+            "id": e["id"],
+            "thread_id": e["threadId"],
+            "mailbox_ids": mailbox_ids(e, mailboxes),
+            "from": addresses(&e["from"], addresses_max, strings),
+            "to": addresses(&e["to"], addresses_max, strings),
+            "subject": capped(&e["subject"], subject),
+            "received_at": e["receivedAt"],
+            "preview": capped(&e["preview"], preview),
+            "unread": !has_keyword(e, "$seen"),
+            "flagged": has_keyword(e, "$flagged"),
+            "has_attachment": e["hasAttachment"],
+            "size": e["size"],
+        })
+    };
+    let full = entry(
+        SEARCH_TO_MAX,
+        HEADER_CHARS,
+        SUBJECT_CHARS,
+        PREVIEW_CHARS,
+        100,
+    );
+    if json_chars(&full) <= SEARCH_ENTRY_CHARS {
+        full
+    } else {
+        entry(1, 50, 100, 100, 3)
+    }
 }
 
 fn has_keyword(email: &Value, keyword: &str) -> bool {
@@ -390,22 +436,7 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let emails: Vec<Value> = ids
         .iter()
         .filter_map(|id| fetched.iter().find(|e| e["id"] == *id))
-        .map(|e| {
-            json!({
-                "id": e["id"],
-                "thread_id": e["threadId"],
-                "mailbox_ids": mailbox_ids(e),
-                "from": addresses(&e["from"], SEARCH_TO_MAX),
-                "to": addresses(&e["to"], SEARCH_TO_MAX),
-                "subject": e["subject"],
-                "received_at": e["receivedAt"],
-                "preview": e["preview"],
-                "unread": !has_keyword(e, "$seen"),
-                "flagged": has_keyword(e, "$flagged"),
-                "has_attachment": e["hasAttachment"],
-                "size": e["size"],
-            })
-        })
+        .map(search_entry)
         .collect();
     let total = responses[0]["total"].as_u64().ok_or(ToolError::Upstream)?;
     let (emails, cut) = fit(emails, limit as usize);
@@ -438,9 +469,10 @@ fn body_limit(arg: Option<u32>) -> Result<usize, ToolError> {
     Ok(limit as usize)
 }
 
-/// Arguments of the `Email/get` that reads whole messages; `ids` is a list
-/// of ids, or a back-reference under the key `#ids`.
-fn email_get(ids_key: &str, ids: Value) -> Value {
+/// Arguments of the `Email/get` that reads whole messages; `ids_key` is
+/// `ids` for a list of ids. Stalwart cuts each body value at
+/// `max_body_value_bytes`.
+fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) -> Value {
     json!({
         ids_key: ids,
         "properties": [
@@ -450,14 +482,67 @@ fn email_get(ids_key: &str, ids: Value) -> Value {
         ],
         "bodyProperties": ["partId", "type", "name", "size"],
         "fetchTextBodyValues": true,
-        "maxBodyValueBytes": MAX_BODY_VALUE_BYTES
+        "maxBodyValueBytes": max_body_value_bytes
     })
 }
 
-/// One message as the tools return it, from an `Email/get` object. The body
-/// is cut to `max_body_chars` characters, the address lists and attachments
-/// to `list_max` entries. Blob ids are not passed on.
-fn email_json_with(e: &Value, max_body_chars: usize, list_max: usize) -> Value {
+/// How much of a message's headers is shown.
+#[derive(Clone, Copy)]
+struct Caps {
+    /// Entries of each address list and of the attachments.
+    lists: usize,
+    /// Entries of `message_id` and `in_reply_to`.
+    ids: usize,
+    /// Characters of a name, address, message id or attachment name.
+    strings: usize,
+    /// Characters of the subject.
+    subject: usize,
+    /// Mailbox ids.
+    mailboxes: usize,
+}
+
+/// From what a message normally gets to what is left when its headers are
+/// oversized. The last level takes about 6,000 characters at the very most.
+const LEVELS: [Caps; 4] = [
+    Caps {
+        lists: ADDRESS_MAX,
+        ids: MESSAGE_ID_MAX,
+        strings: HEADER_CHARS,
+        subject: SUBJECT_CHARS,
+        mailboxes: 100,
+    },
+    Caps {
+        lists: 10,
+        ids: 3,
+        strings: HEADER_CHARS,
+        subject: SUBJECT_CHARS,
+        mailboxes: 100,
+    },
+    Caps {
+        lists: 3,
+        ids: 1,
+        strings: 100,
+        subject: 300,
+        mailboxes: 10,
+    },
+    Caps {
+        lists: 1,
+        ids: 1,
+        strings: 50,
+        subject: 100,
+        mailboxes: 3,
+    },
+];
+
+/// The level get_thread starts at: lists of at most 10.
+const THREAD_LEVEL: usize = 1;
+
+fn json_chars(v: &Value) -> usize {
+    v.to_string().chars().count()
+}
+
+/// The body text of an `Email/get` object, cut to `max_chars` characters.
+fn email_body(e: &Value, max_chars: usize) -> mailtext::Body {
     let parts: Vec<mailtext::Part> = e["textBody"]
         .as_array()
         .map(|parts| {
@@ -474,72 +559,103 @@ fn email_json_with(e: &Value, max_body_chars: usize, list_max: usize) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    let body = mailtext::body(&parts, max_body_chars);
+    mailtext::body(&parts, max_chars)
+}
+
+/// Everything of a message but its body, and its attachments (name, type
+/// and size; blob ids are not passed on).
+fn email_headers(e: &Value, caps: Caps) -> (serde_json::Map<String, Value>, Value) {
     let attachments: Vec<Value> = e["attachments"]
         .as_array()
         .map(|l| {
             l.iter()
-                .take(list_max)
+                .take(caps.lists)
                 .map(|a| {
                     json!({
-                        "name": capped(&a["name"], HEADER_CHARS),
-                        "type": capped(&a["type"], HEADER_CHARS),
+                        "name": capped(&a["name"], caps.strings),
+                        "type": capped(&a["type"], caps.strings),
                         "size": a["size"],
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let list = |field: &str| addresses(&e[field], caps.lists, caps.strings);
+    let headers = json!({
         "id": e["id"],
         "thread_id": e["threadId"],
-        "mailbox_ids": mailbox_ids(e),
-        "message_id": capped_list(&e["messageId"], MESSAGE_ID_MAX, HEADER_CHARS),
-        "in_reply_to": capped_list(&e["inReplyTo"], MESSAGE_ID_MAX, HEADER_CHARS),
-        "from": addresses(&e["from"], list_max),
-        "to": addresses(&e["to"], list_max),
-        "cc": addresses(&e["cc"], list_max),
-        "bcc": addresses(&e["bcc"], list_max),
-        "reply_to": addresses(&e["replyTo"], list_max),
-        "subject": capped(&e["subject"], SUBJECT_CHARS),
+        "mailbox_ids": mailbox_ids(e, caps.mailboxes),
+        "message_id": capped_list(&e["messageId"], caps.ids, caps.strings),
+        "in_reply_to": capped_list(&e["inReplyTo"], caps.ids, caps.strings),
+        "from": list("from"),
+        "to": list("to"),
+        "cc": list("cc"),
+        "bcc": list("bcc"),
+        "reply_to": list("replyTo"),
+        "subject": capped(&e["subject"], caps.subject),
         "sent_at": e["sentAt"],
         "received_at": e["receivedAt"],
         "unread": !has_keyword(e, "$seen"),
         "flagged": has_keyword(e, "$flagged"),
         "size": e["size"],
-        "body": body.text,
-        "body_source": body.source,
-        "body_truncated": body.truncated,
-        "attachments": attachments,
-    })
+    });
+    match headers {
+        Value::Object(map) => (map, Value::Array(attachments)),
+        _ => (serde_json::Map::new(), Value::Array(attachments)),
+    }
 }
 
-/// As `email_json`, but never larger than the result budget once written
-/// as JSON (quotes, line breaks and control characters take more than one
-/// character there): the body is cut further first, then the lists.
-fn email_within_budget(e: &Value, max_body_chars: usize) -> Value {
-    let budget = RESULT_BUDGET_CHARS - BUDGET_RESERVE;
-    let mut body_chars = max_body_chars;
-    let mut list_max = ADDRESS_MAX;
-    loop {
-        let out = email_json_with(e, body_chars, list_max);
-        let size = out.to_string().chars().count();
-        if size <= budget {
-            return out;
-        }
-        let kept = out["body"].as_str().map_or(0, |b| b.chars().count());
-        if kept > 0 {
-            // Shrink the body in proportion to the room it has; where its
-            // escapes sit unevenly, another round follows.
-            let body_size = out["body"].to_string().chars().count();
-            let room = budget.saturating_sub(size - body_size);
-            body_chars = (kept * room / body_size).min(kept - 1);
-        } else if list_max > 1 {
-            list_max = if list_max > 10 { 10 } else { 1 };
-        } else {
-            return out;
-        }
+/// One message as the tools return it, from an `Email/get` object, in at
+/// most `budget` characters once written as JSON (where quotes, line breaks
+/// and control characters take more than one character each).
+///
+/// The headers give way first: while they take more than their share of
+/// the budget, the lists and strings are cut to the next level, starting at
+/// `level`. The body, cut to `max_body_chars` characters, then gets the
+/// room that is left, so oversized headers cannot empty it.
+fn email_within(e: &Value, max_body_chars: usize, budget: usize, level: usize) -> Value {
+    let header_share = budget / 10 * 3;
+    let mut level = level.min(LEVELS.len() - 1);
+    let size = |(headers, attachments): &(serde_json::Map<String, Value>, Value)| {
+        headers
+            .iter()
+            .map(|(k, v)| k.len() + json_chars(v) + 4)
+            .sum::<usize>()
+            + json_chars(attachments)
+    };
+    let mut headers = email_headers(e, LEVELS[level]);
+    while size(&headers) > header_share && level + 1 < LEVELS.len() {
+        level += 1;
+        headers = email_headers(e, LEVELS[level]);
     }
+    // Room for the body text; 100 characters cover the body's own fields.
+    let room = budget.saturating_sub(size(&headers) + 100);
+    let mut body = email_body(e, max_body_chars);
+    loop {
+        let written = json_chars(&json!(body.text));
+        if written <= room || body.text.is_empty() {
+            break;
+        }
+        // Shrink in proportion; where the escapes sit unevenly, another
+        // round follows.
+        let kept = body.text.chars().count();
+        let keep = (kept * room / written).min(kept - 1);
+        let cut = body.text.char_indices().nth(keep).map_or(0, |(i, _)| i);
+        body.text.truncate(cut);
+        body.truncated = true;
+    }
+    let (mut out, attachments) = headers;
+    out.insert("body".into(), json!(body.text));
+    out.insert("body_source".into(), json!(body.source));
+    out.insert("body_truncated".into(), json!(body.truncated));
+    out.insert("attachments".into(), attachments);
+    Value::Object(out)
+}
+
+/// A message for get_email: within the result budget, less the room kept
+/// for the fields around it.
+fn email_within_budget(e: &Value, max_body_chars: usize) -> Value {
+    email_within(e, max_body_chars, RESULT_BUDGET_CHARS - BUDGET_RESERVE, 0)
 }
 
 pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
@@ -548,7 +664,10 @@ pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let max_body_chars = body_limit(args.max_body_chars)?;
     let jmap = ctx.jmap().await?;
     let responses = jmap
-        .call(vec![("Email/get", email_get("ids", json!([id])))])
+        .call(vec![(
+            "Email/get",
+            email_get("ids", json!([id]), MAX_BODY_VALUE_BYTES),
+        )])
         .await?;
     let email = list(&responses[0], "list")?
         .first()
@@ -575,8 +694,9 @@ fn newest_ids(email_ids: &[Value]) -> &[Value] {
 }
 
 /// The result of get_thread from the fetched messages of a thread of
-/// `total` messages: oldest first, bodies cut; when they do not fit the
-/// result budget, the oldest are left out.
+/// `total` messages: oldest first, bodies cut, each message within its own
+/// budget (so no single one can take the whole result); when they do not
+/// fit the result budget together, the oldest are left out.
 fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
     let mut newest_first: Vec<&Value> = fetched.iter().collect();
     newest_first.sort_by(|a, b| {
@@ -585,7 +705,7 @@ fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
     });
     let rendered: Vec<Value> = newest_first
         .into_iter()
-        .map(|e| email_json_with(e, THREAD_BODY_CHARS, ADDRESS_MAX))
+        .map(|e| email_within(e, THREAD_BODY_CHARS, THREAD_MESSAGE_CHARS, THREAD_LEVEL))
         .collect();
     let (mut emails, _) = fit(rendered, THREAD_MAX);
     emails.reverse();
@@ -612,7 +732,7 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let messages = jmap
         .call(vec![(
             "Email/get",
-            email_get("ids", json!(newest_ids(email_ids))),
+            email_get("ids", json!(newest_ids(email_ids)), THREAD_BODY_VALUE_BYTES),
         )])
         .await?;
     let fetched = list(&messages[0], "list")?;
@@ -729,17 +849,18 @@ mod tests {
             {"email": "erin@example.net"}
         ]);
         assert_eq!(
-            addresses(&list, 2),
+            addresses(&list, 2, 256),
             json!([
                 {"name": "Carol", "email": "carol@example.net"},
                 {"name": null, "email": "dave@example.org"}
             ])
         );
-        assert_eq!(addresses(&Value::Null, 10), json!([]));
+        assert_eq!(addresses(&Value::Null, 10, 256), json!([]));
     }
 
+    /// A message rendered without a budget to hold.
     fn email_json(e: &Value, max_body_chars: usize) -> Value {
-        email_json_with(e, max_body_chars, ADDRESS_MAX)
+        email_within(e, max_body_chars, usize::MAX, 0)
     }
 
     /// An `Email/get` object as Stalwart returns it for `get_email`.
@@ -878,22 +999,149 @@ mod tests {
         assert_eq!(fits["body_truncated"], false);
     }
 
-    #[test]
-    fn result_stays_within_budget_with_oversized_headers() {
-        let mut e = jmap_email(&"a".repeat(80_000));
+    /// 50 addresses in every header, each with a name of 250 quotes.
+    fn with_oversized_headers(mut e: Value) -> Value {
         let many: Vec<Value> = (0..50)
-            .map(|_| json!({"name": "\"".repeat(256), "email": "\\".repeat(256)}))
+            .map(|i| json!({"name": "\"".repeat(250), "email": format!("u{i}@example.org")}))
             .collect();
         for field in ["from", "to", "cc", "bcc", "replyTo"] {
             e[field] = json!(many);
         }
+        e
+    }
+
+    /// Every header as large as it can be, in characters that take six
+    /// characters each once written as JSON.
+    fn with_worst_case_headers(mut e: Value) -> Value {
+        let many: Vec<Value> = (0..50)
+            .map(|_| json!({"name": "\u{1}".repeat(300), "email": "\u{1}".repeat(300)}))
+            .collect();
+        for field in ["from", "to", "cc", "bcc", "replyTo"] {
+            e[field] = json!(many);
+        }
+        e["subject"] = json!("\u{1}".repeat(65_000));
+        e["preview"] = json!("\u{1}".repeat(5000));
+        e["messageId"] = json!(vec!["\u{1}".repeat(300); 30]);
+        e["inReplyTo"] = json!(vec!["\u{1}".repeat(300); 30]);
+        e["attachments"] = (0..80)
+            .map(|_| json!({"name": "\u{1}".repeat(300), "type": "\u{1}".repeat(300), "size": 1}))
+            .collect();
+        e["mailboxIds"] = (0..100)
+            .map(|i| (format!("{i}{}", "m".repeat(250)), json!(true)))
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
+        e
+    }
+
+    #[test]
+    fn result_stays_within_budget_with_oversized_headers() {
+        let e = with_oversized_headers(jmap_email(&"a".repeat(80_000)));
         let out = email_within_budget(&e, 80_000);
         assert!(
             chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
             "{}",
             chars(&out)
         );
+        // The lists give way first; the body is what the caller asked for.
+        for field in ["from", "to", "cc", "bcc", "reply_to"] {
+            assert_eq!(out[field].as_array().unwrap().len(), 10, "{field}");
+        }
+        let body = out["body"].as_str().unwrap().len();
+        assert!(
+            body > 60_000,
+            "the body was cut to {body} characters by the headers"
+        );
+    }
+
+    #[test]
+    fn worst_case_headers_still_leave_a_body() {
+        let e = with_worst_case_headers(jmap_email(&"a".repeat(80_000)));
+        let out = email_within_budget(&e, 80_000);
+        assert!(
+            chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
+            "{}",
+            chars(&out)
+        );
+        let body = out["body"].as_str().unwrap().len();
+        assert!(body > 40_000, "{body}");
         assert_eq!(out["body_truncated"], true);
+        assert_eq!(out["id"], "e1");
+    }
+
+    #[test]
+    fn search_entry_caps_subject_and_preview() {
+        let mut e = jmap_email("x");
+        e["subject"] = json!("\"".repeat(65_000));
+        e["preview"] = json!("p".repeat(5000));
+        let entry = search_entry(&e);
+        assert!(entry["subject"].as_str().unwrap().chars().count() <= SUBJECT_CHARS + 1);
+        assert!(entry["preview"].as_str().unwrap().chars().count() <= PREVIEW_CHARS + 1);
+        assert!(chars(&entry) < 5000, "{}", chars(&entry));
+        // A page of such entries is not empty.
+        let (kept, cut) = fit(vec![entry.clone(), entry], 25);
+        assert_eq!(kept.len(), 2);
+        assert!(!cut);
+    }
+
+    #[test]
+    fn worst_case_search_entry_fits_a_page() {
+        let entry = search_entry(&with_worst_case_headers(jmap_email("x")));
+        assert!(
+            chars(&entry) <= SEARCH_ENTRY_CHARS,
+            "one entry takes {} characters",
+            chars(&entry)
+        );
+        assert_eq!(entry["id"], "e1", "what identifies the message stays");
+        assert_eq!(entry["thread_id"], "t1");
+        let (kept, _) = fit(vec![entry], 25);
+        assert_eq!(kept.len(), 1, "never an empty page while a match remains");
+    }
+
+    #[test]
+    fn thread_keeps_messages_when_the_newest_has_oversized_headers() {
+        let newest = with_oversized_headers(thread_message(1, 4000));
+        let fetched = vec![thread_message(0, 100), newest];
+        let out = thread_json("t1", 2, &fetched);
+        assert_eq!(ids(&out), ["e0", "e1"]);
+        assert_eq!(out["truncated"], false);
+        let big = &out["emails"][1];
+        let shown = big["to"].as_array().unwrap().len();
+        assert!(
+            (1..=10).contains(&shown),
+            "lists cut to 10 or fewer: {shown}"
+        );
+        assert_eq!(big["body"].as_str().unwrap().len(), 4000, "the body stays");
+        assert!(chars(big) <= THREAD_MESSAGE_CHARS, "{}", chars(big));
+    }
+
+    #[test]
+    fn thread_of_worst_case_messages_is_never_empty() {
+        let worst = |n: usize| {
+            let mut e = with_worst_case_headers(thread_message(n, 4000));
+            e["bodyValues"]["1"]["value"] = json!("\u{1}".repeat(4000));
+            e
+        };
+        let fetched: Vec<Value> = (0..5).map(worst).collect();
+        let out = thread_json("t1", 5, &fetched);
+        let kept = ids(&out);
+        assert!(kept.len() >= 2, "{kept:?}");
+        assert_eq!(kept.last(), Some(&"e4"));
+        assert_eq!(out["truncated"], kept.len() < 5);
+        assert!(
+            chars(&out) <= crate::tools::RESULT_BUDGET_CHARS,
+            "{}",
+            chars(&out)
+        );
+    }
+
+    #[test]
+    fn thread_asks_stalwart_for_smaller_body_values() {
+        let full = email_get("ids", json!(["a"]), MAX_BODY_VALUE_BYTES);
+        assert_eq!(full["maxBodyValueBytes"], 1_000_000);
+        assert_eq!(THREAD_BODY_VALUE_BYTES, 128_000);
+        let thread = email_get("ids", json!(["a"]), THREAD_BODY_VALUE_BYTES);
+        assert_eq!(thread["maxBodyValueBytes"], 128_000);
+        assert_eq!(thread["ids"], json!(["a"]));
     }
 
     fn thread_message(n: usize, body_chars: usize) -> Value {
