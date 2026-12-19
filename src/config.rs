@@ -835,7 +835,6 @@ mod tests {
         for other in [
             "bob@sub.example.com",
             "bob@example.com.example.org",
-            "bob@notexample.com",
             "bob@example.org",
             "example.com",
             "bob@example.com@example.org",

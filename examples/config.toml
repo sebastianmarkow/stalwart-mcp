@@ -39,8 +39,17 @@ password_file = "stalwart-app-password"
 # name; headers with any other name arrive with the mail and can be forged.
 # The name defaults to the host of stalwart.url. Set it when Stalwart's host
 # name (what it writes into that header) differs.
+#
+# send_draft sends nothing until send_allowed_recipients is set: exact
+# addresses, "*@domain" (that domain, not its subdomains), or "*" for anyone,
+# which has to be written out. Every recipient of a draft (to, cc and bcc)
+# must be on the list. send_limit_per_day caps the messages sent per UTC day
+# by all keys together (default 20, 1 to 1000); the count starts again when
+# the server restarts.
 # [mail]
 # authserv_id = "mail.example.com"
+# send_allowed_recipients = ["*@example.com", "friend@example.org"]
+# send_limit_per_day = 20
 
 # One entry per client. Generate with:
 #   stalwart-mcp keygen --name <name> --access <read|write>
@@ -51,11 +60,20 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 access = "write"
 
 # A key that may also read mail (list_mailboxes, search_emails, get_email,
-# get_thread). Mail is off unless a key says mail = "read", and the app
-# password needs the mail permissions too (docs/stalwart-notes.md). Give mail
-# to a key of its own, and think twice before combining it with
-# access = "write": mail is written by strangers.
+# get_thread). Mail is off unless a key names a mail level, and the app
+# password needs the mail permissions for the highest level any key has
+# (docs/stalwart-notes.md). Give mail to a key of its own, and think twice
+# before combining it with access = "write": mail is written by strangers.
 #   stalwart-mcp keygen --name <name> --access read --mail read
+#
+# mail = "write" adds create_draft, delete_draft and update_email (mark,
+# flag, move, trash) to the read tools.
+#
+# mail = "send" is not "write" and more: such a key sees drafts only
+# (search_emails and get_email limited to the Drafts mailbox, delete_draft)
+# and has send_draft. The key that can send cannot read the inbox. Let one
+# agent prepare drafts with a "write" key, and review and send them with a
+# "send" key in a separate conversation.
 # [[keys]]
 # name = "mail-reader"
 # sha256 = "1111111111111111111111111111111111111111111111111111111111111111"

@@ -92,6 +92,33 @@ fn example_config_shows_a_mail_key() {
     assert!(example.contains("# mail = \"read\""), "{example}");
 }
 
+/// The commented `[mail]` table of the example is one the server accepts.
+#[test]
+fn example_config_mail_table_loads_when_uncommented() {
+    let example = std::fs::read_to_string("examples/config.toml").unwrap();
+    let mut in_table = false;
+    let uncommented: Vec<&str> = example
+        .lines()
+        .map(|line| {
+            in_table = (in_table || line == "# [mail]") && !line.is_empty();
+            match line.strip_prefix("# ") {
+                Some(rest) if in_table => rest,
+                _ => line,
+            }
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stalwart-app-password"), "x").unwrap();
+    std::fs::write(dir.path().join("config.toml"), uncommented.join("\n")).unwrap();
+    let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    assert_eq!(cfg.mail.authserv_id, "mail.example.com");
+    assert_eq!(cfg.mail.send_limit_per_day, 20);
+    assert_eq!(
+        cfg.mail.send_allowed_recipients.as_ref().map(Vec::len),
+        Some(2)
+    );
+}
+
 #[test]
 fn keygen_requires_access() {
     let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))

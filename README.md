@@ -17,9 +17,15 @@ A key sees and can call only the tools its levels allow.
 | calendar `write` | + `create_event`, `update_event`, `create_task`, `update_task`, `delete_item` |
 | mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
 | mail `write` | + `create_draft`, `delete_draft`, `update_email` (read/unread, flag, move, trash) |
-| mail `send` | + `send_draft` |
+| mail `send` | drafts only: `search_emails` and `get_email` limited to the Drafts mailbox, `delete_draft`, `send_draft` |
 
 Mail is off unless a key says otherwise (`mail = "none"` by default).
+
+`send` is not `write` and more. A key that can send cannot read the inbox,
+list mailboxes, read threads, write drafts or organise mail: reading mail
+from strangers and sending mail do not meet in one agent. Use two keys in
+two conversations (in claude.ai: two connectors): one with `write` reads
+mail and prepares drafts, one with `send` reviews the drafts and sends them.
 
 ## How it keeps your data safe
 
@@ -42,8 +48,16 @@ Mail is off unless a key says otherwise (`mail = "none"` by default).
   `whole_series: true`, and to retime a series that has moved or removed
   occurrences.
 - **Sending mail is fail-closed:** `send_draft` needs the key's `send` level,
-  a configured recipient allowlist, an existing draft, and stays under a daily
-  cap. Each send writes one audit log line (no addresses or subjects).
+  a configured recipient allowlist with every recipient of the draft on it
+  (to, cc and bcc; at most 50), an existing draft from the account's own
+  address, and stays under a daily cap for all keys together. Without the
+  allowlist nothing is sent. The server sends one message at a time and to
+  exactly the recipients it checked. Each send writes one audit log line
+  (client, draft id, submission id, number of recipients) and each refusal
+  for the allowlist or the cap a warning; neither holds addresses or subjects.
+- **Drafts stay drafts:** `create_draft` writes into the Drafts mailbox only,
+  `delete_draft` destroys nothing but drafts, and `update_email` neither
+  changes drafts nor moves anything into Drafts.
 - **Logs** never contain keys, passwords, or mail content.
 - **Size:** results stay under about 100,000 characters (claude.ai accepts
   about 150,000 per tool result).
@@ -104,14 +118,18 @@ stalwart-mcp keygen --name claude-ai --access write --mail read
 ```
 
 It prints the key once (give it to the client) and the `[[keys]]` entry for
-the config (only the hash is stored). To allow sending, give a key
-`--mail send` **and** configure the allowlist:
+the config (only the hash is stored). To allow sending, give a key of its
+own `--mail send` **and** configure the allowlist:
 
 ```toml
 [mail]
 send_allowed_recipients = ["*@example.com", "friend@example.org"]  # or ["*"]
 send_limit_per_day = 20
 ```
+
+Entries are exact addresses, `*@domain` (that domain, not its subdomains) or
+`"*"` for anyone; matching ignores case. The daily count is kept in memory:
+it starts again when the server restarts.
 
 ### 4. Run behind TLS
 
@@ -167,7 +185,14 @@ the `Authorization` (or `X-Api-Key`) header. Set the write tools, and above all
   account whose id it knows. `jmapEmailDestroy` (mail write) lets it destroy
   any email; the server uses it only on drafts.
 - Mail bodies are plain text (HTML converted); no attachments in drafts, no
-  forwarding.
+  forwarding. A reply draft quotes nothing and names no recipients by itself.
+- **`send_draft` cannot see the user.** It asks the agent to show the draft
+  and get a yes first, but only your client can enforce that: set the tool
+  to ask before each use.
+- Repeating a `create_draft` call returns the draft it made (the draft's
+  `Message-ID` is derived from the request). After that draft was sent, the
+  same call makes a new one with the same `Message-ID`; change the text or
+  give an `idempotency_key` to send something twice.
 
 Stalwart behaviour this relies on, with what was verified how:
 [docs/stalwart-notes.md](docs/stalwart-notes.md).

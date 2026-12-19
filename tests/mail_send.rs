@@ -39,11 +39,13 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
                 .chain(MAIL_SEND_PERMISSIONS.iter().skip(1))
                 .copied()
                 .collect();
+            let plain = s
+                .import_email(PLAIN, "inbox", &[], "2026-11-02T09:00:00Z")
+                .await;
+            s.wait_until_searchable("zeppelin", &plain.id).await;
             Mail {
                 password: s.create_app_password(&permissions).await,
-                plain: s
-                    .import_email(PLAIN, "inbox", &[], "2026-11-02T09:00:00Z")
-                    .await,
+                plain,
                 drafts: s.mailbox_id("drafts").await,
                 sent: s.mailbox_id("sent").await,
                 inbox: s.mailbox_id("inbox").await,
@@ -227,8 +229,8 @@ async fn send_key_searches_drafts_only() {
             assert_ne!(e["id"], json!(unmarked.id));
         }
     }
-    // The inbox message matches this, and is not found.
-    let out = ok(&sender, "search_emails", json!({"subject": "Airship"})).await;
+    // The inbox message matches this (no draft does), and is not found.
+    let out = ok(&sender, "search_emails", json!({"from": "carol"})).await;
     assert_eq!(out["total"], 0, "{out}");
     for args in [
         json!({"mailbox_id": mail.inbox}),
@@ -239,7 +241,7 @@ async fn send_key_searches_drafts_only() {
         refused(&sender, "search_emails", args, "drafts_only").await;
     }
     // The write key on the same server still searches everything.
-    let all = ok(&writer, "search_emails", json!({"subject": "Airship"})).await;
+    let all = ok(&writer, "search_emails", json!({"from": "carol"})).await;
     assert!(all["total"].as_u64().is_some_and(|n| n >= 1), "{all}");
 }
 
@@ -341,6 +343,26 @@ async fn sends_a_draft_to_bob() {
         !line.contains("example.com") && !line.contains("delivered"),
         "{line}"
     );
+}
+
+/// A draft that was sent is no longer found by a retry of the request that
+/// made it: the same request then makes a new draft, with the same
+/// Message-ID. Recorded as it is (the README says so).
+#[tokio::test]
+async fn request_repeated_after_sending_makes_a_new_draft() {
+    let (_s, _mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let args = json!({
+        "to": [{"email": "bob@example.com"}],
+        "subject": "Send: and once more",
+        "body": "x"
+    });
+    let first = ok(&writer, "create_draft", args.clone()).await;
+    ok(&sender, "send_draft", json!({"id": first["id"]})).await;
+    let second = ok(&writer, "create_draft", args).await;
+    assert_eq!(second["existing"], false);
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(second["message_id"], first["message_id"]);
 }
 
 #[tokio::test]
@@ -677,4 +699,148 @@ async fn send_key_deletes_a_draft_and_nothing_else() {
         "not_a_draft",
     )
     .await;
+}
+
+// ---- logs -------------------------------------------------------------------
+
+/// Review Focus 5: no address, subject or body of a draft or a sent mail,
+/// no argument and no key reaches the log, whether the call succeeds or not.
+#[tokio::test]
+async fn logs_hold_no_mail_content() {
+    let (s, mail) = stalwart().await;
+    let (server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let message = s
+        .import_email(PLAIN, "inbox", &[], "2026-11-06T09:00:00Z")
+        .await;
+
+    // Drafts: new, reply, retry, refused input.
+    let args = json!({
+        "to": [{"email": "bob@example.com", "name": "Kraken-marker Person"}],
+        "cc": [{"email": "alice@example.com", "name": "Nautilus-marker"}],
+        "subject": "Subject cuttlefish-marker",
+        "body": "Body anemone-marker\nsecond line",
+        "idempotency_key": "barnacle-marker"
+    });
+    let sent_id = draft(&writer, args.clone()).await;
+    ok(&writer, "create_draft", args).await;
+    let reply = draft(
+        &writer,
+        json!({
+            "to": [{"email": "squid-marker@example.org"}],
+            "body": "Reply lobster-marker",
+            "reply_to_email_id": message.id
+        }),
+    )
+    .await;
+    for bad in [
+        json!({"to": [{"email": "limpet-marker"}], "body": "x"}),
+        json!({"to": [{"email": "bob@example.com"}], "subject": "urchin-marker\rX", "body": "x"}),
+        json!({"to": [{"email": "bob@example.com"}], "body": "x", "coral-marker": 1}),
+        json!({"to": [{"email": "bob@example.com"}], "body": "x", "reply_to_email_id": "../oyster-marker"}),
+    ] {
+        fails(&writer, "create_draft", bad).await;
+    }
+
+    // Organising.
+    ok(
+        &writer,
+        "update_email",
+        json!({"id": message.id, "flagged": true, "unread": false}),
+    )
+    .await;
+    ok(
+        &writer,
+        "update_email",
+        json!({"id": message.id, "move_to_trash": true}),
+    )
+    .await;
+    fails(
+        &writer,
+        "update_email",
+        json!({"id": message.id, "move_to_mailbox_id": "../mussel-marker"}),
+    )
+    .await;
+    fails(
+        &writer,
+        "update_email",
+        json!({"id": "scallop-marker", "flagged": true}),
+    )
+    .await;
+    fails(
+        &writer,
+        "update_email",
+        json!({"id": sent_id, "flagged": true}),
+    )
+    .await;
+
+    // The send key: search, read, refused and successful sends, delete.
+    ok(
+        &sender,
+        "search_emails",
+        json!({"subject": "cuttlefish-marker", "text": "prawn-marker"}),
+    )
+    .await;
+    ok(&sender, "get_email", json!({"id": sent_id})).await;
+    fails(&sender, "get_email", json!({"id": mail.plain.id})).await;
+    fails(
+        &sender,
+        "search_emails",
+        json!({"mailbox_id": mail.inbox, "text": "krill-marker"}),
+    )
+    .await;
+    refused(
+        &sender,
+        "send_draft",
+        json!({"id": reply}),
+        "recipient_not_allowed",
+    )
+    .await;
+    ok(&sender, "send_draft", json!({"id": sent_id})).await;
+    refused(&sender, "send_draft", json!({"id": sent_id}), "not_a_draft").await;
+    fails(&sender, "send_draft", json!({"id": "../whelk-marker"})).await;
+    fails(
+        &sender,
+        "send_draft",
+        json!({"id": reply, "conch-marker": true}),
+    )
+    .await;
+    ok(&sender, "delete_draft", json!({"id": reply})).await;
+    fails(&sender, "delete_draft", json!({"id": "cockle-marker"})).await;
+    assert_eq!(bob_has(s, "Subject cuttlefish-marker", 1, 5).await, 1);
+
+    let logs = captured_logs();
+    for expected in [
+        "tool call",
+        "create_draft",
+        "update_email",
+        "delete_draft",
+        "mail sent",
+        "send refused",
+    ] {
+        assert!(logs.contains(expected), "{expected} is logged");
+    }
+    for secret in [
+        // Arguments, also of refused calls.
+        "-marker",
+        "Kraken",
+        "Nautilus",
+        "cuttlefish",
+        "anemone",
+        "second line",
+        // Addresses: recipients, the sender, the outsider.
+        "bob@example.com",
+        "alice@example.com",
+        "@example.org",
+        // The inbox message the reply answers and the send key may not read.
+        "Airship schedule",
+        "zeppelin",
+        "plain-1@example.net",
+        "carol@example.net",
+        // Keys and the app password.
+        server.mail_send_key.as_str(),
+        server.mail_write_key.as_str(),
+        mail.password.as_str(),
+    ] {
+        assert!(!logs.contains(secret), "the log holds {secret:?}");
+    }
 }

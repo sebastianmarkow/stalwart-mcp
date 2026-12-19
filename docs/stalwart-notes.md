@@ -133,8 +133,10 @@ days ahead: Stalwart sends nothing for events that have ended [R].
 
 ## Mail over JMAP
 
-The mail tools (`list_mailboxes`, `search_emails`, `get_email`, `get_thread`)
-use JMAP (RFC 8620/8621) with the same app password as CalDAV. They only read.
+The mail tools use JMAP (RFC 8620/8621) with the same app password as CalDAV.
+`list_mailboxes`, `search_emails`, `get_email` and `get_thread` only read;
+`create_draft`, `delete_draft`, `update_email` and `send_draft` are under
+"Writing and sending" below.
 
 ### Session
 
@@ -291,15 +293,97 @@ always false; `mailbox_role`; and `sender_authentication` (SPF, DKIM, DMARC).
   and only when its authserv-id is the configured `mail.authserv_id` (default:
   the host of `stalwart.url`) [T]. Every other such header arrived with the
   message and can be forged (RFC 8601).
-- **Not verified:** what Stalwart does on SMTP delivery. The tests import
-  messages; they do not show that Stalwart adds such a header with its host
-  name on receipt, puts it on top, or removes incoming headers that claim its
+- **Not verified:** what Stalwart does on SMTP delivery. The read tests
+  import messages, and mail delivered locally after a JMAP submission got no
+  `Authentication-Results` header at all [O]; neither shows that Stalwart
+  adds such a header with its host name on receipt from outside, puts it on top, or removes incoming headers that claim its
   name. If it adds none for some message and leaves a forged one in place,
   that forged header is topmost and is believed. Check against real delivery
   before relying on `sender_authentication`, and set `mail.authserv_id` to
   the name seen there.
 - A `pass` says which domain sent the message. It says nothing about whether
   the content is safe to act on.
+
+### App passwords for writing and sending
+
+On top of the read set [T]:
+
+| Mail level | Adds |
+| --- | --- |
+| `write` | `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
+| `send` | the `write` set, plus `emailSend`, `jmapEmailSubmissionCreate` |
+
+`tests/mail_write_scope.rs` [T]:
+
+- The **write** password creates a draft (`Email/set` create), changes
+  keywords, destroys the draft and reads the identities. `EmailSubmission/set`
+  is `forbidden` for it, with and without an envelope; nothing is delivered
+  and the draft stays one. Result: **go**, a `write` password cannot send.
+- The **send** password submits; the second account has the message.
+- Both are `forbidden` for `Mailbox/set`, `Identity/set`,
+  `EmailSubmission/get`, `EmailSubmission/query` and `Email/import`, for the
+  calendar, contact, file, Sieve and vacation methods and for
+  `x:AppPassword/get` and `/set`, and get 403 for `PROPFIND` on the DAV
+  homes. The account password runs all of them (the control).
+- The read password is `forbidden` for everything `write` adds (the three
+  `Email/set` operations and `Identity/get`).
+- `jmapEmailDestroy` covers every email, not only drafts: that
+  `delete_draft` destroys nothing else is stalwart-mcp's rule [T].
+- Which of the two send permissions gates `EmailSubmission/set` was not
+  separated: the tests only use both together.
+- Not tested, as for the read password: IMAP, POP3 and SMTP submission with
+  these passwords (the test container opens only HTTP). `emailSend` is, by
+  its name, what SMTP submission would ask for.
+
+### Writing and sending
+
+- **Capability:** `Identity/get` and `EmailSubmission/set` need
+  `urn:ietf:params:jmap:submission` in `using`. stalwart-mcp names it in
+  every request; a password without the permissions is not refused for that
+  (the read suite runs with it) [T].
+- **Identity:** a fresh account has one identity without anyone creating it:
+  its own address, name `""` [T]. `create_draft` writes `From` from the first
+  identity listed; `send_draft` sends only drafts whose single `From` address
+  is an identity's (compared without regard to case) [T].
+- **Creating a draft** [T]: `Email/set` create with `mailboxIds`, `keywords`
+  (`$draft`, `$seen`), `from`, `to`, `cc`, `bcc`, `subject`, `messageId`,
+  `inReplyTo`, `references`, `textBody` and `bodyValues`. A property set to
+  `null` (say `cc: null`) is refused with `invalidProperties`; absent
+  properties are fine. `messageId` is given and returned without angle
+  brackets. Stalwart writes exactly these headers: From, To, Subject,
+  Message-ID, Date, MIME-Version, Content-Type, Content-Transfer-Encoding,
+  plus Cc, Bcc, In-Reply-To and References when given; no `X-` header.
+  A reply with `inReplyTo`/`references` joins the original's thread.
+- **Finding a request's earlier draft** [T]: stalwart-mcp reads `messageId`
+  of the newest 500 drafts and compares here. It does not search by header:
+  text search lags behind a new message (see "Reading").
+- **Submitting** [T]: `EmailSubmission/set` create with `identityId`,
+  `emailId` and an explicit `envelope` (`mailFrom`, `rcptTo`, each
+  `{email, parameters: null}`). `EmailSubmission/get` (account password)
+  returns the envelope as sent [T], `undoStatus` `pending` and then `final`,
+  and a `deliveryStatus` per recipient [O].
+- **`onSuccessUpdateEmail` works** [T]: `{"#s": {"mailboxIds": {<sent>:
+  true}, "keywords/$draft": null}}` moves the draft to Sent and removes the
+  keyword. Its implicit `Email/set` response carries the submission's call
+  id and comes right after it; an `Email/get` later in the same request sees
+  the moved message [T]. stalwart-mcp checks that, and otherwise updates the
+  message itself (tested against a stand-in; Stalwart always moved it).
+- **Stalwart does not stop a second submission of the same email** [O]: two
+  concurrent `EmailSubmission/set` calls for one draft were both accepted
+  (two submission ids, two copies). stalwart-mcp sends one at a time and the
+  second call finds no draft [T].
+- **Bcc** [T]: a recipient named only in `Bcc` (and in `rcptTo`) gets the
+  message; neither that copy nor the `To` recipient's has a `Bcc` header
+  (RFC 8621 section 7.5). The copy in Sent keeps it.
+- **Local delivery** [T]: mail to another account of the same server arrives
+  in its inbox within 5 seconds. The delivered
+  copy has `Return-Path`, `Delivered-To`, `X-Spam-Status` and two
+  `DKIM-Signature` headers (Ed25519 and RSA, selectors Stalwart made itself)
+  on top of the draft's headers, and no `Authentication-Results` header [O].
+  Delivery to other servers is not tested.
+- `update_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
+  leaves other keywords alone; replacing `mailboxIds` moves a message, also
+  into a mailbox created a moment ago and into and out of Trash.
 
 ### Fixtures for tests
 
@@ -371,3 +455,8 @@ feature (licence plus setting) and is `null` by default; a deleted item answers
 | Mail password on IMAP/POP3/SMTP | Not tested (HTTP only in the test container). |
 | `Authentication-Results` on delivery | Not tested (fixtures are imported). |
 | Search directly after import (email design) | Not immediate: indexed in the background. |
+| Write app password cannot send (email write design) | Go: `EmailSubmission/set` is `forbidden` for it. |
+| Bcc removed on delivery (email write design) | Yes, from every delivered copy; no `has_bcc` fallback needed. |
+| `onSuccessUpdateEmail` (email write design) | Works; verified in the same request. |
+| Write and send passwords on IMAP/POP3/SMTP | Not tested (HTTP only in the test container). |
+| Sending to other servers | Not tested (local delivery only). |
