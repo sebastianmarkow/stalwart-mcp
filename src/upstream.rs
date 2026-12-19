@@ -1,6 +1,134 @@
 //! What the CalDAV and JMAP clients share when reading Stalwart's answers.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use crate::error::ToolError;
+
+/// How long the server stops calling Stalwart after it rejected the app
+/// password: repeated failures make Stalwart ban the server's address.
+pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(15 * 60);
+
+/// Remembers a rejected app password, shared by the CalDAV and JMAP
+/// clients. While the pause lasts no request is sent. After it, exactly one
+/// request, the probe, is let through; the others are still refused until
+/// the probe has been accepted. A probe that is rejected starts the pause
+/// again, so a wrong password costs one failed login per pause, however
+/// many calls arrive.
+pub struct AuthLatch {
+    pause: Duration,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// When the password was last rejected; none when it is believed good.
+    rejected_at: Option<Instant>,
+    /// A probe is on its way.
+    probing: bool,
+}
+
+impl Default for AuthLatch {
+    fn default() -> AuthLatch {
+        AuthLatch::with_pause(AUTH_FAILURE_PAUSE)
+    }
+}
+
+impl AuthLatch {
+    /// A latch that pauses for `pause` after a rejection.
+    pub fn with_pause(pause: Duration) -> AuthLatch {
+        AuthLatch {
+            pause,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        // The state is two plain values; a panic elsewhere cannot leave it
+        // half-written.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a request made now would be refused: the pause lasts, or it
+    /// is over and a probe is on its way.
+    pub fn tripped(&self) -> bool {
+        let state = self.state();
+        state
+            .rejected_at
+            .is_some_and(|at| at.elapsed() < self.pause || state.probing)
+    }
+
+    /// Records a rejection: the pause starts (again).
+    pub fn trip(&self) {
+        let mut state = self.state();
+        state.rejected_at = Some(Instant::now());
+        state.probing = false;
+    }
+
+    /// Asks to send one request. None while the pause lasts or another
+    /// request is probing. The pass has to be told how the request ended.
+    pub(crate) fn enter(&self) -> Option<Pass<'_>> {
+        let mut state = self.state();
+        let probe = match state.rejected_at {
+            None => false,
+            Some(at) if at.elapsed() < self.pause => return None,
+            Some(_) if state.probing => return None,
+            Some(_) => {
+                state.probing = true;
+                true
+            }
+        };
+        Some(Pass {
+            latch: self,
+            probe,
+            settled: false,
+        })
+    }
+}
+
+/// Permission to send one request to Stalwart.
+pub(crate) struct Pass<'a> {
+    latch: &'a AuthLatch,
+    probe: bool,
+    settled: bool,
+}
+
+impl Pass<'_> {
+    /// Stalwart rejected the password (401, or 403 where that means the
+    /// credential).
+    pub(crate) fn rejected(mut self) {
+        self.settled = true;
+        self.latch.trip();
+    }
+
+    /// Stalwart answered in a way that shows it took the password. Only a
+    /// probe opens the latch: an ordinary request that was already on its
+    /// way when another one was rejected says nothing new.
+    pub(crate) fn accepted(mut self) {
+        self.settled = true;
+        if self.probe {
+            let mut state = self.latch.state();
+            state.rejected_at = None;
+            state.probing = false;
+        }
+    }
+}
+
+impl Drop for Pass<'_> {
+    /// A probe that ended without an answer about the password (no
+    /// connection, a server error) gives the next request its turn.
+    fn drop(&mut self) {
+        if self.probe && !self.settled {
+            self.latch.state().probing = false;
+        }
+    }
+}
+
+/// Whether a response with this status shows that Stalwart took the
+/// password. Server errors and its "too many requests" answers do not.
+pub(crate) fn answers_login(status: reqwest::StatusCode) -> bool {
+    !(status.is_server_error() || matches!(status.as_u16(), 400 | 401 | 403 | 429))
+}
 
 /// Largest response body read from Stalwart.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
