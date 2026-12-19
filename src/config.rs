@@ -110,9 +110,25 @@ pub struct Config {
     /// Collection (display name or id) new tasks go to when none is given.
     pub default_task_collection: Option<String>,
     pub limits: Limits,
+    pub mail: MailConfig,
     /// When the Stalwart app password expires, if the operator recorded it.
     pub password_expires: Option<chrono::NaiveDate>,
     warnings: Vec<String>,
+}
+
+/// Settings of the mail tools.
+#[derive(Debug, Clone)]
+pub struct MailConfig {
+    /// The name Stalwart puts into the `Authentication-Results` headers it
+    /// adds (its authserv-id, RFC 8601). Only headers with this name are
+    /// believed. Default: the host of `stalwart.url`.
+    pub authserv_id: String,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawMail {
+    authserv_id: Option<String>,
 }
 
 /// Per-key limits and server timeouts.
@@ -157,6 +173,8 @@ struct RawConfig {
     default_task_collection: Option<String>,
     #[serde(default)]
     limits: RawLimits,
+    #[serde(default)]
+    mail: RawMail,
     stalwart: RawStalwart,
     #[serde(default)]
     keys: Vec<RawKey>,
@@ -327,6 +345,23 @@ impl Config {
         allowed_hosts.sort();
         allowed_hosts.dedup();
 
+        let authserv_id = match raw.mail.authserv_id {
+            Some(id) => {
+                let usable = !id.is_empty()
+                    && id.chars().all(|c| {
+                        c.is_ascii_graphic() && !matches!(c, ';' | '(' | ')' | '"' | '\\')
+                    });
+                if !usable {
+                    return Err(invalid(
+                        "mail.authserv_id must be a host name as Stalwart writes it into \
+                         Authentication-Results headers",
+                    ));
+                }
+                id
+            }
+            None => url.host_str().unwrap_or_default().to_string(),
+        };
+
         Ok(Config {
             listen,
             stalwart: StalwartConfig {
@@ -341,6 +376,7 @@ impl Config {
             default_event_collection: raw.default_event_collection,
             default_task_collection: raw.default_task_collection,
             limits,
+            mail: MailConfig { authserv_id },
             password_expires,
             warnings,
         })
@@ -513,6 +549,40 @@ mod tests {
         assert!(cfg.allowed_hosts.iter().any(|a| a == "mcp.example.com"));
         assert!(cfg.allowed_hosts.iter().any(|a| a == "localhost"));
     }
+    #[test]
+    fn authserv_id_defaults_to_the_stalwart_host() {
+        let cfg = load(&base(
+            "https://mail.example.com:8443/x",
+            "",
+            &key("c"),
+            "UTC",
+        ))
+        .unwrap();
+        assert_eq!(cfg.mail.authserv_id, "mail.example.com");
+    }
+
+    #[test]
+    fn authserv_id_can_be_set() {
+        let toml = format!(
+            "mail.authserv_id = \"MX.example.com\"\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        assert_eq!(load(&toml).unwrap().mail.authserv_id, "MX.example.com");
+        for bad in ["", "two words", "a;b", "a\\nb"] {
+            let toml = format!(
+                "mail.authserv_id = \"{bad}\"\n{}",
+                base("https://mail.example.com", "", &key("c"), "UTC")
+            );
+            let err = load(&toml).unwrap_err();
+            assert!(err.to_string().contains("authserv_id"), "{bad:?}: {err}");
+        }
+        let unknown = format!(
+            "mail.surprise = 1\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        assert!(load(&unknown).is_err());
+    }
+
     #[test]
     fn rejects_key_without_access() {
         let keys = format!("[[keys]]\nname = \"c\"\nsha256 = \"{HASH}\"\n");

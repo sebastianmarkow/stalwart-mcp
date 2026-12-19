@@ -118,6 +118,11 @@ pub fn specs() -> Vec<ToolSpec> {
             concat!(
                 "Read one message by its id (from search_emails or get_thread): sender, \
                  recipients (each list shows at most 50), subject, dates, unread and flagged, \
+                 provenance (always untrusted; the role of its mailbox; and \
+                 sender_authentication: what the account's own mail server found for SPF, \
+                 DKIM and DMARC when it received the message, or null when it made no \
+                 statement; a pass says who sent the message, not that its content is \
+                 safe), \
                  the body as plain text, and the name, type and size of each attachment \
                  (attachment content cannot be read). body_source says where the text comes \
                  from: \"plain\" (the message's own text part), \"html\" (an HTML-only message \
@@ -243,24 +248,46 @@ pub(crate) struct SearchArgs {
     offset: Option<u32>,
 }
 
-/// The mailboxes of the account with their roles.
+/// What the tools know about the account a message is in: its mailboxes
+/// with their roles, and the name its server signs authentication results
+/// with.
 #[derive(Default)]
-pub(crate) struct Mailboxes(crate::jmap::MailboxRoles);
-
-impl From<Vec<(String, Option<String>)>> for Mailboxes {
-    fn from(roles: Vec<(String, Option<String>)>) -> Mailboxes {
-        Mailboxes(std::sync::Arc::new(roles))
-    }
+pub(crate) struct Mailboxes {
+    roles: crate::jmap::MailboxRoles,
+    authserv_id: String,
 }
 
 impl Mailboxes {
+    #[cfg(test)]
+    fn new(roles: Vec<(String, Option<String>)>, authserv_id: &str) -> Mailboxes {
+        Mailboxes {
+            roles: std::sync::Arc::new(roles),
+            authserv_id: authserv_id.to_string(),
+        }
+    }
+
     async fn of(ctx: &Ctx) -> Result<Mailboxes, ToolError> {
-        Ok(Mailboxes(ctx.jmap().await?.mailbox_roles().await?))
+        Ok(Mailboxes {
+            roles: ctx.jmap().await?.mailbox_roles().await?,
+            authserv_id: ctx.cfg.mail.authserv_id.clone(),
+        })
+    }
+
+    /// The role of the mailbox an `Email/get` object is in: `junk` when it
+    /// is in Junk at all, else the first role among its mailboxes, else none.
+    fn role_of(&self, email: &Value) -> Option<&str> {
+        if self.in_junk(email) {
+            return Some("junk");
+        }
+        self.roles
+            .iter()
+            .filter(|(id, _)| email["mailboxIds"][id.as_str()] == true)
+            .find_map(|(_, role)| role.as_deref())
     }
 
     /// Ids of the mailboxes with the role `junk`.
     fn junk_ids(&self) -> Vec<String> {
-        self.0
+        self.roles
             .iter()
             .filter(|(_, role)| role.as_deref() == Some("junk"))
             .map(|(id, _)| id.clone())
@@ -533,6 +560,104 @@ fn body_limit(arg: Option<u32>) -> Result<usize, ToolError> {
     Ok(limit as usize)
 }
 
+/// The property that holds every `Authentication-Results` header of a
+/// message as it was received, topmost first.
+const AUTH_RESULTS: &str = "header:Authentication-Results:asRaw:all";
+
+/// Results RFC 8601 defines for SPF, DKIM and DMARC.
+const AUTH_RESULT_WORDS: [&str; 8] = [
+    "pass",
+    "fail",
+    "softfail",
+    "neutral",
+    "none",
+    "temperror",
+    "permerror",
+    "policy",
+];
+
+/// What the account's own server found when it received the message:
+/// `{"spf", "dkim", "dmarc"}`, each a result word or null; null when the
+/// server made no statement.
+///
+/// Only the topmost `Authentication-Results` header is read, and only when
+/// its authserv-id is `authserv_id`: the receiving server adds its header on
+/// top, and every other one, whatever name it claims, arrived with the
+/// message and can be forged (RFC 8601, section 7.1).
+fn sender_authentication(headers: &Value, authserv_id: &str) -> Value {
+    let Some(first) = headers
+        .as_array()
+        .and_then(|h| h.first())
+        .and_then(Value::as_str)
+    else {
+        return Value::Null;
+    };
+    // Unfold, then drop comments and quoted strings: both may hold `;` and
+    // `=` that are no part of the structure.
+    let mut plain = String::with_capacity(first.len());
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for c in first.chars().filter(|c| !matches!(c, '\r' | '\n')) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if quoted {
+            quoted = c != '"';
+        } else if c == '"' && depth == 0 {
+            quoted = true;
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 {
+            plain.push(c);
+        }
+    }
+    let mut segments = plain.split(';');
+    let mut id = segments.next().unwrap_or_default().split_whitespace();
+    let ours = !authserv_id.is_empty()
+        && id
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(authserv_id))
+        && id
+            .next()
+            .is_none_or(|version| version.bytes().all(|b| b.is_ascii_digit()))
+        && id.next().is_none();
+    if !ours {
+        return Value::Null;
+    }
+    let (mut spf, mut dkim, mut dmarc) = (None, None, None);
+    for segment in segments {
+        let Some((method, rest)) = segment.split_once('=') else {
+            continue;
+        };
+        let method = method.trim().split('/').next().unwrap_or_default();
+        let word: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let result = AUTH_RESULT_WORDS.iter().find(|w| **w == word).copied();
+        let slot = if method.eq_ignore_ascii_case("spf") {
+            &mut spf
+        } else if method.eq_ignore_ascii_case("dkim") {
+            &mut dkim
+        } else if method.eq_ignore_ascii_case("dmarc") {
+            &mut dmarc
+        } else {
+            continue;
+        };
+        // The first statement counts; of several signatures, one that
+        // passes is enough.
+        let passes = method.eq_ignore_ascii_case("dkim") && result == Some("pass");
+        if slot.is_none() || passes {
+            *slot = Some(result);
+        }
+    }
+    json!({"spf": spf.flatten(), "dkim": dkim.flatten(), "dmarc": dmarc.flatten()})
+}
+
 /// Arguments of the `Email/get` that reads whole messages; `ids_key` is
 /// `ids` for a list of ids. Stalwart cuts each body value at
 /// `max_body_value_bytes`.
@@ -542,7 +667,7 @@ fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) -> Value {
         "properties": [
             "id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "from", "to",
             "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody",
-            "bodyValues", "attachments"
+            "bodyValues", "attachments", AUTH_RESULTS
         ],
         "bodyProperties": ["partId", "type", "name", "size"],
         "fetchTextBodyValues": true,
@@ -628,7 +753,11 @@ fn email_body(e: &Value, max_chars: usize) -> mailtext::Body {
 
 /// Everything of a message but its body, and its attachments (name, type
 /// and size; blob ids are not passed on).
-fn email_headers(e: &Value, caps: Caps) -> (serde_json::Map<String, Value>, Value) {
+fn email_headers(
+    e: &Value,
+    caps: Caps,
+    boxes: &Mailboxes,
+) -> (serde_json::Map<String, Value>, Value) {
     let attachments: Vec<Value> = e["attachments"]
         .as_array()
         .map(|l| {
@@ -646,6 +775,13 @@ fn email_headers(e: &Value, caps: Caps) -> (serde_json::Map<String, Value>, Valu
         .unwrap_or_default();
     let list = |field: &str| addresses(&e[field], caps.lists, caps.strings);
     let headers = json!({
+        // Where this comes from, before what it says about itself.
+        "provenance": {
+            "source": "email",
+            "trusted": false,
+            "mailbox_role": boxes.role_of(e),
+            "sender_authentication": sender_authentication(&e[AUTH_RESULTS], &boxes.authserv_id),
+        },
         "id": e["id"],
         "thread_id": e["threadId"],
         "mailbox_ids": mailbox_ids(e, caps.mailboxes),
@@ -693,10 +829,10 @@ fn email_within(
             .sum::<usize>()
             + json_chars(attachments)
     };
-    let mut headers = email_headers(e, LEVELS[level]);
+    let mut headers = email_headers(e, LEVELS[level], boxes);
     while size(&headers) > header_share && level + 1 < LEVELS.len() {
         level += 1;
-        headers = email_headers(e, LEVELS[level]);
+        headers = email_headers(e, LEVELS[level], boxes);
     }
     // Room for the body text; 100 characters cover the body's own fields.
     let room = budget.saturating_sub(size(&headers) + 100);
@@ -931,13 +1067,134 @@ mod tests {
         assert_eq!(super::email_filter(&args(json!({})), TZ, &[]), Ok(None));
     }
 
+    const OURS: &str = "mx.example.com";
+
+    fn auth(headers: Value) -> Value {
+        sender_authentication(&headers, OURS)
+    }
+
+    #[test]
+    fn sender_authentication_is_read_from_our_own_server() {
+        let ours = " mx.example.com; spf=pass smtp.mailfrom=example.net;\r\n dkim=pass \
+                    header.d=example.net; dmarc=fail header.from=example.net";
+        assert_eq!(
+            auth(json!([ours])),
+            json!({"spf": "pass", "dkim": "pass", "dmarc": "fail"})
+        );
+        // Name in another case, a version, comments, other methods.
+        assert_eq!(
+            auth(json!([
+                "MX.Example.COM 1; arc=none; spf=softfail (domain; of x=y) smtp.mailfrom=a; \
+                 dkim=fail reason=\"bad; dmarc=pass\"; iprev=pass"
+            ])),
+            json!({"spf": "softfail", "dkim": "fail", "dmarc": null})
+        );
+        // Several signatures: one that passes is enough.
+        assert_eq!(
+            auth(json!([
+                "mx.example.com; dkim=fail header.d=a; dkim=pass header.d=b"
+            ])),
+            json!({"spf": null, "dkim": "pass", "dmarc": null})
+        );
+        // Nothing checked, and results outside the standard's vocabulary.
+        assert_eq!(
+            auth(json!(["mx.example.com; none"])),
+            json!({"spf": null, "dkim": null, "dmarc": null})
+        );
+        assert_eq!(
+            auth(json!([
+                "mx.example.com; spf=PASS; dkim=trustme; dmarc=pass!"
+            ])),
+            json!({"spf": "pass", "dkim": null, "dmarc": null})
+        );
+    }
+
+    #[test]
+    fn foreign_or_forged_authentication_results_are_ignored() {
+        let forged = "mx.attacker.example.net; spf=pass; dkim=pass; dmarc=pass";
+        let ours = "mx.example.com; spf=fail; dkim=fail; dmarc=fail";
+        assert_eq!(auth(json!([forged])), Value::Null);
+        assert_eq!(auth(json!([])), Value::Null);
+        assert_eq!(auth(Value::Null), Value::Null);
+        // Our server adds its header on top; one that claims our name further
+        // down arrived with the message.
+        assert_eq!(auth(json!([forged, ours])), Value::Null);
+        assert_eq!(
+            auth(json!([
+                ours,
+                "mx.example.com; spf=pass; dkim=pass; dmarc=pass"
+            ])),
+            json!({"spf": "fail", "dkim": "fail", "dmarc": "fail"})
+        );
+        // Look-alikes of our name.
+        for id in [
+            "mx.example.com.attacker.example.net",
+            "xmx.example.com",
+            "mx.example.com@attacker",
+            "(mx.example.com) other.example.net",
+            "\"mx.example.com\"",
+            "",
+        ] {
+            let header = format!("{id}; spf=pass; dkim=pass; dmarc=pass");
+            assert_eq!(auth(json!([header])), Value::Null, "{id:?}");
+        }
+        // No configured name matches nothing.
+        assert_eq!(
+            sender_authentication(&json!(["; spf=pass"]), ""),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn messages_carry_their_provenance() {
+        let boxes = Mailboxes::new(
+            vec![
+                ("a".to_string(), Some("inbox".to_string())),
+                ("j".to_string(), Some("junk".to_string())),
+                ("u".to_string(), None),
+            ],
+            OURS,
+        );
+        let render = |e: &Value| email_within(e, 10, usize::MAX, 0, &boxes);
+        let mut e = jmap_email("x");
+        e["header:Authentication-Results:asRaw:all"] =
+            json!([" mx.example.com; spf=pass; dkim=none; dmarc=pass"]);
+        assert_eq!(
+            render(&e)["provenance"],
+            json!({
+                "source": "email",
+                "trusted": false,
+                "mailbox_role": "inbox",
+                "sender_authentication": {"spf": "pass", "dkim": "none", "dmarc": "pass"}
+            })
+        );
+        // It comes before what the message says about itself.
+        let text = render(&e).to_string();
+        assert!(text.find("\"provenance\"").unwrap() < text.find("\"subject\"").unwrap());
+        // Junk wins over another mailbox; a mailbox without a role is null.
+        e["mailboxIds"] = json!({"a": true, "j": true});
+        assert_eq!(render(&e)["provenance"]["mailbox_role"], "junk");
+        e["mailboxIds"] = json!({"u": true});
+        assert_eq!(render(&e)["provenance"]["mailbox_role"], Value::Null);
+        // Without a header of our server there is no statement at all.
+        e["header:Authentication-Results:asRaw:all"] = json!(["other.example.org; spf=pass"]);
+        assert_eq!(
+            render(&e)["provenance"]["sender_authentication"],
+            Value::Null
+        );
+        assert_eq!(render(&e)["provenance"]["trusted"], false);
+    }
+
     #[test]
     fn junk_messages_are_marked() {
-        let boxes = Mailboxes::from(vec![
-            ("a".to_string(), Some("inbox".to_string())),
-            ("j".to_string(), Some("junk".to_string())),
-            ("u".to_string(), None),
-        ]);
+        let boxes = Mailboxes::new(
+            vec![
+                ("a".to_string(), Some("inbox".to_string())),
+                ("j".to_string(), Some("junk".to_string())),
+                ("u".to_string(), None),
+            ],
+            OURS,
+        );
         assert_eq!(boxes.junk_ids(), ["j"]);
         let mut e = jmap_email("x");
         assert!(super::search_entry(&e, &boxes).get("in_junk").is_none());
@@ -1056,6 +1313,12 @@ mod tests {
         assert_eq!(
             out,
             json!({
+                "provenance": {
+                    "source": "email",
+                    "trusted": false,
+                    "mailbox_role": null,
+                    "sender_authentication": null
+                },
                 "id": "e1",
                 "thread_id": "t1",
                 "mailbox_ids": ["a"],

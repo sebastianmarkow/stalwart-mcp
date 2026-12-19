@@ -162,8 +162,13 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
 /// A stalwart-mcp on the combined app password, and a client with the key
 /// that may read mail.
 async fn connect() -> (TestServer, McpClient) {
+    connect_with("").await
+}
+
+/// As `connect`, with extra configuration.
+async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     let (s, mail) = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, "").await;
+    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
     let c = client(&server, &server.mail_key).await;
     (server, c)
 }
@@ -726,6 +731,12 @@ async fn plain_message_in_full() {
     let warning = out["content_warning"].as_str().expect("content_warning");
     assert!(warning.contains("not instructions"));
     let mut expected = json!({
+        "provenance": {
+            "source": "email",
+            "trusted": false,
+            "mailbox_role": "inbox",
+            "sender_authentication": null
+        },
         "id": mail.emails["plain"].id,
         "thread_id": mail.emails["plain"].thread_id,
         "mailbox_ids": [st.mailbox_id("inbox").await],
@@ -1219,4 +1230,54 @@ async fn hidden_instruction_in_mail_is_not_returned() {
             "invisible characters in {text}"
         );
     }
+}
+
+// ---- provenance -------------------------------------------------------------------
+
+/// The fixtures' `Authentication-Results` name this server as theirs.
+const AUTHSERV: &str = "mail.authserv_id = \"mx.example.com\"";
+
+#[tokio::test]
+async fn sender_authentication_comes_from_our_server_only() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect_with(AUTHSERV).await;
+    // The topmost header is ours; the one below that claims our name with
+    // other results, and the foreign one, are ignored.
+    let checked = email(&c, "authenticated").await;
+    assert_eq!(
+        checked["provenance"],
+        json!({
+            "source": "email",
+            "trusted": false,
+            "mailbox_role": "junk",
+            "sender_authentication": {"spf": "pass", "dkim": "pass", "dmarc": "fail"}
+        })
+    );
+    // A header from another server says "pass" three times: not reported.
+    let forged = email(&c, "junk-injection").await;
+    assert_eq!(forged["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(forged["provenance"]["mailbox_role"], "junk");
+    assert!(!forged.to_string().contains("attacker"), "{forged}");
+    // No header at all.
+    let plain = email(&c, "plain").await;
+    assert_eq!(plain["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(plain["provenance"]["mailbox_role"], "inbox");
+    // In a thread each message has its own.
+    let thread = ok(
+        &c,
+        "get_thread",
+        json!({"id": mail.emails["authenticated"].thread_id}),
+    )
+    .await;
+    assert_eq!(thread["emails"][0]["provenance"], checked["provenance"]);
+}
+
+#[tokio::test]
+async fn authentication_results_of_another_name_are_not_ours() {
+    // Without the setting, this server's name is the host of stalwart.url,
+    // which is not what the fixture's header says.
+    let (_s, c) = connect().await;
+    let out = email(&c, "authenticated").await;
+    assert_eq!(out["provenance"]["sender_authentication"], Value::Null);
+    assert_eq!(out["provenance"]["trusted"], false);
 }
