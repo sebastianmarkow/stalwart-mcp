@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use crate::caldav::{AuthLatch, CalDav};
+use crate::caldav::{AuthLatch, CalDav, Comp};
 use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::Jmap;
@@ -218,6 +218,72 @@ pub fn refusal(
     }
 }
 
+/// What a stored calendar object is, as far as a key's levels go. One
+/// object holds events or tasks, never both (RFC 4791, and Stalwart
+/// refuses the mix), so an item belongs to one side. Whatever does not
+/// (a journal entry, free/busy time, an object of both kinds, text that
+/// cannot be read) belongs to neither and is for keys with both sides.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stored {
+    event: bool,
+    task: bool,
+    other: bool,
+}
+
+impl Stored {
+    pub(crate) fn of(ical_text: &str) -> Stored {
+        use calcard::icalendar::ICalendarComponentType as Type;
+        let Some(cal) = crate::ical::parse(ical_text) else {
+            return Stored {
+                event: false,
+                task: false,
+                other: true,
+            };
+        };
+        let has = |wanted: &[Type]| {
+            cal.components
+                .iter()
+                .any(|c| wanted.contains(&c.component_type))
+        };
+        Stored {
+            event: has(&[Type::VEvent]),
+            task: has(&[Type::VTodo]),
+            other: has(&[Type::VJournal, Type::VFreebusy, Type::VAvailability]),
+        }
+    }
+
+    /// Whether the object has a component of this kind.
+    pub(crate) fn holds(&self, comp: Comp) -> bool {
+        match comp {
+            Comp::Event => self.event,
+            Comp::Task => self.task,
+        }
+    }
+
+    /// The side the object belongs to, if it belongs to one.
+    pub(crate) fn kind(&self) -> Option<Comp> {
+        match (self.event, self.task, self.other) {
+            (true, false, false) => Some(Comp::Event),
+            (false, true, false) => Some(Comp::Task),
+            _ => None,
+        }
+    }
+
+    /// Whether `caller` may read the object (`need` read) or change it
+    /// (`need` write). To be asked before anything of the object is
+    /// returned or changed, and before anything else is said about it.
+    pub(crate) fn check(&self, caller: Caller<'_>, need: Level) -> Result<(), ToolError> {
+        let calendar = || side(caller.calendar, need, ToolError::CalendarNotEnabled);
+        let tasks = || side(caller.tasks, need, ToolError::TasksNotEnabled);
+        let refused = match self.kind() {
+            Some(Comp::Event) => calendar(),
+            Some(Comp::Task) => tasks(),
+            None => calendar().or_else(tasks),
+        };
+        refused.map_or(Ok(()), Err)
+    }
+}
+
 /// Whether an error says the call changed nothing at Stalwart. A count
 /// taken for the call (a deletion) is given back for these, and for no
 /// other: after a timeout or an upstream error the change may have
@@ -315,15 +381,15 @@ pub async fn call(
     args: Value,
 ) -> Result<Value, ToolError> {
     match name {
-        "list_collections" => collections::call(ctx, args).await,
+        "list_collections" => collections::call(ctx, caller, args).await,
         "list_events" => events::call(ctx, args).await,
         "list_tasks" => tasks::call(ctx, args).await,
-        "get_item" => item::call(ctx, args).await,
-        "create_event" => write::create_event(ctx, args).await,
-        "create_task" => write::create_task(ctx, args).await,
-        "update_event" => write::update_event(ctx, args).await,
-        "update_task" => write::update_task(ctx, args).await,
-        "delete_item" => write::delete_item(ctx, args).await,
+        "get_item" => item::call(ctx, caller, args).await,
+        "create_event" => write::create_event(ctx, caller, args).await,
+        "create_task" => write::create_task(ctx, caller, args).await,
+        "update_event" => write::update_event(ctx, caller, args).await,
+        "update_task" => write::update_task(ctx, caller, args).await,
+        "delete_item" => write::delete_item(ctx, caller, args).await,
         "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
         "search_emails" => mail::search_emails(ctx, caller.mail, args).await,
         "get_email" => mail::get_email(ctx, caller.mail, args).await,
@@ -737,6 +803,128 @@ mod tests {
             );
         }
         assert_eq!(specs().len(), 17, "a new tool is listed above");
+    }
+
+    fn object(inner: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{inner}END:VCALENDAR\r\n")
+    }
+
+    const EVENT: &str = "BEGIN:VEVENT\r\nUID:e\r\nDTSTAMP:20261201T000000Z\r\n\
+        DTSTART;TZID=Europe/Berlin:20270401T090000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY:E\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:e\r\nDTSTAMP:20261201T000000Z\r\n\
+        RECURRENCE-ID;TZID=Europe/Berlin:20270402T090000\r\n\
+        DTSTART;TZID=Europe/Berlin:20270402T100000\r\nSUMMARY:E moved\r\nEND:VEVENT\r\n";
+    const ZONE: &str = "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\n\
+        DTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+        END:VTIMEZONE\r\n";
+    const TASK: &str = "BEGIN:VTODO\r\nUID:t\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:T\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VTODO\r\n";
+    const JOURNAL: &str =
+        "BEGIN:VJOURNAL\r\nUID:j\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:J\r\nEND:VJOURNAL\r\n";
+    const FREEBUSY: &str = "BEGIN:VFREEBUSY\r\nUID:f\r\nDTSTAMP:20261201T000000Z\r\n\
+        DTSTART:20270401T090000Z\r\nDTEND:20270401T100000Z\r\nEND:VFREEBUSY\r\n";
+
+    fn caller(calendar: Level, tasks: Level) -> Caller<'static> {
+        Caller {
+            name: "test",
+            calendar,
+            tasks,
+            mail: MailAccess::Write,
+        }
+    }
+
+    fn check(text: &str, calendar: Level, tasks: Level, need: Level) -> Result<(), ToolError> {
+        Stored::of(text).check(caller(calendar, tasks), need)
+    }
+
+    /// An event, with its time zone, alarm and a moved occurrence, is an
+    /// event and nothing else.
+    #[test]
+    fn a_stored_event_needs_the_calendar_level() {
+        let event = object(&format!("{ZONE}{EVENT}"));
+        assert_eq!(Stored::of(&event).kind(), Some(Comp::Event));
+        for tasks in ALL {
+            for (need, calendar, expected) in [
+                (Read, No, Err(ToolError::CalendarNotEnabled)),
+                (Read, Read, Ok(())),
+                (Read, Write, Ok(())),
+                (Write, No, Err(ToolError::CalendarNotEnabled)),
+                (Write, Read, Err(ToolError::ReadOnlyKey)),
+                (Write, Write, Ok(())),
+            ] {
+                assert_eq!(
+                    check(&event, calendar, tasks, need),
+                    expected,
+                    "need {need:?}, calendar {calendar:?}, tasks {tasks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_task_needs_the_tasks_level() {
+        let task = object(TASK);
+        assert_eq!(Stored::of(&task).kind(), Some(Comp::Task));
+        for calendar in ALL {
+            for (need, tasks, expected) in [
+                (Read, No, Err(ToolError::TasksNotEnabled)),
+                (Read, Read, Ok(())),
+                (Read, Write, Ok(())),
+                (Write, No, Err(ToolError::TasksNotEnabled)),
+                (Write, Read, Err(ToolError::ReadOnlyKey)),
+                (Write, Write, Ok(())),
+            ] {
+                assert_eq!(
+                    check(&task, calendar, tasks, need),
+                    expected,
+                    "need {need:?}, calendar {calendar:?}, tasks {tasks:?}"
+                );
+            }
+        }
+    }
+
+    /// What belongs to neither side, what belongs to both, and what
+    /// cannot be read at all, is for keys with both sides only.
+    #[test]
+    fn anything_else_stored_needs_both_levels() {
+        for text in [
+            object(JOURNAL),
+            object(FREEBUSY),
+            object(ZONE),
+            object(""),
+            object(&format!("{EVENT}{TASK}")),
+            object(&format!("{TASK}{JOURNAL}")),
+            object(&format!("{EVENT}{FREEBUSY}")),
+            String::new(),
+            "not a calendar".to_string(),
+        ] {
+            assert_eq!(Stored::of(&text).kind(), None, "{text:?}");
+            for need in [Read, Write] {
+                assert_eq!(check(&text, need, need, need), Ok(()), "{text:?}");
+                assert_eq!(check(&text, Write, Write, need), Ok(()), "{text:?}");
+                assert_eq!(
+                    check(&text, No, Write, need),
+                    Err(ToolError::CalendarNotEnabled),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    check(&text, Write, No, need),
+                    Err(ToolError::TasksNotEnabled),
+                    "{text:?}"
+                );
+            }
+            assert_eq!(
+                check(&text, Write, Read, Write),
+                Err(ToolError::ReadOnlyKey),
+                "{text:?}"
+            );
+            assert_eq!(
+                check(&text, Read, Write, Write),
+                Err(ToolError::ReadOnlyKey),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

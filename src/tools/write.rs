@@ -3,7 +3,7 @@
 use serde_json::Value;
 use sha2::Digest;
 
-use super::{Ctx, Hints, Scope, ToolSpec, parse, schema};
+use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse, schema};
 use crate::caldav::{Comp, Precondition, RawCollection};
 use crate::config::Level;
 use crate::error::ToolError;
@@ -235,6 +235,7 @@ fn comp_name(comp: Comp) -> &'static str {
 /// the only candidate.
 async fn target(
     ctx: &Ctx,
+    caller: Caller<'_>,
     collection_id: Option<&str>,
     comp: Comp,
 ) -> Result<(String, RawCollection), ToolError> {
@@ -294,9 +295,15 @@ async fn target(
     };
     let c = wanted.ok_or(ToolError::NotFound)?;
     if !holds(c) {
+        // A collection the key does not see in list_collections is not
+        // named to it here either.
+        let which = if super::collections::shown(caller, c) {
+            format!("collection {:?}", c.name.as_deref().unwrap_or("unnamed"))
+        } else {
+            "this collection".to_string()
+        };
         return Err(ToolError::InvalidArgument(format!(
-            "collection {:?} does not hold {}",
-            c.name.as_deref().unwrap_or("unnamed"),
+            "{which} does not hold {}",
             comp_name(comp)
         )));
     }
@@ -312,6 +319,7 @@ fn resource_name(key: &str) -> String {
 
 async fn store_new(
     ctx: &Ctx,
+    caller: Caller<'_>,
     collection: &RawCollection,
     name: &str,
     ics: &str,
@@ -326,7 +334,7 @@ async fn store_new(
         Err(e) => return Err(e),
     };
     tracing::info!(item = %id, existing, "created");
-    let mut out = super::item::item_json(ctx, &id, false, tz).await?;
+    let mut out = super::item::item_json(ctx, caller, &id, false, tz).await?;
     out["collection_name"] = serde_json::json!(collection.name);
     out["existing"] = serde_json::json!(existing);
     Ok(out)
@@ -351,10 +359,10 @@ fn create_key(kind: &str, collection_href: &str, explicit: Option<&str>, args: &
     )
 }
 
-pub async fn create_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let raw = args.clone();
     let a: CreateEventArgs = parse(args)?;
-    let (_, collection) = target(ctx, a.collection_id.as_deref(), Comp::Event).await?;
+    let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
     let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let key = create_key(
         "event",
@@ -375,13 +383,13 @@ pub async fn create_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         clear: Vec::new(),
     };
     let (_, ics) = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, &collection, &resource_name(&key), &ics, tz).await
+    store_new(ctx, caller, &collection, &resource_name(&key), &ics, tz).await
 }
 
-pub async fn create_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let raw = args.clone();
     let a: CreateTaskArgs = parse(args)?;
-    let (_, collection) = target(ctx, a.collection_id.as_deref(), Comp::Task).await?;
+    let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
     let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let key = create_key("task", &collection.href, a.idempotency_key.as_deref(), &raw);
     let input = TaskInput {
@@ -396,13 +404,16 @@ pub async fn create_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         clear: Vec::new(),
     };
     let (_, ics) = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, &collection, &resource_name(&key), &ics, tz).await
+    store_new(ctx, caller, &collection, &resource_name(&key), &ics, tz).await
 }
 
-/// Reads the item, checks the caller's etag, applies `patch` and stores the
-/// result conditionally.
+/// Reads the item, checks that it is of the tool's kind and that the
+/// caller's key may change it, checks the caller's etag, applies `patch`
+/// and stores the result conditionally.
 async fn change(
     ctx: &Ctx,
+    caller: Caller<'_>,
+    kind: Comp,
     id: &str,
     etag: &str,
     tz: chrono_tz::Tz,
@@ -419,6 +430,23 @@ async fn change(
         ));
     }
     let current = dav.get(&href).await?;
+    // Before the etag is compared: a key without the level for the item
+    // learns nothing about it, not even whether its etag was right.
+    let stored = Stored::of(&current.ical);
+    let other = match kind {
+        Comp::Event => Comp::Task,
+        Comp::Task => Comp::Event,
+    };
+    if !stored.holds(kind) && stored.holds(other) {
+        return Err(ToolError::InvalidArgument(
+            match kind {
+                Comp::Event => "this id is a task; use update_task",
+                Comp::Task => "this id is an event; use update_event",
+            }
+            .into(),
+        ));
+    }
+    stored.check(caller, Level::Write)?;
     if current.etag.trim().is_empty() {
         return Err(ToolError::refused(
             "no_etag",
@@ -437,10 +465,10 @@ async fn change(
     )
     .await?;
     tracing::info!(item = %id, "updated");
-    super::item::item_json(ctx, id, false, tz).await
+    super::item::item_json(ctx, caller, id, false, tz).await
 }
 
-pub async fn update_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateEventArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
     let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
@@ -457,13 +485,13 @@ pub async fn update_event(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         clear: a.clear,
     };
     let whole_series = a.whole_series;
-    change(ctx, &a.id, &a.etag, tz, |text| {
+    change(ctx, caller, Comp::Event, &a.id, &a.etag, tz, |text| {
         ical_write::patch_event(text, &input, whole_series, default_tz, chrono::Utc::now())
     })
     .await
 }
 
-pub async fn update_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateTaskArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
     let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
@@ -478,13 +506,13 @@ pub async fn update_task(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         percent_complete: a.percent_complete,
         clear: a.clear,
     };
-    change(ctx, &a.id, &a.etag, tz, |text| {
+    change(ctx, caller, Comp::Task, &a.id, &a.etag, tz, |text| {
         ical_write::patch_task(text, &input, default_tz, chrono::Utc::now())
     })
     .await
 }
 
-pub async fn delete_item(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
     if a.etag.trim().is_empty() {
         return Err(ToolError::InvalidArgument(
@@ -497,6 +525,9 @@ pub async fn delete_item(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         return Err(ToolError::InvalidId);
     }
     let current = dav.get(&href).await?;
+    // Before the etag is compared and before any other refusal: a key
+    // without the level for the item learns nothing about it.
+    Stored::of(&current.ical).check(caller, Level::Write)?;
     if current.etag.trim().is_empty() {
         return Err(ToolError::refused(
             "no_etag",

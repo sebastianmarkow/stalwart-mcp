@@ -3,7 +3,7 @@ use calcard::icalendar::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{Ctx, ToolSpec, parse, schema};
+use super::{Caller, Ctx, Stored, ToolSpec, parse, schema};
 use crate::error::ToolError;
 use crate::{ical, ids};
 
@@ -75,15 +75,17 @@ fn person(entry: &calcard::icalendar::ICalendarEntry, with_status: bool) -> Valu
     v
 }
 
-pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
     let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    item_json(ctx, &args.id, args.raw, tz).await
+    item_json(ctx, caller, &args.id, args.raw, tz).await
 }
 
-/// One item as `get_item` returns it.
+/// One item as `get_item` returns it, if `caller` may read what is stored
+/// under the id: an event needs the calendar level, a task the tasks level.
 pub async fn item_json(
     ctx: &Ctx,
+    caller: Caller<'_>,
     id: &str,
     raw: bool,
     tz: chrono_tz::Tz,
@@ -96,6 +98,8 @@ pub async fn item_json(
     };
     let collection_id = ids::encode(dav.home(), &format!("{collection_href}/"))?;
     let item = dav.get(&href).await?;
+    // Before anything of the item is looked at for the answer.
+    Stored::of(&item.ical).check(caller, crate::config::Level::Read)?;
     let cal = ical::parse(&item.ical).ok_or(ToolError::Upstream)?;
 
     let is_item = |c: &&ICalendarComponent| {
