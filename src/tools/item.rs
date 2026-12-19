@@ -169,6 +169,11 @@ pub async fn item_json(
         .collect();
 
     let mut out = Map::new();
+    // The warning first: it has to be read before the content.
+    out.insert(
+        "content_warning".into(),
+        json!(super::CALENDAR_CONTENT_WARNING),
+    );
     out.insert("kind".into(), json!(if is_task { "task" } else { "event" }));
     out.insert("id".into(), json!(id));
     out.insert("collection_id".into(), json!(collection_id));
@@ -254,10 +259,6 @@ pub async fn item_json(
             out.insert("warnings".into(), json!([w]));
         }
     }
-    out.insert(
-        "content_warning".into(),
-        json!(super::CALENDAR_CONTENT_WARNING),
-    );
     Ok(Value::Object(out))
 }
 

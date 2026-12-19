@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, client, spawn};
+use support::server::{McpClient, TestServer, call, call_text, client, spawn};
 use support::stalwart::{Creds, TestStalwart, shared};
 
 /// Fixtures created once per container.
@@ -676,4 +676,35 @@ async fn list_tasks_pages_with_offset_and_total() {
     assert_eq!(second["offset"], 2);
     assert_eq!(second["tasks"][0]["id"], all["tasks"][2]["id"]);
     assert_eq!(second["total"], total);
+}
+
+/// The warning must reach the reader before any text other people wrote: it
+/// is the first field of the calendar results as the client receives them.
+#[tokio::test]
+async fn content_warning_comes_before_calendar_content() {
+    let (_s, c) = connect().await;
+    let id = item_id(&c, "2026-02-02", "2026-02-03", "Dentist").await;
+    for (tool, args, content) in [
+        (
+            "list_events",
+            json!({"from": "2026-04-01", "to": "2026-05-10"}),
+            "\"events\"",
+        ),
+        ("list_tasks", json!({}), "\"tasks\""),
+        ("get_item", json!({"id": id, "raw": true}), "\"summary\""),
+    ] {
+        let (err, text) = call_text(&c, tool, args).await;
+        assert!(!err, "{tool}: {text}");
+        assert!(
+            text.starts_with("{\"content_warning\":\""),
+            "{tool} does not start with the warning: {}",
+            &text[..text.len().min(80)]
+        );
+        let warning = text.find("\"content_warning\"").unwrap();
+        for field in [content, "\"description\"", "\"location\"", "\"raw\""] {
+            if let Some(at) = text.find(field) {
+                assert!(warning < at, "{tool}: {field} before the warning");
+            }
+        }
+    }
 }

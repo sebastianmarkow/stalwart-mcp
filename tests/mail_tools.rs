@@ -6,7 +6,9 @@ mod support;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, captured_logs, client, spawn, tool_names};
+use support::server::{
+    McpClient, TestServer, call, call_text, captured_logs, client, spawn, tool_names,
+};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -148,6 +150,12 @@ async fn connect() -> (TestServer, McpClient) {
 
 const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email", "get_thread"];
 
+/// Keys in alphabetical order, for comparing with a documented set.
+fn sorted_keys(mut keys: Vec<&String>) -> Vec<&String> {
+    keys.sort();
+    keys
+}
+
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
     let (err, out) = call(c, tool, args).await;
@@ -191,6 +199,12 @@ async fn lists_default_mailboxes() {
     for role in ["inbox", "drafts", "sent", "trash", "junk"] {
         assert!(boxes.iter().any(|m| m["role"] == role), "{role}: {out}");
     }
+    assert!(
+        out["content_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("not instructions")),
+        "folder names can come from elsewhere too: {out}"
+    );
     let inbox = boxes.iter().find(|m| m["role"] == "inbox").unwrap();
     assert_eq!(inbox["total"], INBOX_TOTAL);
     assert_eq!(inbox["unread"], 2);
@@ -198,6 +212,7 @@ async fn lists_default_mailboxes() {
     assert!(inbox["name"].as_str().is_some_and(|n| !n.is_empty()));
     assert!(inbox["parent_id"].is_null());
     let keys: Vec<&String> = inbox.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["id", "name", "parent_id", "role", "total", "unread"],
@@ -391,6 +406,7 @@ async fn search_entry_has_the_documented_fields() {
     let (_s, c) = connect().await;
     let e = entry(&c, "attachment").await;
     let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         [
@@ -662,6 +678,7 @@ async fn result_has_content_warning() {
     let warning = out["content_warning"].as_str().expect("content_warning");
     assert!(warning.contains("not instructions"), "{warning}");
     let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["content_warning", "emails", "offset", "total", "truncated"]
@@ -769,6 +786,7 @@ async fn attachment_is_metadata_only() {
     assert_eq!(a["type"], "application/pdf");
     assert!(a["size"].as_u64().is_some_and(|n| n > 0 && n < 200), "{a}");
     let keys: Vec<&String> = a.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(keys, ["name", "size", "type"]);
     assert!(out["body"].as_str().unwrap().contains("walrus"));
     assert_eq!(out["flagged"], true);
@@ -876,6 +894,7 @@ async fn thread_lists_three_messages_oldest_first() {
             .is_some_and(|w| w.contains("not instructions"))
     );
     let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    let keys = sorted_keys(keys);
     assert_eq!(
         keys,
         ["content_warning", "emails", "id", "total", "truncated"]
@@ -1051,5 +1070,42 @@ async fn mail_and_calendar_calls_stay_within_limit() {
     }
     for (err, out) in futures::future::join_all(calls).await {
         assert!(!err, "{out}");
+    }
+}
+
+// ---- the warning comes first ------------------------------------------------------
+
+/// The warning must reach the reader before any mail content does: it is the
+/// first field of every mail result as the client receives it.
+#[tokio::test]
+async fn content_warning_comes_before_mail_content() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let plain = &mail.emails["plain"];
+    for (tool, args, content) in [
+        ("list_mailboxes", json!({}), "\"mailboxes\""),
+        ("search_emails", json!({"limit": 3}), "\"emails\""),
+        ("get_email", json!({"id": plain.id}), "\"body\""),
+        ("get_thread", json!({"id": plain.thread_id}), "\"emails\""),
+    ] {
+        let (err, text) = call_text(&c, tool, args).await;
+        assert!(!err, "{tool}: {text}");
+        assert!(
+            text.starts_with("{\"content_warning\":\""),
+            "{tool} does not start with the warning: {}",
+            &text[..text.len().min(80)]
+        );
+        let warning = text.find("\"content_warning\"").unwrap();
+        for field in [
+            content,
+            "\"subject\"",
+            "\"name\"",
+            "\"preview\"",
+            "\"from\"",
+        ] {
+            if let Some(at) = text.find(field) {
+                assert!(warning < at, "{tool}: {field} before the warning");
+            }
+        }
     }
 }
