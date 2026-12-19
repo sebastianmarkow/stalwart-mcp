@@ -13,8 +13,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 
-use crate::config::Access;
-use crate::config::Config;
+use crate::config::{Access, Config, MailAccess};
 use crate::error::ToolError;
 use crate::http::Client;
 use crate::tools::{self, Ctx};
@@ -57,15 +56,16 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let access = client(&context).map_or(Access::Read, |c| c.access);
-        let tools: Vec<Tool> = tools::visible(tools::specs(), access)
+        let (access, mail) =
+            client(&context).map_or((Access::Read, MailAccess::None), |c| (c.access, c.mail));
+        let tools: Vec<Tool> = tools::visible(tools::specs(), access, mail)
             .into_iter()
             .map(|t| {
                 let mut hints = ToolAnnotations::new();
                 hints.read_only_hint = Some(t.hints.read_only);
                 hints.destructive_hint = Some(t.hints.destructive);
                 hints.idempotent_hint = Some(t.hints.idempotent);
-                hints.open_world_hint = Some(false);
+                hints.open_world_hint = Some(t.hints.open_world);
                 let mut tool = Tool::new(t.name, t.description, Arc::new(t.input_schema));
                 tool.title = Some(t.title.to_string());
                 tool.annotations = Some(hints);
@@ -80,14 +80,17 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let (name, access) =
-            client(&context).map_or((String::new(), Access::Read), |c| (c.name, c.access));
-        let allowed = tools::visible(tools::specs(), access)
+        let (name, access, mail) = client(&context)
+            .map_or((String::new(), Access::Read, MailAccess::None), |c| {
+                (c.name, c.access, c.mail)
+            });
+        // A known tool the key may not use is refused without running it.
+        let refused = tools::specs()
             .iter()
-            .any(|t| t.name == request.name);
-        let known = tools::specs().iter().any(|t| t.name == request.name);
-        let out: Result<Value, ToolError> = if known && !allowed {
-            Err(ToolError::ReadOnlyKey)
+            .find(|t| t.name == request.name)
+            .and_then(|t| tools::refusal(t, access, mail));
+        let out: Result<Value, ToolError> = if let Some(e) = refused {
+            Err(e)
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
             match tokio::time::timeout(CALL_DEADLINE, tools::call(&self.ctx, &request.name, args))

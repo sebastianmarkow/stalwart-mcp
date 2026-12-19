@@ -1,0 +1,22 @@
+From: Frank Files <frank@example.org>
+To: Alice Example <alice@example.com>
+Subject: Quarterly report
+Date: Mon, 02 Nov 2026 14:00:00 +0000
+Message-ID: <attachment-1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mixed-boundary-1"
+
+--mixed-boundary-1
+Content-Type: text/plain; charset=utf-8
+
+The walrus report is attached.
+
+--mixed-boundary-1
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKdHJhaWxlcgo8PCAv
+Um9vdCAxIDAgUiA+PgolJUVPRgo=
+
+--mixed-boundary-1--

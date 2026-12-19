@@ -5,7 +5,8 @@ What stalwart-mcp relies on in Stalwart. Version: 1.3.1
 
 Provenance: **[T]** a test in this repo checks it against a live container;
 **[R]** checked by an independent review on a 1.3.1 container or in Stalwart's
-source at tag v1.3.1, not re-checked by a test here.
+source at tag v1.3.1, not re-checked by a test here; **[O]** observed on a
+1.3.1 test container while building, with no test that pins it.
 
 ## A fresh server for tests
 
@@ -102,7 +103,7 @@ everything outside CalDAV calendars.
   calling Stalwart for 15 minutes after a 401 [T].
 - Stalwart's blob endpoints (`/jmap/download/…`, `/jmap/upload/…`) ignore the
   permission list: any app password of the account can fetch a blob whose id
-  it knows [R]. The calendar-only password cannot list mail, so it cannot
+  it knows [T]. The calendar-only password cannot list mail, so it cannot
   learn mail blob ids, but "a stolen server exposes only calendars" holds only
   as far as blob ids stay unknown.
 
@@ -129,6 +130,130 @@ days ahead: Stalwart sends nothing for events that have ended [R].
   reason the tools refuse items with attendees.
 - A VALARM whose `SUMMARY` or `DESCRIPTION` contains `@email` is treated as an
   email alarm [R]; alarms stalwart-mcp writes say `Reminder`.
+
+## Mail over JMAP
+
+The mail tools (`list_mailboxes`, `search_emails`, `get_email`, `get_thread`)
+use JMAP (RFC 8620/8621) with the same app password as CalDAV. They only read.
+
+### Session
+
+- `GET /jmap/session` with Basic auth. stalwart-mcp keeps
+  `primaryAccounts["urn:ietf:params:jmap:mail"]` (the account id), the **path**
+  of `apiUrl` and `maxObjectsInGet` [T]. Core limits on a fresh server:
+  `maxObjectsInGet` 500, `maxCallsInRequest` 16, `maxConcurrentRequests` 4,
+  `maxSizeRequest` 10,000,000 [O].
+- `apiUrl` names the host the server calls itself (in a container, its id),
+  which a client may not be able to reach [O]. stalwart-mcp joins the path
+  onto the configured URL, never sends the app password to a host named in a
+  response, and does not follow redirects [T].
+- **The session depends on the credential** [T]: `primaryAccounts` and
+  `accountCapabilities` list only the capabilities the credential has
+  permissions for. A calendar-only app password gets a session without a
+  mail account, so stalwart-mcp reports `upstream_auth` ("missing a
+  permission") before any mail method is called. `capabilities` at the top
+  level lists everything regardless.
+- A 401 trips the same pause as for CalDAV (above): no JMAP request is sent
+  while it lasts [T].
+- JMAP sends one request at a time and retries the `maxConcurrentRequests`
+  refusal like CalDAV, so the server uses at most 3 of the account's 4 slots
+  [T].
+
+### App password for mail
+
+On top of the calendar set, exactly [T]: `jmapMailboxGet`, `jmapEmailGet`,
+`jmapEmailQuery`, `jmapThreadGet` (and `authenticate`).
+
+`tests/mail_scope.rs` [T]: a password with only these reads mailboxes,
+searches (`Email/query`), reads messages with bodies and threads. It is
+answered with the method error `forbidden` for
+
+- changing mail: `Email/set` (keyword, create a draft, destroy),
+  `Email/import`, `Mailbox/set`;
+- sending: `Identity/get`, `Identity/set`, `EmailSubmission/get`,
+  `EmailSubmission/set`;
+- other data: `Calendar/get`, `CalendarEvent/query`, `AddressBook/get`,
+  `ContactCard/query`, `FileNode/get`, `SieveScript/get`,
+  `VacationResponse/get`;
+- credentials: `x:AppPassword/get`, `x:AppPassword/set`;
+
+and with 403 for `PROPFIND` on the CalDAV, CardDAV and file homes. The
+account password runs the same calls without being refused (the control), and
+the calendar-only password is `forbidden` for `Email/get`. Result: **go**.
+
+**Blob endpoints are not covered by permissions** [T]:
+`GET /jmap/download/{accountId}/{blobId}/{name}` and
+`POST /jmap/upload/{accountId}/` answer 200 for the mail password and for the
+calendar-only password alike, and 401 without credentials. Whoever holds any
+app password of the account and knows a blob id can fetch that blob (a whole
+message or an attachment). So "attachments are metadata only" is a rule
+stalwart-mcp keeps by returning no blob ids and offering no download; the
+permission list does not enforce it. An uploaded blob cannot become a message
+without `Email/import` or `Email/set`.
+
+### Reading
+
+- A new account has mailboxes with the roles `inbox`, `drafts`, `sent`,
+  `trash`, `junk` [T].
+- `Email/query` filters used: `inMailbox`, `text`, `from`, `to`, `subject`,
+  `after` (inclusive), `before` (exclusive), `hasAttachment`, `hasKeyword`,
+  `notKeyword`, under `AND`; `sort` by `receivedAt`, `collapseThreads`,
+  `position`, `limit`, `calculateTotal`; `Email/get` chained with a
+  back-reference in the same request [T]. With `collapseThreads`, `total`
+  counts threads [T].
+- **Search lags behind delivery** [T: the test setup has to wait]: Stalwart
+  indexes a new message for search in the background. Right after an import,
+  filters on `text`, `from`, `to` and `subject` missed it (about 100 ms
+  later they found it), while an unfiltered query and the mailbox, keyword
+  and attachment filters saw it at once.
+- `Email/query` with `inMailbox` of an unknown id answers an empty result, not
+  an error [O]; `search_emails` asks `Mailbox/get` for the id in the same
+  request to return `not_found` [T].
+- An unknown id in `Email/get` comes back in `notFound`, not as an error [T].
+- **`Thread/get` accepts a message id** [O]: asked for a message's id it
+  answers with that message's thread under the id asked for, with nothing in
+  `notFound`. `get_thread` checks the `threadId` of the messages it gets and
+  returns `not_found` otherwise [T].
+- Messages imported with `Email/import` are threaded by `References` /
+  `In-Reply-To` [T]. RFC 8621 has a thread's `emailIds` oldest first;
+  `get_thread` relies on that only to pick the newest 50 of a longer thread
+  and sorts what it returns by time of receipt itself.
+- Bodies: with `fetchTextBodyValues`, a message that has only an HTML part
+  gets that part in `textBody`, and its body value is the **raw HTML**; a
+  `multipart/alternative` message gets its plain part [T]. Stalwart turns HTML
+  into text only for `preview` (at most 256 characters), and that preview
+  includes text hidden with CSS (`display:none`) [T: the preview has no tags;
+  O: the hidden text]. Body values arrive with LF line ends [T].
+  `maxBodyValueBytes` cuts a value and sets `isTruncated`; stalwart-mcp asks
+  for 1,000,000 bytes per part and cuts after converting.
+- Encoded-word headers (subject, display names) arrive decoded [T].
+- Attachments are listed in `attachments` with `name`, `type`, `size` and a
+  `blobId`; stalwart-mcp passes on the first three [T].
+
+### HTML to text
+
+stalwart-mcp converts HTML bodies with `mail-parser` 0.11.9
+(`decoders::html::html_to_text`, the parser Stalwart itself uses). What it does
+[T: unit test in `src/mailtext.rs`]:
+
+- Tags are removed; the content of `<head>`, `<style>`, `<script>`,
+  `<template>` and comments is dropped.
+- **Link targets are dropped**: of `<a href="…">text</a>` only `text` stays.
+- Entities are decoded; `<br>` and `</p>` become line breaks; other white
+  space collapses.
+- **Text hidden with CSS stays.** Nothing detects it; the agent reads what a
+  mail program would not show.
+- A `<` in running text starts a "tag" up to the next `>`; that text is lost
+  [R: the library's source].
+
+### Fixtures for tests
+
+`TestStalwart::import_email` [T]: with the account password, `POST
+/jmap/upload/{accountId}/` (`Content-Type: message/rfc822`) returns a
+`blobId`; `Email/import` with `mailboxIds`, `keywords` and `receivedAt` stores
+it and returns the message's `id`, `threadId` and `blobId`. No SMTP is
+involved. `wait_until_searchable` then polls a text search until the message
+is indexed.
 
 ## Concurrency and rate limits
 
@@ -185,3 +310,6 @@ feature (licence plus setting) and is `null` by default; a deleted item answers
 | Round trip keeps unknown data | Not with `calcard` 0.3.14 re-serialisation; line splicing does. |
 | PUT with attendees | Accepted; nothing sent with the app password; tools refuse such items. |
 | Retention of deleted events | None without Enterprise archiving. |
+| Mail-read app password (email design) | Go: five permissions read mail and nothing else; blob endpoints are not gated. |
+| HTML bodies (email design) | Raw HTML from Stalwart; converted here; link targets lost, hidden text kept. |
+| Search directly after import (email design) | Not immediate: indexed in the background. |

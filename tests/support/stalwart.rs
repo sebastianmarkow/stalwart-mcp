@@ -31,6 +31,23 @@ pub const APP_PASSWORD_PERMISSIONS: &[&str] = &[
     "davCalDelete",
 ];
 
+/// Permissions the app password needs on top for the read-only mail tools.
+pub const MAIL_READ_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "jmapMailboxGet",
+    "jmapEmailGet",
+    "jmapEmailQuery",
+    "jmapThreadGet",
+];
+
+/// A message stored with `import_email`.
+#[derive(Clone, Debug)]
+pub struct Imported {
+    pub id: String,
+    pub thread_id: String,
+    pub blob_id: String,
+}
+
 /// A second account, e.g. as an attendee.
 pub const OTHER_USER_NAME: &str = "bob";
 
@@ -205,6 +222,28 @@ impl TestStalwart {
         headers: &[(&str, &str)],
     ) -> (u16, String, Option<String>) {
         let (user, password) = self.creds(creds);
+        self.raw_as(
+            &user,
+            password,
+            method,
+            path,
+            body.map(str::as_bytes),
+            headers,
+        )
+        .await
+    }
+
+    /// One HTTP request as the account with another password (e.g. a second
+    /// app password created by a test).
+    pub async fn raw_with_password(
+        &self,
+        password: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, Option<String>) {
+        let user = self.user.clone();
         self.raw_as(&user, password, method, path, body, headers)
             .await
     }
@@ -215,7 +254,7 @@ impl TestStalwart {
         password: &str,
         method: &str,
         path: &str,
-        body: Option<&str>,
+        body: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> (u16, String, Option<String>) {
         let url = self.http_base.join(path).unwrap();
@@ -232,7 +271,7 @@ impl TestStalwart {
                 req = req.header(*k, *v);
             }
             if let Some(b) = body {
-                req = req.body(b.to_string());
+                req = req.body(b.to_vec());
             }
             let resp = req.send().await.expect("request to Stalwart");
             let status = resp.status().as_u16();
@@ -272,11 +311,127 @@ impl TestStalwart {
                 password,
                 "POST",
                 "/jmap/",
-                Some(&body.to_string()),
+                Some(body.to_string().as_bytes()),
                 &[("Content-Type", "application/json")],
             )
             .await;
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Id of the account's mailbox with this role (`inbox`, `drafts`, ...).
+    pub async fn mailbox_id(&self, role: &str) -> String {
+        let (status, resp) = self
+            .jmap(
+                Creds::Account,
+                json!({
+                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                    "methodCalls": [["Mailbox/get", {
+                        "accountId": self.account_id,
+                        "properties": ["role"]
+                    }, "0"]]
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "Mailbox/get");
+        resp["methodResponses"][0][1]["list"]
+            .as_array()
+            .and_then(|l| l.iter().find(|m| m["role"] == role))
+            .and_then(|m| m["id"].as_str())
+            .unwrap_or_else(|| panic!("no mailbox with role {role}: {}", redact(&resp)))
+            .to_string()
+    }
+
+    /// Stores a raw message (RFC 5322) in the mailbox with `mailbox_role`,
+    /// with the account password: upload, then `Email/import`. `received_at`
+    /// is RFC 3339 in UTC.
+    pub async fn import_email(
+        &self,
+        raw: &[u8],
+        mailbox_role: &str,
+        keywords: &[&str],
+        received_at: &str,
+    ) -> Imported {
+        let mailbox = self.mailbox_id(mailbox_role).await;
+        let password = self.account_password.clone();
+        let (status, text, _) = self
+            .raw_with_password(
+                &password,
+                "POST",
+                &format!("/jmap/upload/{}/", self.account_id),
+                Some(raw),
+                &[("Content-Type", "message/rfc822")],
+            )
+            .await;
+        assert_eq!(status, 200, "blob upload");
+        let upload: Value = serde_json::from_str(&text).expect("upload response");
+        let blob = upload["blobId"].as_str().expect("blobId of the upload");
+        let keywords: serde_json::Map<String, Value> = keywords
+            .iter()
+            .map(|k| (k.to_string(), Value::Bool(true)))
+            .collect();
+        let (status, resp) = self
+            .jmap(
+                Creds::Account,
+                json!({
+                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                    "methodCalls": [["Email/import", {
+                        "accountId": self.account_id,
+                        "emails": {"m": {
+                            "blobId": blob,
+                            "mailboxIds": {mailbox: true},
+                            "keywords": keywords,
+                            "receivedAt": received_at
+                        }}
+                    }, "0"]]
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "Email/import");
+        let created = &resp["methodResponses"][0][1]["created"]["m"];
+        let field = |name: &str| {
+            created[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("message not imported: {}", redact(&resp)))
+                .to_string()
+        };
+        Imported {
+            id: field("id"),
+            thread_id: field("threadId"),
+            blob_id: field("blobId"),
+        }
+    }
+
+    /// Waits until a search for `text` finds the message `id`. Stalwart
+    /// indexes an imported message for search in the background, so a
+    /// filter on text, sender, recipient or subject can miss it at first.
+    pub async fn wait_until_searchable(&self, text: &str, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, resp) = self
+                .jmap(
+                    Creds::Account,
+                    json!({
+                        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                        "methodCalls": [["Email/query", {
+                            "accountId": self.account_id,
+                            "filter": {"text": text}
+                        }, "0"]]
+                    }),
+                )
+                .await;
+            assert_eq!(status, 200, "Email/query");
+            let found = resp["methodResponses"][0][1]["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|i| i == id));
+            if found {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "message not searchable within 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub async fn session(&self, creds: Creds) -> Value {

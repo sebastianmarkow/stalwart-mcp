@@ -27,18 +27,24 @@ enum Command {
         /// What the key may do: read (read tools only) or write (all tools).
         #[arg(long, value_enum)]
         access: stalwart_mcp::config::Access,
+        /// What the key may do with mail: none or read. Default: none.
+        #[arg(long, value_enum)]
+        mail: Option<stalwart_mcp::config::MailAccess>,
     },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Keygen { name, access } => {
+        Command::Keygen { name, access, mail } => {
             let (key, hex) = stalwart_mcp::keys::generate();
             println!("Key for {name} (shown once; give it to the client):\n\n  {key}\n");
             println!(
                 "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\"\naccess = \"{}\"",
                 access.as_str()
             );
+            if let Some(mail) = mail {
+                println!("mail = \"{}\"", mail.as_str());
+            }
             ExitCode::SUCCESS
         }
         Command::Serve { config } => serve(config),

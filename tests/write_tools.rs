@@ -361,7 +361,7 @@ async fn every_tool_has_title_and_hints() {
             .annotations
             .unwrap_or_else(|| panic!("{} has no annotations", t.name));
         assert!(
-            a.read_only_hint.is_some() && a.open_world_hint == Some(false),
+            a.read_only_hint.is_some() && a.open_world_hint.is_some(),
             "{}",
             t.name
         );

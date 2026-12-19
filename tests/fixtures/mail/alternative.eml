@@ -1,0 +1,19 @@
+From: Erin Both <erin@example.net>
+To: Alice Example <alice@example.com>
+Subject: Two versions
+Date: Mon, 02 Nov 2026 13:00:00 +0000
+Message-ID: <alternative-1@example.net>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt-boundary-1"
+
+--alt-boundary-1
+Content-Type: text/plain; charset=utf-8
+
+This is the plainside of the tangerine message.
+
+--alt-boundary-1
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>This is the <b>htmlside</b> of the tangerine message.</p></body></html>
+
+--alt-boundary-1--

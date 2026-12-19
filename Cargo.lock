@@ -1852,6 +1852,7 @@ dependencies = [
  "clap",
  "futures",
  "libc",
+ "mail-parser",
  "quick-xml",
  "rand",
  "reqwest",

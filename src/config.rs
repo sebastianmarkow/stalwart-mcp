@@ -64,11 +64,35 @@ impl Access {
     }
 }
 
+/// What a client's key may do with mail. Ordered: a higher level includes
+/// the lower ones.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MailAccess {
+    /// No mail tools.
+    #[default]
+    None,
+    /// The read-only mail tools.
+    Read,
+}
+
+impl MailAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MailAccess::None => "none",
+            MailAccess::Read => "read",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyConfig {
     pub name: String,
     pub sha256: [u8; 32],
     pub access: Access,
+    pub mail: MailAccess,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +143,8 @@ struct RawKey {
     name: String,
     sha256: String,
     access: Access,
+    #[serde(default)]
+    mail: MailAccess,
 }
 
 fn invalid(msg: impl Into<String>) -> ConfigError {
@@ -195,6 +221,7 @@ impl Config {
                 name: k.name,
                 sha256,
                 access: k.access,
+                mail: k.mail,
             });
         }
 
@@ -393,5 +420,47 @@ mod tests {
         assert_eq!(cfg.keys[1].access, Access::Write);
         let bad = format!("[[keys]]\nname = \"x\"\nsha256 = \"{HASH}\"\naccess = \"admin\"\n");
         assert!(load(&base("https://mail.example.com", "", &bad, "UTC")).is_err());
+    }
+
+    fn key_with(extra: &str) -> String {
+        format!("[[keys]]\nname = \"m\"\nsha256 = \"{HASH}\"\naccess = \"read\"\n{extra}\n")
+    }
+
+    #[test]
+    fn mail_defaults_to_none() {
+        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        assert_eq!(cfg.keys[0].mail, MailAccess::None);
+    }
+
+    #[test]
+    fn parses_mail_read() {
+        let cfg = load(&base(
+            "https://mail.example.com",
+            "",
+            &key_with("mail = \"read\""),
+            "UTC",
+        ))
+        .unwrap();
+        assert_eq!(cfg.keys[0].mail, MailAccess::Read);
+        let none = load(&base(
+            "https://mail.example.com",
+            "",
+            &key_with("mail = \"none\""),
+            "UTC",
+        ))
+        .unwrap();
+        assert_eq!(none.keys[0].mail, MailAccess::None);
+        assert!(MailAccess::None < MailAccess::Read);
+    }
+
+    #[test]
+    fn rejects_unknown_mail_level() {
+        for level in ["send", "write", "Read", ""] {
+            let keys = key_with(&format!("mail = \"{level}\""));
+            assert!(
+                load(&base("https://mail.example.com", "", &keys, "UTC")).is_err(),
+                "{level:?}"
+            );
+        }
     }
 }
