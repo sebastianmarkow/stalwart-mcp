@@ -325,22 +325,45 @@ what the agent reads, and such text cannot be written into a draft.
 ### Where a message comes from
 
 `get_email` and `get_thread` give each message `provenance`: `trusted` is
-always false; `mailbox_role`; and `sender_authentication` (SPF, DKIM, DMARC).
+always false; `mailbox_role`; and `sender_authentication`.
 
+- **Opt-in** [T]: without `mail.authserv_id` it is null. There is no
+  default: the host of `stalwart.url` is a name an attacker can find out.
 - The values come only from the **topmost** `Authentication-Results` header,
-  and only when its authserv-id is the configured `mail.authserv_id` (default:
-  the host of `stalwart.url`) [T]. Every other such header arrived with the
-  message and can be forged (RFC 8601).
-- **Not verified:** what Stalwart does on SMTP delivery. The read tests
-  import messages, and mail delivered locally after a JMAP submission got no
-  `Authentication-Results` header at all [O]; neither shows that Stalwart
-  adds such a header with its host name on receipt from outside, puts it on top, or removes incoming headers that claim its
-  name. If it adds none for some message and leaves a forged one in place,
-  that forged header is topmost and is believed. Check against real delivery
-  before relying on `sender_authentication`, and set `mail.authserv_id` to
-  the name seen there.
-- A `pass` says which domain sent the message. It says nothing about whether
-  the content is safe to act on.
+  and only when its authserv-id is the configured one [T]. Every other such
+  header arrived with the message and can be forged (RFC 8601).
+- **Null for a message without any `Received` header** [T]: it did not come
+  in over SMTP from outside.
+- **It can still be forged** [R]: an account on the same server submitted a
+  message (port 465, authenticated) carrying an `Authentication-Results`
+  header with the server's authserv-id; Stalwart added neither its own
+  header nor a `Received` one, and the forged results were shown. The
+  `Received` rule above covers exactly that case; a forger who adds a
+  `Received` line of their own passes it. `Email/import`, IMAP `APPEND` and
+  migrated archives keep whatever headers the message has, too. So on a
+  server with other local accounts, or with imported mail, treat
+  `sender_authentication` as forgeable. A trusted Sieve script that removes
+  `Authentication-Results` on authenticated sessions (`deleteheader`) closes
+  the local-submission path; stalwart-mcp does not install one.
+- What is reported [T]:
+  - `dmarc`: `result` and `from_domain` (`header.from`). Only a DMARC pass
+    says the From domain is authentic. Stated twice in one header, it is
+    not believed.
+  - `spf`: the statement with `smtp.mailfrom`, with its `domain`. Stalwart
+    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…` [R]; the HELO
+    statement is used only when there is no envelope sender (`identity`
+    says which). An SPF pass is for that domain, which an attacker chooses.
+  - `dkim`: up to ten signatures, each `result` with the signing `domain`
+    (`header.d`). A pass for a domain other than the From domain says
+    nothing about the From address.
+- **Not verified here:** what Stalwart writes on delivery from outside. The
+  test container opens no SMTP listener; the parser is tested on headers in
+  the form the review recorded. Whether text from the SMTP dialogue (the
+  HELO name) can put a second statement into Stalwart's own header is not
+  tested; a second `dmarc` or `smtp.mailfrom` statement makes that method
+  null. Mail delivered locally after a JMAP submission got no
+  `Authentication-Results` header [O].
+- No result says anything about whether the content is safe to act on.
 
 ### App passwords for writing and sending
 

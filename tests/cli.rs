@@ -111,7 +111,7 @@ fn example_config_mail_table_loads_when_uncommented() {
     std::fs::write(dir.path().join("stalwart-app-password"), "x").unwrap();
     std::fs::write(dir.path().join("config.toml"), uncommented.join("\n")).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
-    assert_eq!(cfg.mail.authserv_id, "mail.example.com");
+    assert_eq!(cfg.mail.authserv_id.as_deref(), Some("mail.example.com"));
     assert_eq!(cfg.mail.send_limit_per_day, 20);
     assert_eq!(
         cfg.mail.send_allowed_recipients.as_ref().map(Vec::len),

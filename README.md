@@ -197,9 +197,19 @@ is what each key can do:
 - Do not give an agent that reads mail web browsing or web fetch tools in the
   same chat: a fetched URL can carry your data out.
 - Keep `send_allowed_recipients` short; avoid `"*"`.
-- `provenance.sender_authentication` (SPF, DKIM, DMARC) is read only from the
-  `Authentication-Results` header your own Stalwart wrote. It is a hint about
-  the sender, not about whether the content is safe.
+- `provenance.sender_authentication` (SPF, DKIM, DMARC) is off until you set
+  `mail.authserv_id` to the name your Stalwart signs its
+  `Authentication-Results` headers with. It is then read from the topmost
+  such header of a message that has a `Received` header. Only
+  `dmarc.result: "pass"` says the From domain is authentic; an SPF or DKIM
+  pass is for the domain named next to it, which can be the attacker's own.
+  **It can be forged** on a server with other local accounts (a local user
+  can submit a message carrying such a header; Stalwart adds none of its own
+  to local submissions) and for imported mail (imports keep their headers).
+  A trusted Sieve script that removes `Authentication-Results` on
+  authenticated sessions (`deleteheader`) closes the first; stalwart-mcp
+  does not set that up. It is a hint about the sender, never about whether
+  the content is safe.
 
 ## Operations
 

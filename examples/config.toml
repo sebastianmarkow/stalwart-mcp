@@ -36,10 +36,13 @@ password_file = "stalwart-app-password"
 # password_expires = "2027-06-30"
 
 # Mail tools report what Stalwart found when it received a message (SPF, DKIM,
-# DMARC) only from Authentication-Results headers that carry Stalwart's own
-# name; headers with any other name arrive with the mail and can be forged.
-# The name defaults to the host of stalwart.url. Set it when Stalwart's host
-# name (what it writes into that header) differs.
+# DMARC) only when authserv_id is set, and only from Authentication-Results
+# headers that carry this name; headers with any other name arrive with the
+# mail and can be forged. Set it to the name your Stalwart writes into that
+# header (look at a message received from outside). Without it, nothing is
+# reported. Before you set it, read "Where a message comes from" in
+# docs/stalwart-notes.md: with other local accounts on the server, or with
+# imported mail, such a header can be forged.
 #
 # send_draft sends nothing until send_allowed_recipients is set: exact
 # addresses, "*@domain" (that domain, not its subdomains), or "*" for anyone,

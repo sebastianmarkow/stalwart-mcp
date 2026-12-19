@@ -2,6 +2,8 @@ Authentication-Results: mx.example.com; spf=pass smtp.mailfrom=example.net;
  dkim=pass header.d=example.net header.s=sel1; dmarc=fail header.from=example.net
 Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=pass
 Authentication-Results: other.example.org; spf=softfail; dkim=none; dmarc=pass
+Received: from mx.example.net (mx.example.net [192.0.2.1])
+ by mx.example.com; Mon, 02 Nov 2026 18:00:01 +0000
 From: Henry Checked <henry@example.net>
 To: Alice Example <alice@example.com>
 Subject: Checked sender

@@ -122,9 +122,14 @@ pub fn specs() -> Vec<ToolSpec> {
                  recipients (each list shows at most 50; recipient_totals counts all of to, \
                  cc and bcc, and recipients_truncated is true when a list was cut), subject, dates, unread and flagged, \
                  provenance (always untrusted; the role of its mailbox; and \
-                 sender_authentication: what the account's own mail server found for SPF, \
-                 DKIM and DMARC when it received the message, or null when it made no \
-                 statement; a pass says who sent the message, not that its content is \
+                 sender_authentication: what the account's own mail server found when it \
+                 received the message, or null when nothing can be said (not set up on this \
+                 server, or the message did not come in from outside). In it, dmarc has the \
+                 result and the From domain it was checked for: only dmarc result \"pass\" \
+                 says the From domain is authentic. spf has the result for the envelope \
+                 sender's domain and dkim lists each signature's result with the domain that \
+                 signed; those domains need not be the From domain, so an spf or dkim pass \
+                 alone does not say who wrote the message. No pass says the content is \
                  safe), \
                  the body as plain text, and the name, type and size of each attachment \
                  (attachment content cannot be read). body_source says where the text comes \
@@ -270,15 +275,15 @@ pub(crate) struct SearchArgs {
 #[derive(Default)]
 pub(crate) struct Mailboxes {
     roles: crate::jmap::MailboxRoles,
-    authserv_id: String,
+    authserv_id: Option<String>,
 }
 
 impl Mailboxes {
     #[cfg(test)]
-    fn new(roles: Vec<(String, Option<String>)>, authserv_id: &str) -> Mailboxes {
+    fn new(roles: Vec<(String, Option<String>)>, authserv_id: Option<&str>) -> Mailboxes {
         Mailboxes {
             roles: std::sync::Arc::new(roles),
-            authserv_id: authserv_id.to_string(),
+            authserv_id: authserv_id.map(str::to_string),
         }
     }
 
@@ -647,16 +652,92 @@ const AUTH_RESULT_WORDS: [&str; 8] = [
     "policy",
 ];
 
-/// What the account's own server found when it received the message:
-/// `{"spf", "dkim", "dmarc"}`, each a result word or null; null when the
-/// server made no statement.
+/// The property that holds a `Received` header of a message, if it has
+/// any: mail that came in over SMTP has one from the receiving server.
+const RECEIVED: &str = "header:Received:asRaw";
+
+/// DKIM signatures reported per message.
+const DKIM_MAX: usize = 10;
+
+/// A domain from an authentication result as it is passed on: lower case,
+/// of the characters host names have; anything else is no domain.
+fn result_domain(value: &str) -> Option<String> {
+    let domain = value.rsplit('@').next().unwrap_or_default();
+    let ok = (1..=255).contains(&domain.len())
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    ok.then(|| domain.to_ascii_lowercase())
+}
+
+/// One statement of an `Authentication-Results` header (comments and
+/// quoted strings already removed): `method=result ptype.property=value ...`.
+struct Statement<'a> {
+    method: &'a str,
+    result: Option<&'static str>,
+    properties: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Statement<'a> {
+    fn read(segment: &'a str) -> Option<Statement<'a>> {
+        let (method, rest) = segment.split_once('=')?;
+        let method = method.trim().split('/').next().unwrap_or_default();
+        let mut words = rest.split_whitespace();
+        let word = words.next().unwrap_or_default().to_ascii_lowercase();
+        Some(Statement {
+            method,
+            result: AUTH_RESULT_WORDS.iter().find(|w| **w == word).copied(),
+            properties: words.filter_map(|w| w.split_once('=')).collect(),
+        })
+    }
+
+    fn is(&self, method: &str) -> bool {
+        self.method.eq_ignore_ascii_case(method)
+    }
+
+    /// The value of `ptype.property`, if the statement has it.
+    fn property(&self, name: &str) -> Option<&'a str> {
+        self.properties
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    }
+}
+
+/// What the account's own server found when it received the message, or
+/// null when nothing can be said:
+///
+/// - `dmarc`: its result and the From domain it was checked for. Only a
+///   DMARC pass says the From domain is authentic.
+/// - `spf`: the result for the envelope sender (`smtp.mailfrom`) with its
+///   domain; for the HELO name only when the envelope sender is empty.
+///   That domain need not be the From domain.
+/// - `dkim`: each signature's result with the domain that signed
+///   (`header.d`), which need not be the From domain either.
+///
+/// Null unless a name is configured (`mail.authserv_id`): the server
+/// cannot know by itself what name Stalwart signs its results with, and a
+/// guessed one could be met by a forged header. Null too for a message
+/// without any `Received` header: it did not come in over SMTP (a local
+/// submission, an import), so no server checked it and its headers are its
+/// author's.
 ///
 /// Only the topmost `Authentication-Results` header is read, and only when
-/// its authserv-id is `authserv_id`: the receiving server adds its header on
-/// top, and every other one, whatever name it claims, arrived with the
-/// message and can be forged (RFC 8601, section 7.1).
-fn sender_authentication(headers: &Value, authserv_id: &str) -> Value {
-    let Some(first) = headers
+/// its authserv-id is the configured one: the receiving server adds its
+/// header on top, and every other one, whatever name it claims, arrived
+/// with the message and can be forged (RFC 8601, section 7.1). A method
+/// that has to be unique and is stated twice is not believed.
+fn sender_authentication(email: &Value, authserv_id: Option<&str>) -> Value {
+    let Some(authserv_id) = authserv_id.filter(|id| !id.is_empty()) else {
+        return Value::Null;
+    };
+    if !email[RECEIVED]
+        .as_str()
+        .is_some_and(|r| !r.trim().is_empty())
+    {
+        return Value::Null;
+    }
+    let Some(first) = email[AUTH_RESULTS]
         .as_array()
         .and_then(|h| h.first())
         .and_then(Value::as_str)
@@ -686,10 +767,9 @@ fn sender_authentication(headers: &Value, authserv_id: &str) -> Value {
     }
     let mut segments = plain.split(';');
     let mut id = segments.next().unwrap_or_default().split_whitespace();
-    let ours = !authserv_id.is_empty()
-        && id
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(authserv_id))
+    let ours = id
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(authserv_id))
         && id
             .next()
             .is_none_or(|version| version.bytes().all(|b| b.is_ascii_digit()))
@@ -697,36 +777,52 @@ fn sender_authentication(headers: &Value, authserv_id: &str) -> Value {
     if !ours {
         return Value::Null;
     }
-    let (mut spf, mut dkim, mut dmarc) = (None, None, None);
-    for segment in segments {
-        let Some((method, rest)) = segment.split_once('=') else {
-            continue;
-        };
-        let method = method.trim().split('/').next().unwrap_or_default();
-        let word: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let result = AUTH_RESULT_WORDS.iter().find(|w| **w == word).copied();
-        let slot = if method.eq_ignore_ascii_case("spf") {
-            &mut spf
-        } else if method.eq_ignore_ascii_case("dkim") {
-            &mut dkim
-        } else if method.eq_ignore_ascii_case("dmarc") {
-            &mut dmarc
-        } else {
-            continue;
-        };
-        // The first statement counts; of several signatures, one that
-        // passes is enough.
-        let passes = method.eq_ignore_ascii_case("dkim") && result == Some("pass");
-        if slot.is_none() || passes {
-            *slot = Some(result);
-        }
-    }
-    json!({"spf": spf.flatten(), "dkim": dkim.flatten(), "dmarc": dmarc.flatten()})
+    let statements: Vec<Statement> = segments.filter_map(Statement::read).collect();
+    let of = |method: &'static str| statements.iter().filter(move |s| s.is(method));
+
+    // DMARC: stated once, or not believed.
+    let dmarc = match of("dmarc").collect::<Vec<_>>().as_slice() {
+        [only] => json!({
+            "result": only.result,
+            "from_domain": only.property("header.from").and_then(result_domain),
+        }),
+        _ => json!({"result": null, "from_domain": null}),
+    };
+
+    // SPF: the envelope sender's statement; the HELO name's only when there
+    // is no envelope sender (a bounce).
+    let sender = |s: &&Statement| {
+        s.property("smtp.mailfrom")
+            .is_some_and(|v| !v.is_empty() && v != "<>")
+    };
+    let for_sender: Vec<&Statement> = of("spf").filter(sender).collect();
+    let for_helo: Vec<&Statement> = of("spf")
+        .filter(|s| s.property("smtp.helo").is_some() && !sender(s))
+        .collect();
+    let spf = match (for_sender.as_slice(), for_helo.as_slice()) {
+        ([only], _) => json!({
+            "result": only.result,
+            "domain": only.property("smtp.mailfrom").and_then(result_domain),
+            "identity": "mailfrom",
+        }),
+        ([], [only]) => json!({
+            "result": only.result,
+            "domain": only.property("smtp.helo").and_then(result_domain),
+            "identity": "helo",
+        }),
+        _ => json!({"result": null, "domain": null, "identity": null}),
+    };
+
+    let dkim: Vec<Value> = of("dkim")
+        .take(DKIM_MAX)
+        .map(|s| {
+            json!({
+                "result": s.result,
+                "domain": s.property("header.d").and_then(result_domain),
+            })
+        })
+        .collect();
+    json!({"dmarc": dmarc, "spf": spf, "dkim": dkim})
 }
 
 /// Arguments of the `Email/get` that reads whole messages; `ids_key` is
@@ -738,7 +834,7 @@ pub(super) fn email_get(ids_key: &str, ids: Value, max_body_value_bytes: u32) ->
         "properties": [
             "id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "from", "to",
             "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "size", "textBody",
-            "bodyValues", "attachments", AUTH_RESULTS
+            "bodyValues", "attachments", AUTH_RESULTS, RECEIVED
         ],
         "bodyProperties": ["partId", "type", "name", "size"],
         "fetchTextBodyValues": true,
@@ -855,7 +951,7 @@ fn email_headers(
             "source": "email",
             "trusted": false,
             "mailbox_role": boxes.role_of(e),
-            "sender_authentication": sender_authentication(&e[AUTH_RESULTS], &boxes.authserv_id),
+            "sender_authentication": sender_authentication(e, boxes.authserv_id.as_deref()),
         },
         "id": e["id"],
         "thread_id": e["threadId"],
@@ -1206,63 +1302,148 @@ mod tests {
 
     const OURS: &str = "mx.example.com";
 
+    /// What is reported for a message with these `Authentication-Results`
+    /// headers that came in over SMTP (it has a `Received` header).
     fn auth(headers: Value) -> Value {
-        sender_authentication(&headers, OURS)
+        let e = json!({AUTH_RESULTS: headers, RECEIVED: " from mx.example.net by mx.example.com"});
+        sender_authentication(&e, Some(OURS))
+    }
+
+    fn nothing() -> Value {
+        json!({
+            "dmarc": {"result": null, "from_domain": null},
+            "spf": {"result": null, "domain": null, "identity": null},
+            "dkim": []
+        })
     }
 
     #[test]
     fn sender_authentication_is_read_from_our_own_server() {
-        let ours = " mx.example.com; spf=pass smtp.mailfrom=example.net;\r\n dkim=pass \
-                    header.d=example.net; dmarc=fail header.from=example.net";
+        let ours = " mx.example.com; spf=pass smtp.mailfrom=bounce@Example.NET;\r\n dkim=pass \
+                    header.d=example.net header.s=sel1; dmarc=fail header.from=example.net";
         assert_eq!(
             auth(json!([ours])),
-            json!({"spf": "pass", "dkim": "pass", "dmarc": "fail"})
+            json!({
+                "dmarc": {"result": "fail", "from_domain": "example.net"},
+                "spf": {"result": "pass", "domain": "example.net", "identity": "mailfrom"},
+                "dkim": [{"result": "pass", "domain": "example.net"}]
+            })
         );
         // Name in another case, a version, comments, other methods.
+        let out = auth(json!([
+            "MX.Example.COM 1; arc=none; spf=softfail (domain; of x=y) smtp.mailfrom=a.example.org; \
+             dkim=fail reason=\"bad; dmarc=pass\"; iprev=pass"
+        ]));
         assert_eq!(
-            auth(json!([
-                "MX.Example.COM 1; arc=none; spf=softfail (domain; of x=y) smtp.mailfrom=a; \
-                 dkim=fail reason=\"bad; dmarc=pass\"; iprev=pass"
-            ])),
-            json!({"spf": "softfail", "dkim": "fail", "dmarc": null})
-        );
-        // Several signatures: one that passes is enough.
-        assert_eq!(
-            auth(json!([
-                "mx.example.com; dkim=fail header.d=a; dkim=pass header.d=b"
-            ])),
-            json!({"spf": null, "dkim": "pass", "dmarc": null})
+            out,
+            json!({
+                "dmarc": {"result": null, "from_domain": null},
+                "spf": {"result": "softfail", "domain": "a.example.org", "identity": "mailfrom"},
+                "dkim": [{"result": "fail", "domain": null}]
+            })
         );
         // Nothing checked, and results outside the standard's vocabulary.
+        assert_eq!(auth(json!(["mx.example.com; none"])), nothing());
+        let odd = auth(json!([
+            "mx.example.com; spf=PASS smtp.mailfrom=example.net; dkim=trustme header.d=example.net; dmarc=pass!"
+        ]));
+        assert_eq!(odd["spf"]["result"], "pass");
         assert_eq!(
-            auth(json!(["mx.example.com; none"])),
-            json!({"spf": null, "dkim": null, "dmarc": null})
+            odd["dkim"],
+            json!([{"result": null, "domain": "example.net"}])
+        );
+        assert_eq!(odd["dmarc"]["result"], Value::Null);
+    }
+
+    /// Sec2 4: Stalwart states SPF for the HELO name first and for the
+    /// envelope sender second. The sender's is the one that counts.
+    #[test]
+    fn spf_is_the_envelope_senders_not_the_helo_names() {
+        let out = auth(json!([
+            "mx.example.com; dkim=none; spf=pass smtp.helo=mx.attacker.example.org; \
+             spf=fail smtp.mailfrom=ceo@bank.example.net; dmarc=fail header.from=bank.example.net"
+        ]));
+        assert_eq!(
+            out["spf"],
+            json!({"result": "fail", "domain": "bank.example.net", "identity": "mailfrom"})
+        );
+        // A bounce has no envelope sender: then, and only then, the HELO name.
+        for empty in ["", "smtp.mailfrom=", "smtp.mailfrom=<>"] {
+            let header =
+                format!("mx.example.com; spf=pass smtp.helo=mx.example.org; spf=none {empty}");
+            assert_eq!(
+                auth(json!([header]))["spf"],
+                json!({"result": "pass", "domain": "mx.example.org", "identity": "helo"}),
+                "{empty:?}"
+            );
+        }
+        // Two statements for the envelope sender: no telling which is real.
+        let twice = auth(json!([
+            "mx.example.com; spf=pass smtp.mailfrom=a.example.org; spf=fail smtp.mailfrom=a.example.org"
+        ]));
+        assert_eq!(twice["spf"], nothing()["spf"]);
+    }
+
+    /// Sec2 4: every signature with its domain; a pass for some other
+    /// domain says nothing about the From address.
+    #[test]
+    fn dkim_lists_each_signature_with_its_domain() {
+        let out = auth(json!([
+            "mx.example.com; dkim=fail header.d=bank.example.net; \
+             dkim=pass header.d=Attacker.Example.ORG header.s=x; dmarc=fail header.from=bank.example.net"
+        ]));
+        assert_eq!(
+            out["dkim"],
+            json!([
+                {"result": "fail", "domain": "bank.example.net"},
+                {"result": "pass", "domain": "attacker.example.org"}
+            ])
         );
         assert_eq!(
-            auth(json!([
-                "mx.example.com; spf=PASS; dkim=trustme; dmarc=pass!"
-            ])),
-            json!({"spf": "pass", "dkim": null, "dmarc": null})
+            out["dmarc"],
+            json!({"result": "fail", "from_domain": "bank.example.net"})
         );
+        // Many signatures: the first ten. Odd domains are not passed on.
+        let many: String = (0..30)
+            .map(|i| format!("; dkim=pass header.d=d{i}.example.org"))
+            .collect();
+        let out = auth(json!([format!("mx.example.com{many}")]));
+        assert_eq!(out["dkim"].as_array().map(Vec::len), Some(10));
+        let odd = auth(json!([
+            "mx.example.com; dkim=pass header.d=<script>; dkim=pass header.d=a/b; dkim=pass header.d="
+        ]));
+        for d in odd["dkim"].as_array().unwrap() {
+            assert_eq!(d["domain"], Value::Null, "{odd}");
+        }
+    }
+
+    /// Two DMARC statements in one header cannot both be the server's
+    /// (text it copies from the SMTP dialogue could hold one): neither counts.
+    #[test]
+    fn dmarc_stated_twice_is_not_believed() {
+        let out = auth(json!([
+            "mx.example.com; spf=pass smtp.helo=x.example.org; dmarc=pass header.from=bank.example.net; \
+             dmarc=fail header.from=bank.example.net"
+        ]));
+        assert_eq!(out["dmarc"], nothing()["dmarc"]);
     }
 
     #[test]
     fn foreign_or_forged_authentication_results_are_ignored() {
         let forged = "mx.attacker.example.net; spf=pass; dkim=pass; dmarc=pass";
-        let ours = "mx.example.com; spf=fail; dkim=fail; dmarc=fail";
+        let ours = "mx.example.com; spf=fail smtp.mailfrom=example.net; dkim=fail; dmarc=fail";
         assert_eq!(auth(json!([forged])), Value::Null);
         assert_eq!(auth(json!([])), Value::Null);
         assert_eq!(auth(Value::Null), Value::Null);
         // Our server adds its header on top; one that claims our name further
         // down arrived with the message.
         assert_eq!(auth(json!([forged, ours])), Value::Null);
-        assert_eq!(
-            auth(json!([
-                ours,
-                "mx.example.com; spf=pass; dkim=pass; dmarc=pass"
-            ])),
-            json!({"spf": "fail", "dkim": "fail", "dmarc": "fail"})
-        );
+        let top = auth(json!([
+            ours,
+            "mx.example.com; spf=pass; dkim=pass; dmarc=pass"
+        ]));
+        assert_eq!(top["dmarc"]["result"], "fail");
+        assert_eq!(top["spf"]["result"], "fail");
         // Look-alikes of our name.
         for id in [
             "mx.example.com.attacker.example.net",
@@ -1275,11 +1456,32 @@ mod tests {
             let header = format!("{id}; spf=pass; dkim=pass; dmarc=pass");
             assert_eq!(auth(json!([header])), Value::Null, "{id:?}");
         }
-        // No configured name matches nothing.
+    }
+
+    /// Sec2 3: the statement is opt-in, and only for mail that came in over
+    /// SMTP. A message without any `Received` header was put into the
+    /// mailbox another way (a local submission, an import), with whatever
+    /// headers its author chose.
+    #[test]
+    fn sender_authentication_needs_a_configured_name_and_a_received_header() {
+        let header = json!([
+            "mx.example.com; spf=pass smtp.mailfrom=example.net; dmarc=pass header.from=example.net"
+        ]);
+        let received = json!({AUTH_RESULTS: header, RECEIVED: " from a by b"});
         assert_eq!(
-            sender_authentication(&json!(["; spf=pass"]), ""),
-            Value::Null
+            sender_authentication(&received, Some(OURS))["dmarc"]["result"],
+            "pass"
         );
+        // No name configured: nothing is believed, whatever the header says.
+        assert_eq!(sender_authentication(&received, None), Value::Null);
+        assert_eq!(sender_authentication(&received, Some("")), Value::Null);
+        // No Received header at all.
+        for missing in [Value::Null, json!(""), json!("  ")] {
+            let e = json!({AUTH_RESULTS: header, RECEIVED: missing});
+            assert_eq!(sender_authentication(&e, Some(OURS)), Value::Null);
+        }
+        let absent = json!({AUTH_RESULTS: header});
+        assert_eq!(sender_authentication(&absent, Some(OURS)), Value::Null);
     }
 
     #[test]
@@ -1290,19 +1492,25 @@ mod tests {
                 ("j".to_string(), Some("junk".to_string())),
                 ("u".to_string(), None),
             ],
-            OURS,
+            Some(OURS),
         );
         let render = |e: &Value| email_within(e, 10, usize::MAX, 0, &boxes);
         let mut e = jmap_email("x");
-        e["header:Authentication-Results:asRaw:all"] =
-            json!([" mx.example.com; spf=pass; dkim=none; dmarc=pass"]);
+        e["header:Authentication-Results:asRaw:all"] = json!([
+            " mx.example.com; spf=pass smtp.mailfrom=example.net; dkim=none; dmarc=pass header.from=example.net"
+        ]);
+        e[RECEIVED] = json!(" from mx.example.net by mx.example.com");
         assert_eq!(
             render(&e)["provenance"],
             json!({
                 "source": "email",
                 "trusted": false,
                 "mailbox_role": "inbox",
-                "sender_authentication": {"spf": "pass", "dkim": "none", "dmarc": "pass"}
+                "sender_authentication": {
+                    "dmarc": {"result": "pass", "from_domain": "example.net"},
+                    "spf": {"result": "pass", "domain": "example.net", "identity": "mailfrom"},
+                    "dkim": [{"result": "none", "domain": null}]
+                }
             })
         );
         // It comes before what the message says about itself.
@@ -1330,7 +1538,7 @@ mod tests {
                 ("j".to_string(), Some("junk".to_string())),
                 ("u".to_string(), None),
             ],
-            OURS,
+            Some(OURS),
         );
         assert_eq!(boxes.junk_ids(), ["j"]);
         let mut e = jmap_email("x");

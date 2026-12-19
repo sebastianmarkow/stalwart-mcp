@@ -126,8 +126,9 @@ pub struct Config {
 pub struct MailConfig {
     /// The name Stalwart puts into the `Authentication-Results` headers it
     /// adds (its authserv-id, RFC 8601). Only headers with this name are
-    /// believed. Default: the host of `stalwart.url`.
-    pub authserv_id: String,
+    /// believed. `None`: not configured, and the mail tools report no
+    /// sender authentication at all.
+    pub authserv_id: Option<String>,
     /// Who `send_draft` may send to. `None`: not configured, nothing is
     /// sent.
     pub send_allowed_recipients: Option<Vec<AllowedRecipient>>,
@@ -428,9 +429,11 @@ impl Config {
                          Authentication-Results headers",
                     ));
                 }
-                id
+                Some(id)
             }
-            None => url.host_str().unwrap_or_default().to_string(),
+            // No guess: a default (the host of the URL, say) is a name an
+            // attacker can find out and write into a header of their own.
+            None => None,
         };
 
         let send_allowed_recipients = raw
@@ -657,8 +660,9 @@ mod tests {
         assert!(cfg.allowed_hosts.iter().any(|a| a == "mcp.example.com"));
         assert!(cfg.allowed_hosts.iter().any(|a| a == "localhost"));
     }
+    /// Sec2 3: no default. A guessed name could be met by a forged header.
     #[test]
-    fn authserv_id_defaults_to_the_stalwart_host() {
+    fn authserv_id_has_no_default() {
         let cfg = load(&base(
             "https://mail.example.com:8443/x",
             "",
@@ -666,7 +670,7 @@ mod tests {
             "UTC",
         ))
         .unwrap();
-        assert_eq!(cfg.mail.authserv_id, "mail.example.com");
+        assert_eq!(cfg.mail.authserv_id, None);
     }
 
     #[test]
@@ -675,7 +679,10 @@ mod tests {
             "mail.authserv_id = \"MX.example.com\"\n{}",
             base("https://mail.example.com", "", &key("c"), "UTC")
         );
-        assert_eq!(load(&toml).unwrap().mail.authserv_id, "MX.example.com");
+        assert_eq!(
+            load(&toml).unwrap().mail.authserv_id.as_deref(),
+            Some("MX.example.com")
+        );
         for bad in ["", "two words", "a;b", "a\\nb"] {
             let toml = format!(
                 "mail.authserv_id = \"{bad}\"\n{}",
