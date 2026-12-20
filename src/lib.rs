@@ -10,6 +10,7 @@ pub mod keys;
 pub mod mailtext;
 pub mod mcp;
 pub mod text;
+pub mod time;
 pub mod tools;
 mod unicode_tables;
 mod upstream;

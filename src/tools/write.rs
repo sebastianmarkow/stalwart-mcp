@@ -386,7 +386,7 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     let raw = args.clone();
     let a: CreateEventArgs = parse(args)?;
     let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
-    let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let key = create_key(
         "event",
         &collection.href,
@@ -414,7 +414,7 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
     let raw = args.clone();
     let a: CreateTaskArgs = parse(args)?;
     let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
-    let tz = ical::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let key = create_key("task", &collection.href, a.idempotency_key.as_deref(), &raw);
     let input = TaskInput {
         summary: Some(a.summary),
@@ -498,7 +498,7 @@ async fn change(
 pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateEventArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
-    let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
+    let tz = crate::time::parse_tz(a.time_zone.as_deref(), default_tz)?;
     let input = EventInput {
         summary: a.summary,
         start: a.start,
@@ -521,7 +521,7 @@ pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
 pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateTaskArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
-    let tz = ical::parse_tz(a.time_zone.as_deref(), default_tz)?;
+    let tz = crate::time::parse_tz(a.time_zone.as_deref(), default_tz)?;
     let input = TaskInput {
         summary: a.summary,
         due: a.due,

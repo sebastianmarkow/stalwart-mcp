@@ -156,9 +156,24 @@ pub fn is_address(address: &str) -> bool {
         && !has_invisible(address)
 }
 
+/// First `max` characters, with an ellipsis when cut.
+pub fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_adds_ellipsis_only_when_needed() {
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abcd", 3), "abc…");
+        assert_eq!(cut("äöüß", 2), "äö…");
+    }
 
     #[test]
     fn invisible_characters_are_removed() {

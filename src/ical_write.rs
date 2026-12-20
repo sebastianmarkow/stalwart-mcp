@@ -60,7 +60,7 @@ fn parse_when(s: &str, tz: chrono_tz::Tz) -> Result<When, ToolError> {
         }
         return Ok(When::Date(d));
     }
-    let instant = ical::parse_bound(s, tz)?;
+    let instant = crate::time::parse_bound(s, tz)?;
     Ok(When::Local(instant.with_timezone(&tz).naive_local()))
 }
 
@@ -216,7 +216,7 @@ pub fn new_event(
     now: DateTime<Utc>,
 ) -> Result<(String, String), ToolError> {
     let summary = required_summary(&input.summary)?;
-    let tz = ical::parse_tz(input.time_zone.as_deref(), default_tz)?;
+    let tz = crate::time::parse_tz(input.time_zone.as_deref(), default_tz)?;
     checked_alarms(&input.alarms)?;
     checked_duration(input.duration_minutes)?;
     let start = parse_when(
@@ -292,7 +292,7 @@ pub fn new_task(
     now: DateTime<Utc>,
 ) -> Result<(String, String), ToolError> {
     let summary = required_summary(&input.summary)?;
-    let tz = ical::parse_tz(input.time_zone.as_deref(), default_tz)?;
+    let tz = crate::time::parse_tz(input.time_zone.as_deref(), default_tz)?;
     let uid = new_uid();
     let status = input.status.unwrap_or(TaskStatus::NeedsAction);
     let mut body = format!(
@@ -814,7 +814,7 @@ pub fn patch_event(
 
     let comp = &cal.components[m];
     let tz = match &patch.time_zone {
-        Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
+        Some(_) => crate::time::parse_tz(patch.time_zone.as_deref(), default_tz)?,
         None => stored_zone(&cal, comp, ICalendarProperty::Dtstart).unwrap_or(default_tz),
     };
     let old_start = stored_when(comp, ICalendarProperty::Dtstart).ok_or(ToolError::Upstream)?;
@@ -836,7 +836,7 @@ pub fn patch_event(
         let zone = stored_zone(&cal, comp, ICalendarProperty::Dtstart).ok_or_else(|| {
             invalid("this event's start has no known time zone; give start and end together")
         })?;
-        let instant = ical::resolve_local(calcard::common::timezone::Tz::from(zone), local)
+        let instant = crate::time::resolve_local(calcard::common::timezone::Tz::from(zone), local)
             .ok_or(ToolError::Upstream)?;
         new_start = Some(When::Local(instant.with_timezone(&tz).naive_local()));
     }
@@ -873,7 +873,10 @@ pub fn patch_event(
         let ordered = match (start, e) {
             (When::Local(a), When::Local(b)) if new_start.is_some() || new_end.is_some() => {
                 let zone = calcard::common::timezone::Tz::from(tz);
-                match (ical::resolve_local(zone, a), ical::resolve_local(zone, b)) {
+                match (
+                    crate::time::resolve_local(zone, a),
+                    crate::time::resolve_local(zone, b),
+                ) {
                     (Some(a), Some(b)) => Some(b - a),
                     _ => span(start, e),
                 }
@@ -959,7 +962,7 @@ pub fn patch_task(
     let clears = |f| patch.clear.contains(&f);
     let comp = &cal.components[m];
     let tz = match &patch.time_zone {
-        Some(_) => ical::parse_tz(patch.time_zone.as_deref(), default_tz)?,
+        Some(_) => crate::time::parse_tz(patch.time_zone.as_deref(), default_tz)?,
         None => stored_zone(&cal, comp, ICalendarProperty::Due)
             .or_else(|| stored_zone(&cal, comp, ICalendarProperty::Dtstart))
             .unwrap_or(default_tz),

@@ -63,11 +63,11 @@ pub fn spec() -> ToolSpec {
 
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let due_before = args
         .due_before
         .as_deref()
-        .map(|d| ical::parse_bound(d, tz))
+        .map(|d| crate::time::parse_bound(d, tz))
         .transpose()?;
     let limit = limit(args.limit);
     let needle = args.text.as_deref().map(str::to_lowercase);
@@ -134,7 +134,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
                 "priority": ical::integer(comp, ICalendarProperty::Priority).filter(|p| *p != 0),
                 "percent_complete": ical::integer(comp, ICalendarProperty::PercentComplete),
                 "description": ical::text(comp, ICalendarProperty::Description)
-                    .map(|d| ical::cut(&d, ical::LIST_DESCRIPTION_CHARS)),
+                    .map(|d| crate::text::cut(&d, ical::LIST_DESCRIPTION_CHARS)),
             });
             found.push((due_utc, summary.unwrap_or_default(), value));
         }

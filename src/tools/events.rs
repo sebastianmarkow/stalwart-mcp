@@ -94,9 +94,9 @@ pub fn limit(arg: Option<u32>) -> usize {
 
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let from = ical::parse_bound(&args.from, tz)?;
-    let to = ical::parse_bound(&args.to, tz)?;
+    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let from = crate::time::parse_bound(&args.from, tz)?;
+    let to = crate::time::parse_bound(&args.to, tz)?;
     if to <= from {
         return Err(ToolError::InvalidArgument("to must be after from".into()));
     }
@@ -264,7 +264,7 @@ fn occurrences_of(
             }
         }
         let description = ical::text(o.comp, ICalendarProperty::Description)
-            .map(|d| ical::cut(&d, ical::LIST_DESCRIPTION_CHARS));
+            .map(|d| crate::text::cut(&d, ical::LIST_DESCRIPTION_CHARS));
         let value = json!({
             "id": id,
             "collection_id": collection_id,

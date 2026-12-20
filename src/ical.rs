@@ -7,9 +7,7 @@ use calcard::icalendar::{
     ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarParameterName,
     ICalendarParameterValue, ICalendarProperty, ICalendarStatus, ICalendarValue,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
-
-use crate::error::ToolError;
+use chrono::{DateTime, SecondsFormat, Utc};
 
 /// Upper bound of occurrences generated per calendar object. A rule is
 /// expanded from its first occurrence, so an open-ended series far in the
@@ -20,57 +18,6 @@ const FIRST_EXPANSION: usize = 1024;
 
 /// Characters of a description shown in lists.
 pub const LIST_DESCRIPTION_CHARS: usize = 300;
-
-/// A range bound: `YYYY-MM-DD`, local `YYYY-MM-DDTHH:MM[:SS]` (in `tz`), or
-/// RFC 3339 with an offset.
-pub fn parse_bound(s: &str, tz: chrono_tz::Tz) -> Result<DateTime<Utc>, ToolError> {
-    let bad = || {
-        ToolError::InvalidArgument(format!(
-            "{s:?} is not a date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM[:SS], optionally with an offset)"
-        ))
-    };
-    use chrono::Datelike;
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        if !(1..=9999).contains(&dt.year()) {
-            return Err(bad());
-        }
-        return Ok(dt.with_timezone(&Utc));
-    }
-    let naive = if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        if !(1..=9999).contains(&d.year()) {
-            return Err(bad());
-        }
-        d.and_hms_opt(0, 0, 0).ok_or_else(bad)?
-    } else {
-        let t = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
-            .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
-            .map_err(|_| bad())?;
-        if !(1..=9999).contains(&t.year()) {
-            return Err(bad());
-        }
-        t
-    };
-    resolve_local(Tz::from(tz), naive)
-        .map(|d| d.with_timezone(&Utc))
-        .ok_or_else(bad)
-}
-
-pub fn parse_tz(name: Option<&str>, default: chrono_tz::Tz) -> Result<chrono_tz::Tz, ToolError> {
-    match name {
-        None => Ok(default),
-        Some(n) => n
-            .parse()
-            .map_err(|_| ToolError::InvalidArgument(format!("{n:?} is not an IANA time zone"))),
-    }
-}
-
-/// First `max` characters, with an ellipsis when cut.
-pub fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &text[..i]),
-        None => text.to_string(),
-    }
-}
 
 /// The text of a property as the read tools show it: without invisible
 /// characters (other people write invitations).
@@ -127,24 +74,6 @@ pub fn anchor(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Anch
         None if pdt.tz_hour.is_some() => Anchor::Zoned("UTC".into()),
         None => Anchor::Floating,
     })
-}
-
-/// A local time in `zone`: the earlier offset in a fold, shifted forward
-/// across a gap (RFC 5545, 3.3.5).
-pub fn resolve_local(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Tz>> {
-    use chrono::offset::LocalResult;
-    match zone.from_local_datetime(&local) {
-        LocalResult::Single(t) => Some(t),
-        LocalResult::Ambiguous(earlier, _) => Some(earlier),
-        // In a gap, use the offset in force before it: resolve an earlier
-        // local time that exists and move forward by the same amount.
-        LocalResult::None => (1..=4).find_map(|step| {
-            let back = chrono::TimeDelta::minutes(30 * step);
-            zone.from_local_datetime(&(local - back))
-                .earliest()
-                .map(|t| t + back)
-        }),
-    }
 }
 
 /// Marks a `TZID` that the calendar's resolver cannot map to a zone.
@@ -283,8 +212,10 @@ pub fn event_occurrences_capped<'a>(
         if start.timezone().is_floating()
             && let Anchor::Zoned(t) = &anchor
             && t != "UTC"
-            && let Some(fixed) =
-                resolve_local(resolver.resolve_or_default(Some(t)), start.naive_local())
+            && let Some(fixed) = crate::time::resolve_local(
+                resolver.resolve_or_default(Some(t)),
+                start.naive_local(),
+            )
         {
             let length = end.naive_local() - start.naive_local();
             let Some(moved_end) = fixed.checked_add_signed(length) else {
@@ -369,7 +300,7 @@ fn recurrence_id(
             Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
             _ => None,
         };
-        resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
+        crate::time::resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
     };
     Some(format_time(&t, &anchor))
 }
@@ -393,7 +324,7 @@ pub fn prop_time(
         full.hour = Some(0);
         full.minute = Some(0);
         full.second = Some(0);
-        resolve_local(Tz::from(tz), full.to_date_time()?.date_time)?
+        crate::time::resolve_local(Tz::from(tz), full.to_date_time()?.date_time)?
     } else {
         let dt = pdt.to_date_time()?;
         if dt.offset.is_some() {
@@ -403,7 +334,7 @@ pub fn prop_time(
                 Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
                 _ => None,
             };
-            resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
+            crate::time::resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
         }
     };
     Some((t, anchor))
@@ -500,35 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_bound_forms() {
-        let berlin = chrono_tz::Europe::Berlin;
-        assert_eq!(
-            parse_bound("2026-02-02", berlin).unwrap().to_rfc3339(),
-            "2026-02-01T23:00:00+00:00"
-        );
-        assert_eq!(
-            parse_bound("2026-07-01T10:00", berlin)
-                .unwrap()
-                .to_rfc3339(),
-            "2026-07-01T08:00:00+00:00"
-        );
-        assert_eq!(
-            parse_bound("2026-07-01T10:00:00Z", berlin)
-                .unwrap()
-                .to_rfc3339(),
-            "2026-07-01T10:00:00+00:00"
-        );
-        assert!(parse_bound("tomorrow", berlin).is_err());
-        // 02:30 does not exist in Berlin on 2027-03-28: read as 03:30 CEST.
-        assert_eq!(
-            parse_bound("2027-03-28T02:30", berlin)
-                .unwrap()
-                .to_rfc3339(),
-            "2027-03-28T01:30:00+00:00"
-        );
-    }
-
-    #[test]
     fn content_line_splits_params_and_value() {
         let cal = parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nATTENDEE;CN=\"Doe, Jane\";PARTSTAT=ACCEPTED:mailto:jane@example.com\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
         let comp = &cal.components[1];
@@ -540,12 +442,6 @@ mod tests {
         assert_eq!(rrule, "FREQ=WEEKLY;COUNT=5");
     }
 
-    #[test]
-    fn cut_adds_ellipsis_only_when_needed() {
-        assert_eq!(cut("abc", 3), "abc");
-        assert_eq!(cut("abcd", 3), "abc…");
-        assert_eq!(cut("äöüß", 2), "äö…");
-    }
     fn cal(body: &str) -> ICalendar {
         let text = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n{}END:VCALENDAR\r\n",
@@ -730,20 +626,5 @@ mod tests {
             utc("2026-06-02T00:00:00Z"),
             chrono_tz::UTC,
         );
-    }
-
-    #[test]
-    fn parse_bound_rejects_years_outside_1_to_9999() {
-        for s in [
-            "-262143-01-01",
-            "0000-01-01",
-            "+262142-12-31",
-            "10000-01-01",
-        ] {
-            assert!(
-                parse_bound(s, chrono_tz::America::Los_Angeles).is_err(),
-                "{s}"
-            );
-        }
     }
 }

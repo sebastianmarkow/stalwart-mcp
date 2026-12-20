@@ -78,7 +78,7 @@ fn person(entry: &calcard::icalendar::ICalendarEntry, with_status: bool) -> Valu
 
 pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     item_json(ctx, caller, &args.id, args.raw, tz).await
 }
 
@@ -193,7 +193,7 @@ pub async fn item_json(
         "description".into(),
         json!(
             ical::text(comp, ICalendarProperty::Description)
-                .map(|d| ical::cut(&d, ITEM_DESCRIPTION_CHARS))
+                .map(|d| crate::text::cut(&d, ITEM_DESCRIPTION_CHARS))
         ),
     );
     out.insert(
