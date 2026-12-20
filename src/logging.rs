@@ -10,9 +10,11 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::config::LogFormat;
 
-/// A layer that writes every event to `writer` in `format`. The fields of
-/// an event are keys of the JSON object itself, next to `timestamp`,
-/// `level`, `target` and `message`, so `jq .tool` finds them.
+/// A layer that writes every event to `writer` in `format`. In JSON, the
+/// fields of an event are the object `fields` next to `timestamp`, `level`
+/// and `target`, so `jq .fields.tool` finds them. They are not flattened
+/// into the line: an event of the protocol library can have a field called
+/// `message` of its own, and the line would have the key twice.
 pub fn layer<S, W>(format: LogFormat, writer: W, ansi: bool) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -21,61 +23,82 @@ where
     let layer = tracing_subscriber::fmt::layer();
     match format {
         LogFormat::Text => layer
-            .with_writer(Escaping {
+            .with_writer(PerEvent {
                 inner: writer,
-                ansi,
+                how: How::Text { colours: ansi },
             })
             .with_ansi(ansi)
             .boxed(),
-        LogFormat::Json => layer.with_writer(writer).json().flatten_event(true).boxed(),
+        LogFormat::Json => layer
+            .with_writer(PerEvent {
+                inner: writer,
+                how: How::Json,
+            })
+            .json()
+            .boxed(),
     }
 }
 
-/// A writer for the text format that keeps an event on its own line. The
-/// protocol library logs strings the client chose (a request id) as they
-/// are, so a newline in one would start a line the server never wrote, and
-/// an escape sequence would reach the terminal of whoever reads the log.
-/// Every control character of the event (C0, DEL, C1, U+2028, U+2029) is
-/// written as an escape such as `\n` or `\u{1b}`; only the newline that ends
-/// the event stays. With colours on, the formatter's own colour codes
-/// (`ESC [ digits ; m`) stay as well.
-#[derive(Clone)]
-pub struct Escaping<W> {
-    inner: W,
-    ansi: bool,
+/// How the writer of one event rewrites it before it goes out.
+#[derive(Clone, Copy)]
+enum How {
+    /// Keeps the event on one line (see [`PerEvent`]).
+    Text { colours: bool },
+    /// Gives a key that an object has twice a name of its own.
+    Json,
 }
 
-impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for Escaping<W> {
-    type Writer = EscapingWriter<W::Writer>;
+/// A writer that sees a whole event before it writes it, to keep what a
+/// client chose from reaching the log as it is. The protocol library logs
+/// strings the client chose (a request id) without escaping them, and
+/// gives some events a field called `message` next to the message.
+///
+/// Text: every control character of the event (C0, DEL, C1, U+2028,
+/// U+2029) is written as an escape such as `\n` or `\u{1b}`, so a newline
+/// cannot start a line the server never wrote and an escape sequence
+/// cannot reach the terminal of whoever reads the log; only the newline
+/// that ends the event stays. With colours on, the formatter's own colour
+/// codes (`ESC [ digits ; m`) stay as well.
+///
+/// JSON: a key that an object has twice (`message` in `fields`) is kept
+/// once under its name and later ones as `message_2`, `message_3`.
+#[derive(Clone)]
+pub struct PerEvent<W> {
+    inner: W,
+    how: How,
+}
+
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for PerEvent<W> {
+    type Writer = EventWriter<W::Writer>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        EscapingWriter::new(self.inner.make_writer(), self.ansi)
+        EventWriter::new(self.inner.make_writer(), self.how)
     }
 
     fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
-        EscapingWriter::new(self.inner.make_writer_for(meta), self.ansi)
+        EventWriter::new(self.inner.make_writer_for(meta), self.how)
     }
 }
 
-/// Collects one event and writes it, escaped, when it is dropped (the
+/// Collects one event and writes it, rewritten, when it is dropped (the
 /// formatter writes an event through one writer and drops it).
-pub struct EscapingWriter<W: std::io::Write> {
+pub struct EventWriter<W: std::io::Write> {
     inner: W,
-    ansi: bool,
+    how: How,
     event: Vec<u8>,
 }
 
-impl<W: std::io::Write> EscapingWriter<W> {
-    fn new(inner: W, ansi: bool) -> Self {
+impl<W: std::io::Write> EventWriter<W> {
+    fn new(inner: W, how: How) -> Self {
         Self {
             inner,
-            ansi,
+            how,
             event: Vec::new(),
         }
     }
 }
 
-impl<W: std::io::Write> std::io::Write for EscapingWriter<W> {
+impl<W: std::io::Write> std::io::Write for EventWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.event.extend_from_slice(buf);
         Ok(buf.len())
@@ -86,7 +109,7 @@ impl<W: std::io::Write> std::io::Write for EscapingWriter<W> {
     }
 }
 
-impl<W: std::io::Write> Drop for EscapingWriter<W> {
+impl<W: std::io::Write> Drop for EventWriter<W> {
     fn drop(&mut self) {
         if self.event.is_empty() {
             return;
@@ -96,11 +119,79 @@ impl<W: std::io::Write> Drop for EscapingWriter<W> {
             Some(body) => (body, "\n"),
             None => (&*event, ""),
         };
-        let mut out = escape(body, self.ansi);
+        let mut out = match self.how {
+            How::Text { colours } => escape(body, colours),
+            How::Json => unique_keys(body),
+        };
         out.push_str(end);
         let _ = self.inner.write_all(out.as_bytes());
         let _ = self.inner.flush();
     }
+}
+
+/// `json` with the later one of a key that an object has twice renamed
+/// (`message_2`); `json` as it is when it does not parse.
+fn unique_keys(json: &str) -> String {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value};
+
+    struct Unique(Value);
+
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("JSON")
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                    Ok(v.into())
+                }
+                fn visit_unit<E>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                    let mut items = Vec::new();
+                    while let Some(Unique(item)) = seq.next_element()? {
+                        items.push(item);
+                    }
+                    Ok(Value::Array(items))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                    let mut out = Map::new();
+                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+                        let mut name = key.clone();
+                        let mut n = 2;
+                        while out.contains_key(&name) {
+                            name = format!("{key}_{n}");
+                            n += 1;
+                        }
+                        out.insert(name, value);
+                    }
+                    Ok(Value::Object(out))
+                }
+            }
+            d.deserialize_any(V).map(Unique)
+        }
+    }
+
+    serde_json::from_str::<Unique>(json)
+        .ok()
+        .and_then(|Unique(value)| serde_json::to_string(&value).ok())
+        .unwrap_or_else(|| json.to_string())
 }
 
 fn is_control(c: char) -> bool {
@@ -159,7 +250,19 @@ pub fn init(format: LogFormat) {
 
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{escape, unique_keys};
+
+    #[test]
+    fn a_repeated_key_is_renamed_and_the_order_kept() {
+        let out = unique_keys(
+            r#"{"b":1,"fields":{"message":"a","id":"x","message":"b","message":"c"},"a":[{"k":1,"k":2}]}"#,
+        );
+        assert_eq!(
+            out,
+            r#"{"b":1,"fields":{"message":"a","id":"x","message_2":"b","message_3":"c"},"a":[{"k":1,"k_2":2}]}"#
+        );
+        assert_eq!(unique_keys("not json"), "not json");
+    }
 
     #[test]
     fn controls_become_visible_escapes() {

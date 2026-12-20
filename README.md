@@ -339,8 +339,8 @@ is what each key can do:
 
 - **Log format:** the log goes to standard output as text. Set
   `log_format = "json"` for one JSON object per line, for every line, with the
-  fields of each event as keys:
-  `jq 'select(.message == "tool call") | {client, tool, outcome, duration_ms}'`.
+  fields of each event in the object `fields`:
+  `jq 'select(.fields.message == "tool call") | .fields | {client, tool, outcome, duration_ms}'`.
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.

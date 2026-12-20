@@ -59,14 +59,23 @@ fn sinks() -> &'static (Sink, Sink) {
     })
 }
 
-/// The JSON objects of the usage lines of `tool`, oldest first. Every line
-/// of the JSON log has to be one object.
+/// The usage lines of `tool` in the JSON log, oldest first, with the
+/// members of `fields` next to `level`, `target` and `timestamp`. Every
+/// line of the JSON log has to be one object with its fields in `fields`.
 fn usage(tool: &str) -> Vec<Value> {
     sinks()
         .1
         .text()
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .map(|mut l| {
+            let fields = l["fields"].take();
+            let Value::Object(fields) = fields else {
+                panic!("no fields in {l}");
+            };
+            l.as_object_mut().unwrap().extend(fields);
+            l
+        })
         .filter(|l| l["message"] == "tool call" && l["tool"] == tool)
         .collect()
 }

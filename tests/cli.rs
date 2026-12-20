@@ -312,10 +312,14 @@ fn log_format_json_makes_every_line_one_json_object() {
     let line = first_log_line("log_format = \"json\"");
     let object: serde_json::Value = serde_json::from_str(&line).expect(&line);
     assert_eq!(object["level"], "INFO", "{line}");
-    assert_eq!(object["message"], "stalwart-mcp listening", "{line}");
+    assert_eq!(
+        object["fields"]["message"], "stalwart-mcp listening",
+        "{line}"
+    );
     assert!(object["timestamp"].is_string(), "{line}");
-    // Fields sit at the top, where `jq .keys` finds them.
-    assert_eq!(object["keys"], 1, "{line}");
+    // The fields of the event sit in `fields`, where `jq .fields.keys` finds
+    // them, and cannot collide with `level` or `target`.
+    assert_eq!(object["fields"]["keys"], 1, "{line}");
 }
 
 #[test]
