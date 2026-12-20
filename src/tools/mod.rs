@@ -35,6 +35,9 @@ pub struct Ctx {
     pub(crate) draft_creation: tokio::sync::Mutex<()>,
     /// Keys the Message-IDs of drafts (see `mail_write::draft_id_key`).
     pub(crate) draft_id_key: [u8; 32],
+    /// Keys the names of created events and tasks (see
+    /// `write::item_name_key`).
+    pub(crate) item_name_key: [u8; 32],
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
     pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
@@ -101,6 +104,7 @@ impl Ctx {
     pub fn new(cfg: Arc<Config>) -> Ctx {
         Ctx {
             draft_id_key: mail_write::draft_id_key(cfg.stalwart.password.expose()),
+            item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
             deletes: Default::default(),
             dav: OnceCell::new(),
@@ -382,8 +386,8 @@ pub async fn call(
 ) -> Result<Value, ToolError> {
     match name {
         "list_collections" => collections::call(ctx, caller, args).await,
-        "list_events" => events::call(ctx, args).await,
-        "list_tasks" => tasks::call(ctx, args).await,
+        "list_events" => events::call(ctx, caller, args).await,
+        "list_tasks" => tasks::call(ctx, caller, args).await,
         "get_item" => item::call(ctx, caller, args).await,
         "create_event" => write::create_event(ctx, caller, args).await,
         "create_task" => write::create_task(ctx, caller, args).await,

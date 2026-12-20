@@ -51,8 +51,11 @@ pub fn spec() -> ToolSpec {
 }
 
 /// Collections to search: the chosen ones, or every one holding `comp`.
+/// A chosen collection the caller's key is not shown in list_collections
+/// is not there for it.
 pub async fn selected_collections(
     ctx: &Ctx,
+    caller: super::Caller<'_>,
     ids_arg: Option<Vec<String>>,
     comp: Comp,
 ) -> Result<Vec<(String, RawCollection)>, ToolError> {
@@ -68,7 +71,7 @@ pub async fn selected_collections(
                 }
                 let c = all
                     .iter()
-                    .find(|c| c.href == href)
+                    .find(|c| c.href == href && super::collections::shown(caller, c))
                     .ok_or(ToolError::NotFound)?;
                 out.push((id, c.clone()));
             }
@@ -88,7 +91,7 @@ pub fn limit(arg: Option<u32>) -> usize {
     arg.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
 }
 
-pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
     let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let from = ical::parse_bound(&args.from, tz)?;
@@ -103,7 +106,7 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     }
     let needle = args.text.as_deref().map(str::to_lowercase);
     let limit = limit(args.limit);
-    let collections = selected_collections(ctx, args.collection_ids, Comp::Event).await?;
+    let collections = selected_collections(ctx, caller, args.collection_ids, Comp::Event).await?;
     let dav = ctx.dav().await?;
 
     // Floating and all-day times are only placed once read in `tz`; widen

@@ -288,6 +288,11 @@ is what each key can do:
 - **`send_draft` cannot see the user.** It asks the agent to show the draft
   and get a yes first, but only your client can enforce that: set the tool
   to ask before each use.
+- Repeating a `create_event` or `create_task` call returns the item it made
+  (`existing: true`): the item's id is derived from the request and a server
+  secret, so it cannot be worked out from the request alone. The secret is
+  derived from the Stalwart app password: after the password is rotated, a
+  repeated call from before makes a second item.
 - Repeating a `create_draft` call returns the draft it made, as long as it
   is a draft (the draft's `Message-ID` is derived from the request and a
   server secret). After that draft was sent, the same call writes a new

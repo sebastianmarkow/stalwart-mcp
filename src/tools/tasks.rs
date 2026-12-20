@@ -60,7 +60,7 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
     let tz = ical::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let due_before = args
@@ -70,7 +70,7 @@ pub async fn call(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .transpose()?;
     let limit = limit(args.limit);
     let needle = args.text.as_deref().map(str::to_lowercase);
-    let collections = selected_collections(ctx, args.collection_ids, Comp::Task).await?;
+    let collections = selected_collections(ctx, caller, args.collection_ids, Comp::Task).await?;
     let dav = ctx.dav().await?;
 
     let mut found: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, Value)> = Vec::new();

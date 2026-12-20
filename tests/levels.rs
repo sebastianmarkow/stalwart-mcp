@@ -513,40 +513,114 @@ async fn each_key_works_on_its_own_side() {
     .await;
 }
 
-/// A collection a key does not see in list_collections is not named to it
-/// by a create that cannot go there either.
+/// A collection a key does not see in list_collections does not exist
+/// for it: naming it gives what a collection that is not there gives.
 #[tokio::test]
-async fn create_does_not_name_a_hidden_collection() {
+async fn a_hidden_collection_is_not_found() {
+    use base64::Engine;
     let k = keys().await;
     let work = collection_id(&k.full, "Work").await;
     let chores = collection_id(&k.full, "Chores").await;
+    let nowhere = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("nope/");
+    let range = json!({"from": "2027-03-01", "to": "2027-03-02"});
+    let with = |mut args: Value, id: &str| {
+        args["collection_ids"] = json!([id]);
+        args
+    };
+    // The tasks key and the events-only calendar.
+    for id in [&work, &nowhere] {
+        let out = refused(&k.tasks, "list_tasks", with(json!({}), id)).await;
+        assert_eq!(
+            out,
+            refused(&k.tasks, "list_tasks", with(json!({}), &nowhere)).await
+        );
+        assert_eq!(out["error"], "not_found", "{out}");
+        let out = refused(
+            &k.tasks,
+            "create_task",
+            json!({"collection_id": id, "summary": "x"}),
+        )
+        .await;
+        assert_eq!(out["error"], "not_found", "{out}");
+        assert!(!out.to_string().contains("Work"), "{out}");
+    }
+    // The calendar key and the tasks-only list.
+    for id in [&chores, &nowhere] {
+        let out = refused(&k.calendar, "list_events", with(range.clone(), id)).await;
+        assert_eq!(out["error"], "not_found", "{out}");
+        let out = refused(
+            &k.calendar,
+            "create_event",
+            json!({"collection_id": id, "summary": "x", "start": "2027-03-01T10:00"}),
+        )
+        .await;
+        assert_eq!(out["error"], "not_found", "{out}");
+        assert!(!out.to_string().contains("Chores"), "{out}");
+    }
+    // Among several ids, one hidden collection is enough.
+    let default = collection_id(&k.tasks, DEFAULT).await;
     let out = refused(
         &k.tasks,
-        "create_task",
-        json!({"collection_id": work, "summary": "x"}),
+        "list_tasks",
+        json!({"collection_ids": [default, work]}),
     )
     .await;
-    assert_eq!(out["error"], "invalid_argument", "{out}");
-    assert!(!out.to_string().contains("Work"), "{out}");
-    let out = refused(
-        &k.calendar,
-        "create_event",
-        json!({"collection_id": chores, "summary": "x", "start": "2027-03-01T10:00"}),
-    )
-    .await;
-    assert_eq!(out["error"], "invalid_argument", "{out}");
-    assert!(!out.to_string().contains("Chores"), "{out}");
-    // A key that sees the collection is told its name, as before.
+    assert_eq!(out["error"], "not_found", "{out}");
+    // Keys that see the collection are answered as before the levels: an
+    // empty list, and a create that names the collection.
+    for c in [&k.full, &k.reader, &k.planner] {
+        let out = ok(c, "list_tasks", with(json!({}), &work)).await;
+        assert_eq!(out["tasks"], json!([]), "{out}");
+        let out = ok(c, "list_events", with(range.clone(), &chores)).await;
+        assert_eq!(out["events"], json!([]), "{out}");
+    }
     let out = refused(
         &k.full,
         "create_task",
         json!({"collection_id": work, "summary": "x"}),
     )
     .await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
     assert!(
         out["message"].as_str().unwrap().contains("\"Work\""),
         "{out}"
     );
+}
+
+/// The id of a created item cannot be worked out from the request: it is
+/// keyed with a secret of the server. Otherwise a key without the calendar
+/// level could confirm a guessed event (`calendar_not_enabled` for the
+/// right guess, `not_found` for a wrong one).
+#[tokio::test]
+async fn a_created_items_id_cannot_be_guessed_from_the_request() {
+    use base64::Engine;
+    use sha2::Digest;
+    let s = stalwart().await;
+    let k = keys().await;
+    let default = collection_id(&k.full, DEFAULT).await;
+    let request =
+        json!({"collection_id": default, "summary": "Dentist", "start": "2027-05-05T09:00"});
+    let created = ok(&k.full, "create_event", request.clone()).await;
+    // The name an unkeyed hash of the request gives.
+    let canonical = r#"{"start":"2027-05-05T09:00","summary":"Dentist"}"#;
+    let naive = sha2::Sha256::digest(
+        format!("event\n{}default/\nrequest\n{canonical}", s.calendar_home()).as_bytes(),
+    );
+    let hex: String = naive[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let guess =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("default/{hex}.ics"));
+    assert_ne!(created["id"], guess);
+    let out = refused(&k.tasks, "get_item", json!({"id": guess})).await;
+    assert_eq!(out["error"], "not_found", "{out}");
+    // A retry of the request still finds the item it made, also from
+    // another server process on the same Stalwart account.
+    let again = ok(&k.full, "create_event", request.clone()).await;
+    assert_eq!(again["id"], created["id"]);
+    assert_eq!(again["existing"], true);
+    let other = keys().await;
+    let third = ok(&other.full, "create_event", request).await;
+    assert_eq!(third["id"], created["id"]);
+    assert_eq!(third["existing"], true);
 }
 
 /// Stalwart stores objects that are neither an event nor a task (a
@@ -617,4 +691,165 @@ async fn stalwart_refuses_an_object_with_an_event_and_a_task() {
         .await;
     assert_eq!(status, 412, "{body}");
     assert!(body.contains("valid-calendar-object-resource"), "{body}");
+}
+
+/// The list tools return their own side only, also from the calendar that
+/// holds both and with a text filter that matches the other side.
+#[tokio::test]
+async fn list_tools_return_no_item_of_the_other_side() {
+    let k = keys().await;
+    let default = collection_id(&k.full, DEFAULT).await;
+    ok(
+        &k.full,
+        "create_event",
+        json!({"collection_id": default, "summary": "Zanzibar flight",
+            "description": "seat for Zanzibar", "start": "2027-07-01T10:00"}),
+    )
+    .await;
+    ok(
+        &k.full,
+        "create_task",
+        json!({"collection_id": default, "summary": "Quokka feeding",
+            "description": "carrots for the Quokka", "due": "2027-07-01"}),
+    )
+    .await;
+    let range = json!({"from": "2027-07-01", "to": "2027-07-02", "collection_ids": [default]});
+    let with_text = |mut args: Value, text: &str| {
+        args["text"] = json!(text);
+        args
+    };
+    // The full key finds each with its own tool (the filters do match).
+    let all_tasks = json!({"status": "all", "collection_ids": [default]});
+    let found = ok(
+        &k.full,
+        "list_tasks",
+        with_text(all_tasks.clone(), "Quokka"),
+    )
+    .await;
+    assert_eq!(found["tasks"].as_array().unwrap().len(), 1, "{found}");
+    let found = ok(&k.full, "list_events", with_text(range.clone(), "Zanzibar")).await;
+    assert_eq!(found["events"].as_array().unwrap().len(), 1, "{found}");
+    // Each tool, asked for the other side's words: nothing, for any key.
+    for c in [&k.tasks, &k.full, &k.planner] {
+        for text in ["Zanzibar", "seat for"] {
+            let out = ok(c, "list_tasks", with_text(all_tasks.clone(), text)).await;
+            assert_eq!(out["tasks"], json!([]), "{text}: {out}");
+            assert_eq!(out["total"], 0, "{text}: {out}");
+        }
+    }
+    for c in [&k.calendar, &k.full, &k.planner] {
+        for text in ["Quokka", "carrots"] {
+            let out = ok(c, "list_events", with_text(range.clone(), text)).await;
+            assert_eq!(out["events"], json!([]), "{text}: {out}");
+        }
+    }
+    // Without a filter, the one-sided keys see nothing of the other side.
+    let out = ok(&k.tasks, "list_tasks", all_tasks).await;
+    assert!(out.to_string().contains("Quokka feeding"), "{out}");
+    assert!(!out.to_string().contains("Zanzibar"), "{out}");
+    let out = ok(&k.calendar, "list_events", range).await;
+    assert!(out.to_string().contains("Zanzibar flight"), "{out}");
+    assert!(!out.to_string().contains("Quokka"), "{out}");
+}
+
+/// What is stored under an id decides, each time: an id a key held while
+/// it was a task is closed to it once an event is stored there.
+#[tokio::test]
+async fn an_item_that_changes_kind_changes_sides() {
+    use base64::Engine;
+    let s = stalwart().await;
+    let k = keys().await;
+    let wrap = |inner: &str| {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{inner}END:VCALENDAR\r\n")
+    };
+    let as_task = wrap(
+        "BEGIN:VTODO\r\nUID:flip-1\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Flip as task\r\n\
+         END:VTODO\r\n",
+    );
+    let as_event = wrap(
+        "BEGIN:VEVENT\r\nUID:flip-1\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20270801T090000Z\r\n\
+         DTEND:20270801T100000Z\r\nSUMMARY:Flip as event\r\nEND:VEVENT\r\n",
+    );
+    let path = format!("{}default/flip-1.ics", s.calendar_home());
+    let put = |body: String| {
+        let path = path.clone();
+        async move {
+            let (status, text, _) = s
+                .raw(
+                    Creds::Account,
+                    "PUT",
+                    &path,
+                    Some(&body),
+                    &[("Content-Type", "text/calendar")],
+                )
+                .await;
+            assert!(status == 201 || status == 204, "PUT: {status} {text}");
+        }
+    };
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/flip-1.ics");
+    put(as_task).await;
+    // A task: the tasks key reads it and holds its etag.
+    let held = ok(&k.tasks, "get_item", json!({"id": id})).await;
+    assert_eq!(held["kind"], "task");
+    let out = refused(&k.calendar, "get_item", json!({"id": id})).await;
+    assert_eq!(out["error"], "tasks_not_enabled", "{out}");
+
+    // The same name and UID, now an event.
+    put(as_event).await;
+    let now = current(&k, &id).await;
+    assert_eq!(now["kind"], "event");
+    for etag in [&held["etag"], &now["etag"]] {
+        for (tool, args, error) in [
+            (
+                "get_item",
+                json!({"id": id, "raw": true}),
+                "calendar_not_enabled",
+            ),
+            (
+                "delete_item",
+                json!({"id": id, "etag": etag}),
+                "calendar_not_enabled",
+            ),
+            (
+                "update_task",
+                json!({"id": id, "etag": etag, "status": "completed"}),
+                "invalid_argument",
+            ),
+        ] {
+            let out = refused(&k.tasks, tool, args).await;
+            assert_eq!(out["error"], error, "{tool}: {out}");
+            assert_silent(&out, "Flip as event");
+        }
+    }
+    let after = current(&k, &id).await;
+    assert_eq!(after["etag"], now["etag"], "untouched");
+    assert_eq!(after["summary"], "Flip as event");
+    // And it is the calendar key's now.
+    let seen = ok(&k.calendar, "get_item", json!({"id": id})).await;
+    assert_eq!(seen["summary"], "Flip as event");
+
+    // Back to a task: closed to the calendar key, with the etag it held.
+    put(wrap(
+        "BEGIN:VTODO\r\nUID:flip-1\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Flip back\r\n\
+         END:VTODO\r\n",
+    ))
+    .await;
+    for (tool, args, error) in [
+        ("get_item", json!({"id": id}), "tasks_not_enabled"),
+        (
+            "delete_item",
+            json!({"id": id, "etag": seen["etag"]}),
+            "tasks_not_enabled",
+        ),
+        (
+            "update_event",
+            json!({"id": id, "etag": seen["etag"], "summary": "Hijacked"}),
+            "invalid_argument",
+        ),
+    ] {
+        let out = refused(&k.calendar, tool, args).await;
+        assert_eq!(out["error"], error, "{tool}: {out}");
+        assert_silent(&out, "Flip back");
+    }
+    assert_eq!(current(&k, &id).await["summary"], "Flip back");
 }

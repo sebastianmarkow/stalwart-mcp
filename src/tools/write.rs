@@ -246,9 +246,11 @@ async fn target(
     let wanted = match collection_id {
         Some(id) => {
             let href = ids::decode(dav.home(), id)?;
+            // A collection the key is not shown in list_collections is
+            // not there for it.
             Some(
                 all.iter()
-                    .find(|c| c.href == href)
+                    .find(|c| c.href == href && super::collections::shown(caller, c))
                     .ok_or(ToolError::NotFound)?,
             )
         }
@@ -295,8 +297,8 @@ async fn target(
     };
     let c = wanted.ok_or(ToolError::NotFound)?;
     if !holds(c) {
-        // A collection the key does not see in list_collections is not
-        // named to it here either.
+        // Only the configured default gets here unseen: a collection the
+        // key is not shown is not named to it.
         let which = if super::collections::shown(caller, c) {
             format!("collection {:?}", c.name.as_deref().unwrap_or("unnamed"))
         } else {
@@ -310,10 +312,23 @@ async fn target(
     Ok((id_of(c), c.clone()))
 }
 
-/// The resource name of a new item: stable for retries of the same request.
-fn resource_name(key: &str) -> String {
-    let digest = sha2::Sha256::digest(key.as_bytes());
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+/// The secret the names of created items are keyed with, from the
+/// Stalwart app password: stable across restarts, new when the password is
+/// rotated. Never logged.
+pub(crate) fn item_name_key(app_password: &str) -> [u8; 32] {
+    sha2::Sha256::digest(format!("stalwart-mcp item resource name v1\n{app_password}").as_bytes())
+        .into()
+}
+
+/// The resource name of a new item: stable for retries of the same
+/// request, and keyed with a secret of the server. The name is the item's
+/// id, and an id answers differently when it exists (`get_item` by a key
+/// without the level for it: the missing level, otherwise `not_found`), so
+/// a name anyone could work out from a request would let such a key
+/// confirm a guessed event or task.
+fn resource_name(secret: &[u8; 32], request: &str) -> String {
+    let mac = crate::keys::hmac_sha256(secret, request.as_bytes());
+    let hex: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("{hex}.ics")
 }
 
@@ -383,7 +398,8 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
         clear: Vec::new(),
     };
     let (_, ics) = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &resource_name(&key), &ics, tz).await
+    let name = resource_name(&ctx.item_name_key, &key);
+    store_new(ctx, caller, &collection, &name, &ics, tz).await
 }
 
 pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
@@ -404,7 +420,8 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         clear: Vec::new(),
     };
     let (_, ics) = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &resource_name(&key), &ics, tz).await
+    let name = resource_name(&ctx.item_name_key, &key);
+    store_new(ctx, caller, &collection, &name, &ics, tz).await
 }
 
 /// Reads the item, checks that it is of the tool's kind and that the
@@ -430,8 +447,10 @@ async fn change(
         ));
     }
     let current = dav.get(&href).await?;
-    // Before the etag is compared: a key without the level for the item
-    // learns nothing about it, not even whether its etag was right.
+    // Before the etag is compared and before any other refusal: a key
+    // without the level for the item is told the level it lacks, which
+    // says that the id exists and of which kind it is, and nothing else,
+    // not even whether its etag was right.
     let stored = Stored::of(&current.ical);
     let other = match kind {
         Comp::Event => Comp::Task,
@@ -526,7 +545,10 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
     }
     let current = dav.get(&href).await?;
     // Before the etag is compared and before any other refusal: a key
-    // without the level for the item learns nothing about it.
+    // without the level for the item is told the level it lacks, which
+    // says that the id exists and of which kind it is, and nothing else
+    // (not whether its etag was right, nor that the item has attendees
+    // or recurs).
     Stored::of(&current.ical).check(caller, Level::Write)?;
     if current.etag.trim().is_empty() {
         return Err(ToolError::refused(
@@ -574,4 +596,49 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         out["warnings"] = serde_json::json!([w]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_name_key_is_derived_from_the_password_and_differs_from_it() {
+        let key = item_name_key("s3cret-value");
+        assert_eq!(key, item_name_key("s3cret-value"), "stable across restarts");
+        assert_ne!(key, item_name_key("another-value"), "changes on rotation");
+        assert_ne!(key[..], sha2::Sha256::digest(b"s3cret-value")[..]);
+        // Not the key of the drafts' Message-IDs: one does not give the other.
+        assert_ne!(key, super::super::mail_write::draft_id_key("s3cret-value"));
+    }
+
+    /// The name is the same for the same request and cannot be worked out
+    /// without the secret.
+    #[test]
+    fn resource_names_are_keyed() {
+        let secret = item_name_key("s3cret-value");
+        let request = create_key(
+            "event",
+            "/dav/cal/alice%40example.com/default/",
+            None,
+            &serde_json::json!({"summary": "Dentist", "start": "2027-05-05T09:00"}),
+        );
+        let name = resource_name(&secret, &request);
+        assert_eq!(name, resource_name(&secret, &request), "a retry finds it");
+        assert_ne!(
+            name,
+            resource_name(&item_name_key("another-value"), &request)
+        );
+        let unkeyed: String = sha2::Sha256::digest(request.as_bytes())[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(name, format!("{unkeyed}.ics"));
+        assert_eq!(name.len(), 32 + ".ics".len());
+        assert!(
+            name.trim_end_matches(".ics")
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+    }
 }
