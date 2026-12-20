@@ -23,9 +23,7 @@ tools its levels allow.
 | mail `send` | drafts only: `search_emails` and `get_email` limited to the Drafts mailbox, `delete_draft`, `send_draft` |
 
 Every level is `none` unless the key says otherwise, and a key has to grant
-something. `access = "read"` or `"write"` is the shorthand for that level on
-both the calendar and tasks; a `calendar` or `tasks` line next to it
-overrides it for that side.
+something.
 
 The calendar and the tasks level are apart: a key with `tasks = "write"` and
 no calendar level manages task lists and never sees an event, and the other
@@ -34,9 +32,8 @@ kinds, so they look at what is stored: a key gets, changes and deletes only
 items of a kind it has the level for. Anything else is `not_found` for it,
 as an id that does not exist is (`read_only_key` where it may read and not
 change), and `list_collections` shows it only the collections that hold
-such items. A
-calendar that holds events and tasks appears for a tasks key as holding
-tasks. Tasks are mostly your own notes, while calendars carry other
+such items. A calendar that holds events and tasks appears for a tasks key
+as holding tasks. Tasks are mostly your own notes, while calendars carry other
 people's invitations: a tasks key reads far less text written by strangers.
 
 `send` is not `write` and more. A key that can send cannot read the inbox,
@@ -120,7 +117,7 @@ too.
 | mail `send` | the `read` and `write` rows and `emailSend`, `jmapEmailSubmissionCreate` |
 
 Do **not** add `calendarSchedulingSend`. Give it an expiry (`expiresAt`) and
-put the date in the config (`password_expires`) so the server warns you.
+note the date yourself: the server does not know it and does not warn.
 
 Over JMAP, logged in as the account (shell, replace the values):
 
@@ -159,14 +156,13 @@ docker build -t stalwart-mcp .
 Copy `examples/config.toml` and adjust it. Create one key per client:
 
 ```sh
-stalwart-mcp keygen --name claude-ai --access write     # events and tasks
+stalwart-mcp keygen --name claude-ai --calendar write --tasks write
 stalwart-mcp keygen --name task-agent --tasks write     # tasks only
 stalwart-mcp keygen --name planner --calendar write --tasks read
 stalwart-mcp keygen --name mail-reader --mail read      # mail only
 ```
 
-`--calendar` and `--tasks` take `none`, `read` or `write`; `--access` is the
-shorthand for both and either of the two overrides it for its side. It
+`--calendar` and `--tasks` take `none`, `read` or `write`. It
 prints the key once (give it to the client) and the `[[keys]]` entry for
 the config (only the hash is stored), and refuses a key that would grant
 nothing. To allow sending, give a key of its
@@ -248,17 +244,12 @@ is what each key can do:
   old entry, restart.
 - **Rotating the app password:** create a new one, replace the file, restart,
   then delete the old one in Stalwart.
-- **Settings of earlier versions:** `limits.calls_per_minute` and
-  `mail.authserv_id` are no longer used. A configuration that still has
-  them starts, with a warning in the log; remove them.
 - **Failed logins get you banned:** Stalwart bans an address after 100 failed
   logins a day, for every client behind it, until an administrator lifts it.
   After Stalwart rejects the app password (wrong or expired), stalwart-mcp
-  stops calling it for 30 minutes; fix the password and restart. A password
-  past its `password_expires` date is never tried: from the day after,
-  calls fail with `upstream_auth` naming the date and nothing is sent to
-  Stalwart, until the configuration has a new password and a new date. Keep
-  the date right: a wrong one blocks the server.
+  stops calling it for 30 minutes; fix the password and restart. Each
+  restart with a rejected password costs up to 3 failed logins again, so do
+  not restart in a loop.
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.

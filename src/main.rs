@@ -24,18 +24,14 @@ enum Command {
         /// Name of the client, e.g. claude-ai.
         #[arg(long)]
         name: String,
-        /// Shorthand for the same level on both sides, calendar and tasks:
-        /// read or write. --calendar and --tasks override it for their side.
-        #[arg(long, value_enum)]
-        access: Option<stalwart_mcp::config::Access>,
         /// What the key may do with events: none, read or write. Default:
-        /// the --access level, or none.
-        #[arg(long, value_enum)]
-        calendar: Option<stalwart_mcp::config::Level>,
+        /// none.
+        #[arg(long, value_enum, default_value_t)]
+        calendar: stalwart_mcp::config::Level,
         /// What the key may do with tasks: none, read or write. Default:
-        /// the --access level, or none.
-        #[arg(long, value_enum)]
-        tasks: Option<stalwart_mcp::config::Level>,
+        /// none.
+        #[arg(long, value_enum, default_value_t)]
+        tasks: stalwart_mcp::config::Level,
         /// What the key may do with mail: none, read, write (read, drafts,
         /// organise) or send (drafts only: read, delete, send). Default: none.
         #[arg(long, value_enum)]
@@ -47,17 +43,15 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Keygen {
             name,
-            access,
             calendar,
             tasks,
             mail,
         } => {
-            use stalwart_mcp::config::{Level, grants_nothing, resolve_levels};
-            let (calendar, tasks) = resolve_levels(access, calendar, tasks);
+            use stalwart_mcp::config::{Level, grants_nothing};
             if grants_nothing(calendar, tasks, mail.unwrap_or_default()) {
                 eprintln!(
                     "stalwart-mcp: this key grants nothing: \
-                     give it --access, --calendar, --tasks or --mail"
+                     give it --calendar, --tasks or --mail"
                 );
                 return ExitCode::FAILURE;
             }
@@ -114,20 +108,7 @@ fn serve(path: PathBuf) -> ExitCode {
             tracing::warn!("{w}");
         }
         tracing::info!(listen = %cfg.listen, keys = cfg.keys.len(), "stalwart-mcp listening");
-        let cfg = Arc::new(cfg);
-        // Repeat the app password expiry warning once a day.
-        let expiry = cfg.clone();
-        tokio::spawn(async move {
-            let mut every_day = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
-            loop {
-                every_day.tick().await;
-                if let Some(w) = expiry.expiry_warning(chrono::Utc::now().date_naive()) {
-                    tracing::warn!("{w}");
-                }
-            }
-        });
-        let timeout = std::time::Duration::from_secs(cfg.limits.header_timeout_secs);
-        let app = stalwart_mcp::http::router(cfg);
+        let app = stalwart_mcp::http::router(Arc::new(cfg));
         let shutdown = async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
@@ -135,7 +116,7 @@ fn serve(path: PathBuf) -> ExitCode {
             }
             tracing::info!("shutting down");
         };
-        match stalwart_mcp::http::serve(listener, app, timeout, shutdown).await {
+        match stalwart_mcp::http::serve(listener, app, shutdown).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("stalwart-mcp: {e}");

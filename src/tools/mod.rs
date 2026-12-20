@@ -41,8 +41,7 @@ pub struct Ctx {
     writes: DayCounts,
     deletes: DayCounts,
     pub cfg: Arc<Config>,
-    /// What day it is (UTC): for the daily counts and the password's
-    /// expiry.
+    /// What day it is (UTC), for the daily counts.
     clock: Box<dyn Fn() -> chrono::NaiveDate + Send + Sync>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
@@ -217,29 +216,13 @@ impl Ctx {
         }
     }
 
-    /// Whether Stalwart may be called now. Not with a password the
-    /// configuration says has expired: it is never tried, since each
-    /// failed login counts toward Stalwart's ban. Not while the latch is
-    /// tripped either.
-    fn may_call(&self) -> Result<(), ToolError> {
-        if let Some(expired) = self.cfg.password_expired((self.clock)()) {
-            return Err(ToolError::PasswordExpired(expired));
-        }
-        if self.latch.tripped() {
-            return Err(ToolError::UpstreamAuth);
-        }
-        Ok(())
-    }
-
     pub async fn dav(&self) -> Result<&CalDav, ToolError> {
-        self.may_call()?;
         self.dav
             .get_or_try_init(|| CalDav::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
     }
 
     pub async fn jmap(&self) -> Result<&Jmap, ToolError> {
-        self.may_call()?;
         self.jmap
             .get_or_try_init(|| Jmap::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
@@ -653,10 +636,9 @@ mod tests {
         ]
     }
 
-    /// What a key written with the shorthand `access` sees: the same level
-    /// on both sides.
-    fn see(specs: Vec<ToolSpec>, access: Level, mail: MailAccess) -> Vec<&'static str> {
-        names(visible(specs, access, access, mail))
+    /// What a key with the same level on both sides sees.
+    fn see(specs: Vec<ToolSpec>, both: Level, mail: MailAccess) -> Vec<&'static str> {
+        names(visible(specs, both, both, mail))
     }
 
     /// Every tool that changes data declares the daily count it takes
@@ -758,7 +740,7 @@ mod tests {
              limits = {{ writes_per_day = {writes}, deletes_per_day = 1 }}\n\
              [stalwart]\nurl = \"https://mail.example.com\"\n\
              username = \"alice@example.com\"\npassword_file = \"app-password\"\n\
-             [[keys]]\nname = \"k\"\nsha256 = \"{}\"\naccess = \"write\"\n",
+             [[keys]]\nname = \"k\"\nsha256 = \"{}\"\ncalendar = \"write\"\n",
             "0".repeat(64)
         );
         let path = dir.path().join("config.toml");

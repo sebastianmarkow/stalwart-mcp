@@ -23,22 +23,18 @@ allowed_hosts = ["mcp.example.com"]
 # any other Origin are refused. Whether claude.ai sends one is not verified.
 allowed_origins = ["https://claude.ai"]
 
-# Per-key limits and server timeouts (defaults shown). writes_per_day counts
+# Per-key limits (defaults shown). writes_per_day counts
 # the calls that create or change something (create_event, update_event,
 # create_task, update_task, create_draft, update_email); deletes_per_day
 # counts delete_item, delete_draft and moves into the trash or Junk
 # (update_email). Reads are not counted.
-# limits = { writes_per_day = 300, deletes_per_day = 50, header_timeout_secs = 10 }
+# limits = { writes_per_day = 300, deletes_per_day = 50 }
 
 [stalwart]
 url = "https://mail.example.com"
 username = "alice@example.com"
 # A Stalwart app password limited to calendar permissions (docs/stalwart-notes.md).
 password_file = "stalwart-app-password"
-# The app password's expiry date; the server warns 14 days ahead. From the
-# day after it, the server sends nothing to Stalwart (each failed login
-# counts toward Stalwart's ban): update the date when you rotate.
-# password_expires = "2027-06-30"
 
 # send_draft sends nothing until send_allowed_recipients is set: exact
 # addresses, "*@domain" (that domain, not its subdomains), or "*" for anyone,
@@ -51,16 +47,16 @@ password_file = "stalwart-app-password"
 # send_limit_per_day = 20
 
 # One entry per client. Generate with:
-#   stalwart-mcp keygen --name <name> --access <read|write>
+#   stalwart-mcp keygen --name <name> --calendar write --tasks write
 # A key has a level for each side: calendar (events) and tasks, each "none",
 # "read" or "write". "read" sees and calls only the read tools of that side,
-# "write" all of them; a side left out is "none". access = "read"|"write" is
-# the shorthand for that level on both sides; a calendar or tasks line next
-# to it overrides it for that side. A key has to grant something.
+# "write" all of them; a side left out is "none". A key has to grant
+# something.
 [[keys]]
 name = "claude-ai"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-access = "write"
+calendar = "write"
+tasks = "write"
 
 # A key for an agent that manages task lists and sees no events:
 #   stalwart-mcp keygen --name <name> --tasks write
@@ -80,8 +76,8 @@ access = "write"
 # get_thread). Mail is off unless a key names a mail level, and the app
 # password needs the mail permissions for the highest level any key has
 # (docs/stalwart-notes.md). Give mail to a key of its own (a key needs no
-# calendar or tasks level), and think twice before combining it with
-# access = "write": mail is written by strangers.
+# calendar or tasks level), and think twice before combining it with a
+# "write" level there: mail is written by strangers.
 #   stalwart-mcp keygen --name <name> --mail read
 #
 # mail = "write" adds create_draft, delete_draft and update_email (mark,

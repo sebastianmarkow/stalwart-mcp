@@ -47,15 +47,6 @@ pub struct StalwartConfig {
     pub password: Secret,
 }
 
-/// The shorthand `access` of a key: this level for the calendar and for
-/// tasks, unless the key names a level for that side itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Access {
-    Read,
-    Write,
-}
-
 /// What a client's key may do with one side, the calendar (events) or the
 /// tasks: nothing, read, or read and write. Ordered: a higher level
 /// includes the lower ones.
@@ -78,27 +69,6 @@ impl Level {
             Level::Write => "write",
         }
     }
-}
-
-impl From<Access> for Level {
-    fn from(access: Access) -> Level {
-        match access {
-            Access::Read => Level::Read,
-            Access::Write => Level::Write,
-        }
-    }
-}
-
-/// The calendar and tasks levels of a key: a level named for a side
-/// counts; without one the shorthand `access` does; without either the
-/// side is `none`.
-pub fn resolve_levels(
-    access: Option<Access>,
-    calendar: Option<Level>,
-    tasks: Option<Level>,
-) -> (Level, Level) {
-    let shorthand = access.map_or(Level::None, Level::from);
-    (calendar.unwrap_or(shorthand), tasks.unwrap_or(shorthand))
 }
 
 /// Whether a key with these levels may do nothing at all.
@@ -161,8 +131,6 @@ pub struct Config {
     pub default_task_collection: Option<String>,
     pub limits: Limits,
     pub mail: MailConfig,
-    /// When the Stalwart app password expires, if the operator recorded it.
-    pub password_expires: Option<chrono::NaiveDate>,
     warnings: Vec<String>,
 }
 
@@ -241,7 +209,7 @@ struct RawMail {
     send_limit_per_day: Option<u32>,
 }
 
-/// Per-key limits and server timeouts.
+/// Per-key limits.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -252,8 +220,6 @@ pub struct Limits {
     /// Deletions (delete_item, delete_draft, update_email into the trash
     /// or Junk) per key per UTC day.
     pub deletes_per_day: u32,
-    /// Time a client has to send its request headers.
-    pub header_timeout_secs: u64,
 }
 
 impl Default for Limits {
@@ -261,7 +227,6 @@ impl Default for Limits {
         Limits {
             writes_per_day: 300,
             deletes_per_day: 50,
-            header_timeout_secs: 10,
         }
     }
 }
@@ -274,33 +239,8 @@ impl Limits {
         if self.deletes_per_day > 100_000 {
             return Err(invalid("limits.deletes_per_day is 0 to 100000"));
         }
-        if self.header_timeout_secs == 0 || self.header_timeout_secs > 300 {
-            return Err(invalid("limits.header_timeout_secs is 1 to 300"));
-        }
         Ok(self)
     }
-}
-
-/// Settings of earlier versions, as (table, key). They are taken out of a
-/// configuration before it is read, so that an old one still starts, and
-/// each one found is reported.
-const REMOVED_SETTINGS: [(&str, &str); 2] =
-    [("limits", "calls_per_minute"), ("mail", "authserv_id")];
-
-/// Takes the removed settings out of `config`; a warning for each found.
-fn strip_removed(config: &mut toml::Table) -> Vec<String> {
-    REMOVED_SETTINGS
-        .iter()
-        .filter(|(table, key)| {
-            config
-                .get_mut(*table)
-                .and_then(toml::Value::as_table_mut)
-                .is_some_and(|t| t.remove(*key).is_some())
-        })
-        .map(|(table, key)| {
-            format!("no longer used: {table}.{key} (remove it from the configuration)")
-        })
-        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -331,8 +271,6 @@ struct RawStalwart {
     password_file: std::path::PathBuf,
     #[serde(default)]
     allow_insecure_http: bool,
-    /// YYYY-MM-DD.
-    password_expires: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -340,9 +278,10 @@ struct RawStalwart {
 struct RawKey {
     name: String,
     sha256: String,
-    access: Option<Access>,
-    calendar: Option<Level>,
-    tasks: Option<Level>,
+    #[serde(default)]
+    calendar: Level,
+    #[serde(default)]
+    tasks: Level,
     #[serde(default)]
     mail: MailAccess,
 }
@@ -373,10 +312,8 @@ impl Config {
                 source,
             })
         };
-        let unreadable = |e: toml::de::Error| invalid(e.message().to_string());
-        let mut table: toml::Table = toml::from_str(&read(path)?).map_err(unreadable)?;
-        let removed = strip_removed(&mut table);
-        let raw: RawConfig = table.try_into().map_err(unreadable)?;
+        let raw: RawConfig =
+            toml::from_str(&read(path)?).map_err(|e| invalid(e.message().to_string()))?;
 
         let url = raw.stalwart.url;
         match url.scheme() {
@@ -406,17 +343,6 @@ impl Config {
                 ));
             }
         }
-        warnings.extend(removed);
-        let password_expires = raw
-            .stalwart
-            .password_expires
-            .as_deref()
-            .map(|d| {
-                chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| {
-                    invalid(format!("stalwart.password_expires {d:?} is not YYYY-MM-DD"))
-                })
-            })
-            .transpose()?;
         let limits = raw.limits.checked()?;
         let password = read(&password_path)?
             .trim_end_matches(['\r', '\n'])
@@ -453,7 +379,6 @@ impl Config {
             default_task_collection: raw.default_task_collection,
             limits,
             mail,
-            password_expires,
             warnings,
         })
     }
@@ -474,18 +399,17 @@ fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
             return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
         }
         let sha256 = parse_hash(&k.name, &k.sha256)?;
-        let (calendar, tasks) = resolve_levels(k.access, k.calendar, k.tasks);
-        if grants_nothing(calendar, tasks, k.mail) {
+        if grants_nothing(k.calendar, k.tasks, k.mail) {
             return Err(invalid(format!(
-                "key \"{}\" grants nothing: set access, calendar, tasks or mail",
+                "key \"{}\" grants nothing: set calendar, tasks or mail",
                 k.name
             )));
         }
         keys.push(KeyConfig {
             name: k.name,
             sha256,
-            calendar,
-            tasks,
+            calendar: k.calendar,
+            tasks: k.tasks,
             mail: k.mail,
         });
     }
@@ -554,31 +478,6 @@ impl Config {
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
-
-    /// The day the app password expired, if `stalwart.password_expires`
-    /// is before `today`. On the day itself it still counts as good.
-    pub fn password_expired(&self, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
-        self.password_expires.filter(|expires| *expires < today)
-    }
-
-    /// A warning when the app password expires within 14 days or has expired.
-    pub fn expiry_warning(&self, today: chrono::NaiveDate) -> Option<String> {
-        let expires = self.password_expires?;
-        let days = (expires - today).num_days();
-        if self.password_expired(today).is_some() {
-            Some(format!(
-                "the Stalwart app password expired on {expires} (stalwart.password_expires): \
-                 nothing is sent to Stalwart; create a new one, put its date in the \
-                 configuration and restart"
-            ))
-        } else if days <= 14 {
-            Some(format!(
-                "the Stalwart app password expires on {expires} (in {days} days); rotate it"
-            ))
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -603,7 +502,10 @@ mod tests {
     }
 
     fn key(name: &str) -> String {
-        format!("[[keys]]\nname = \"{name}\"\nsha256 = \"{HASH}\"\naccess = \"write\"\n")
+        format!(
+            "[[keys]]\nname = \"{name}\"\nsha256 = \"{HASH}\"\ncalendar = \"write\"\n\
+             tasks = \"write\"\n"
+        )
     }
 
     fn load(toml: &str) -> Result<Config, ConfigError> {
@@ -684,7 +586,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_hash() {
-        let keys = "[[keys]]\nname = \"c\"\nsha256 = \"abc\"\naccess = \"read\"\n";
+        let keys = "[[keys]]\nname = \"c\"\nsha256 = \"abc\"\ncalendar = \"read\"\n";
         assert!(load(&base("https://mail.example.com", "", keys, "UTC")).is_err());
     }
 
@@ -747,36 +649,19 @@ mod tests {
     }
 
     #[test]
-    fn access_sets_both_sides() {
+    fn a_key_names_each_level() {
         assert_eq!(
-            levels_of("access = \"read\""),
-            (Level::Read, Level::Read, MailAccess::None)
+            levels_of("calendar = \"write\"\ntasks = \"read\""),
+            (Level::Write, Level::Read, MailAccess::None)
         );
         assert_eq!(
-            levels_of("access = \"write\""),
-            (Level::Write, Level::Write, MailAccess::None)
+            levels_of("calendar = \"none\"\ntasks = \"write\"\nmail = \"send\""),
+            (Level::None, Level::Write, MailAccess::Send)
         );
     }
 
     #[test]
-    fn explicit_level_overrides_access() {
-        assert_eq!(
-            levels_of("access = \"write\"\ntasks = \"read\""),
-            (Level::Write, Level::Read, MailAccess::None)
-        );
-        assert_eq!(
-            levels_of("access = \"read\"\ncalendar = \"write\""),
-            (Level::Write, Level::Read, MailAccess::None)
-        );
-        // An explicit "none" takes a side away from the shorthand.
-        assert_eq!(
-            levels_of("access = \"write\"\ncalendar = \"none\""),
-            (Level::None, Level::Write, MailAccess::None)
-        );
-    }
-
-    #[test]
-    fn absent_levels_are_none_without_access() {
+    fn a_level_left_out_is_none() {
         assert_eq!(
             levels_of("tasks = \"write\""),
             (Level::None, Level::Write, MailAccess::None)
@@ -794,16 +679,14 @@ mod tests {
             "mail = \"none\"",
             "calendar = \"none\"\ntasks = \"none\"",
             "calendar = \"none\"\ntasks = \"none\"\nmail = \"none\"",
-            // The shorthand, taken away again on both sides.
-            "access = \"write\"\ncalendar = \"none\"\ntasks = \"none\"",
         ] {
             let err = load(&bare_key(levels)).expect_err(levels).to_string();
             assert!(
                 err.contains("key \"c\" grants nothing"),
                 "{levels:?}: {err}"
             );
-            // What to set is named, the shorthand included.
-            assert!(err.contains("access"), "{levels:?}: {err}");
+            // What to set is named.
+            assert!(err.contains("calendar, tasks or mail"), "{levels:?}: {err}");
         }
     }
 
@@ -820,20 +703,18 @@ mod tests {
     #[test]
     fn unknown_level_is_rejected() {
         for levels in [
-            "access = \"admin\"",
             "tasks = \"admin\"",
             "calendar = \"admin\"",
             // Mail's "send" is no calendar or tasks level.
             "tasks = \"send\"",
-            "access = \"none\"",
-            "access = \"read\"\ntasks = \"Write\"",
+            "calendar = \"read\"\ntasks = \"Write\"",
         ] {
             assert!(load(&bare_key(levels)).is_err(), "{levels:?}");
         }
     }
 
     fn key_with(extra: &str) -> String {
-        format!("[[keys]]\nname = \"m\"\nsha256 = \"{HASH}\"\naccess = \"read\"\n{extra}\n")
+        format!("[[keys]]\nname = \"m\"\nsha256 = \"{HASH}\"\ncalendar = \"read\"\n{extra}\n")
     }
 
     fn with_mail(table: &str) -> Result<Config, ConfigError> {
@@ -981,17 +862,13 @@ mod tests {
             (300, 50)
         );
         let toml = format!(
-            "limits = {{ writes_per_day = 5, deletes_per_day = 2, header_timeout_secs = 3 }}\n{}",
+            "limits = {{ writes_per_day = 5, deletes_per_day = 2 }}\n{}",
             base("https://mail.example.com", "", &key("c"), "UTC")
         );
         let cfg = load(&toml).unwrap();
         assert_eq!(
-            (
-                cfg.limits.writes_per_day,
-                cfg.limits.deletes_per_day,
-                cfg.limits.header_timeout_secs
-            ),
-            (5, 2, 3)
+            (cfg.limits.writes_per_day, cfg.limits.deletes_per_day),
+            (5, 2)
         );
         for bad in [0u32, 100_001] {
             let toml = format!(
@@ -1003,59 +880,29 @@ mod tests {
         }
     }
 
-    /// Keys of earlier versions do not stop the server: they are ignored
-    /// and named in a warning.
+    /// Settings of earlier versions are unknown settings: nothing is
+    /// deployed that has them, so none is accepted and ignored.
     #[test]
-    fn removed_keys_are_accepted_with_a_warning() {
-        let plain = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
-        let unused = |cfg: &Config| -> Vec<String> {
-            let named = |w: &&String| w.starts_with("no longer used");
-            cfg.warnings().iter().filter(named).cloned().collect()
-        };
-        assert!(unused(&plain).is_empty(), "{:?}", plain.warnings());
-        let toml = format!(
-            "limits = {{ calls_per_minute = 120, deletes_per_day = 7 }}\n\
-             mail.authserv_id = \"mx.example.com\"\n{}",
-            base("https://mail.example.com", "", &key("c"), "UTC")
-        );
-        let cfg = load(&toml).unwrap();
-        assert_eq!(cfg.limits.deletes_per_day, 7, "the rest still counts");
-        assert_eq!(
-            unused(&cfg),
-            [
-                "no longer used: limits.calls_per_minute (remove it from the configuration)",
-                "no longer used: mail.authserv_id (remove it from the configuration)"
-            ]
-        );
-        // Whatever they were set to.
-        let odd = format!(
-            "limits.calls_per_minute = 0\nmail.authserv_id = \"\"\n{}",
-            base("https://mail.example.com", "", &key("c"), "UTC")
-        );
-        assert_eq!(unused(&load(&odd).unwrap()).len(), 2);
-    }
-
-    #[test]
-    fn password_expiry_warnings() {
-        let toml = base(
+    fn settings_of_earlier_versions_are_rejected() {
+        let plain = || base("https://mail.example.com", "", &key("c"), "UTC");
+        for earlier in [
+            "limits.calls_per_minute = 120",
+            "limits.header_timeout_secs = 10",
+            "mail.authserv_id = \"mx.example.com\"",
+        ] {
+            let toml = format!("{earlier}\n{}", plain());
+            assert!(load(&toml).is_err(), "{earlier}");
+        }
+        let expiry = base(
             "https://mail.example.com",
             "password_expires = \"2027-01-10\"",
             &key("c"),
             "UTC",
         );
-        let cfg = load(&toml).unwrap();
-        let day = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
-        assert!(cfg.expiry_warning(day("2026-12-01")).is_none(), "far away");
-        assert!(
-            cfg.expiry_warning(day("2026-12-30"))
-                .unwrap()
-                .contains("expires on 2027-01-10")
-        );
-        assert!(
-            cfg.expiry_warning(day("2027-01-11"))
-                .unwrap()
-                .contains("expired")
-        );
+        assert!(load(&expiry).is_err());
+        // The shorthand for both sides of a key.
+        assert!(load(&bare_key("access = \"write\"")).is_err());
+        assert!(load(&plain()).is_ok(), "the control");
     }
 
     #[test]

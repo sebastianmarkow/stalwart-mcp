@@ -39,6 +39,10 @@ impl TestServer {
     }
 }
 
+/// A key's lines for the same level on the calendar and on tasks.
+const BOTH_WRITE: &str = "calendar = \"write\"\ntasks = \"write\"\n";
+const BOTH_READ: &str = "calendar = \"read\"\ntasks = \"read\"\n";
+
 /// Starts the server against `stalwart_url` with the given account and app
 /// password. `extra_toml` is prepended to the generated configuration.
 pub async fn spawn(
@@ -65,13 +69,13 @@ pub async fn spawn(
         "{extra_toml}\nlisten = \"{addr}\"\ndefault_timezone = \"Europe/Berlin\"\n\
          [stalwart]\nurl = \"{stalwart_url}\"\nusername = \"{user}\"\n\
          password_file = \"app-password\"\nallow_insecure_http = true\n\
-         [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\naccess = \"write\"\n\
-         [[keys]]\nname = \"test-reader\"\nsha256 = \"{read_hash}\"\naccess = \"read\"\n\
-         [[keys]]\nname = \"test-mail-reader\"\nsha256 = \"{mail_hash}\"\naccess = \"read\"\n\
+         [[keys]]\nname = \"test-client\"\nsha256 = \"{hash}\"\n{BOTH_WRITE}\
+         [[keys]]\nname = \"test-reader\"\nsha256 = \"{read_hash}\"\n{BOTH_READ}\
+         [[keys]]\nname = \"test-mail-reader\"\nsha256 = \"{mail_hash}\"\n{BOTH_READ}\
          mail = \"read\"\n\
-         [[keys]]\nname = \"test-mail-writer\"\nsha256 = \"{write_hash}\"\naccess = \"read\"\n\
+         [[keys]]\nname = \"test-mail-writer\"\nsha256 = \"{write_hash}\"\n{BOTH_READ}\
          mail = \"write\"\n\
-         [[keys]]\nname = \"test-mail-sender\"\nsha256 = \"{send_hash}\"\naccess = \"read\"\n\
+         [[keys]]\nname = \"test-mail-sender\"\nsha256 = \"{send_hash}\"\n{BOTH_READ}\
          mail = \"send\"\n\
          [[keys]]\nname = \"test-calendar\"\nsha256 = \"{calendar_hash}\"\n\
          calendar = \"write\"\n\
@@ -83,10 +87,9 @@ pub async fn spawn(
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
-    let timeout = std::time::Duration::from_secs(cfg.limits.header_timeout_secs);
     let app = stalwart_mcp::http::router(Arc::new(cfg));
     tokio::spawn(async move {
-        stalwart_mcp::http::serve(listener, app, timeout, std::future::pending())
+        stalwart_mcp::http::serve(listener, app, std::future::pending())
             .await
             .unwrap()
     });

@@ -45,13 +45,15 @@ fn log_rejected(gate: &Gate) {
     }
 }
 
+/// Time a client has to send its request headers.
+pub const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Serves `app` until `shutdown` completes. Unlike `axum::serve`, a client
-/// gets `header_timeout` to send its request headers, and at most
+/// gets `HEADER_TIMEOUT` to send its request headers, and at most
 /// `MAX_CONNECTIONS` connections are open at once.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: Router,
-    header_timeout: std::time::Duration,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -63,7 +65,7 @@ pub async fn serve(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(header_timeout);
+        .header_read_timeout(HEADER_TIMEOUT);
     builder.http2().timer(TokioTimer::new());
     tokio::pin!(shutdown);
     loop {

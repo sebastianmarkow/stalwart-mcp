@@ -178,19 +178,15 @@ async fn healthz_needs_no_key() {
 #[tokio::test]
 async fn slow_headers_are_cut_off() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let s = spawn(
-        CLOSED,
-        "alice@example.com",
-        "unused",
-        "limits = { header_timeout_secs = 1 }",
-    )
-    .await;
+    let s = server().await;
     let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
     tcp.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
         .await
         .unwrap();
     let mut buf = [0u8; 256];
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), tcp.read(&mut buf)).await;
+    // The server gives a client `http::HEADER_TIMEOUT` for its headers.
+    let patience = stalwart_mcp::http::HEADER_TIMEOUT + std::time::Duration::from_secs(5);
+    let closed = tokio::time::timeout(patience, tcp.read(&mut buf)).await;
     assert!(
         closed.is_ok(),
         "the server must not keep a half-sent request open"

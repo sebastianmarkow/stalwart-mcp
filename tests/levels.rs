@@ -88,9 +88,9 @@ async fn mail_only_key_lists_no_calendar_tools() {
     assert_eq!(out["message"], "this key has no access to tasks");
 }
 
-/// Keys written with `access` see what they saw before the levels.
+/// Keys with the same level on both sides.
 #[tokio::test]
-async fn access_keys_unchanged() {
+async fn keys_with_both_sides() {
     let s = offline().await;
     let full = client(&s, &s.key).await;
     assert_eq!(

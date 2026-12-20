@@ -3,7 +3,15 @@ use std::process::Command;
 #[test]
 fn keygen_prints_key_and_matching_snippet() {
     let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
-        .args(["keygen", "--name", "claude-ai", "--access", "write"])
+        .args([
+            "keygen",
+            "--name",
+            "claude-ai",
+            "--calendar",
+            "write",
+            "--tasks",
+            "write",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -46,12 +54,12 @@ fn keygen(args: &[&str]) -> String {
 #[test]
 fn keygen_accepts_every_mail_level() {
     for level in ["none", "read", "write", "send"] {
-        let text = keygen(&["--name", "m", "--access", "read", "--mail", level]);
+        let text = keygen(&["--name", "m", "--tasks", "read", "--mail", level]);
         assert!(text.contains(&format!("mail = \"{level}\"")), "{text}");
     }
     let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
         .args([
-            "keygen", "--name", "m", "--access", "read", "--mail", "admin",
+            "keygen", "--name", "m", "--tasks", "read", "--mail", "admin",
         ])
         .output()
         .unwrap();
@@ -60,7 +68,7 @@ fn keygen_accepts_every_mail_level() {
 
 #[test]
 fn keygen_snippet_with_mail_is_a_valid_key_entry() {
-    let text = keygen(&["--name", "m", "--access", "read", "--mail", "read"]);
+    let text = keygen(&["--name", "m", "--tasks", "read", "--mail", "read"]);
     let snippet = &text[text.find("[[keys]]").unwrap()..];
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("pw"), "x").unwrap();
@@ -120,10 +128,9 @@ fn loaded(text: &str) -> stalwart_mcp::config::KeyConfig {
 }
 
 /// What keygen prints for a choice of levels, and what a server reads
-/// from it: a side that is `none` is left out, and `access` is written as
-/// the two levels it stands for.
+/// from it: a side that is `none` is left out.
 #[test]
-fn keygen_prints_the_resolved_levels() {
+fn keygen_prints_the_levels() {
     use Level::{None as No, Read, Write};
     use stalwart_mcp::config::{Level, MailAccess};
     /// Arguments, lines printed, words not printed, levels loaded.
@@ -133,27 +140,21 @@ fn keygen_prints_the_resolved_levels() {
         &'static [&'static str],
         (Level, Level, MailAccess),
     );
-    let cases: [Case; 5] = [
+    let cases: [Case; 4] = [
         (
             &["--tasks", "write"],
-            &["tasks = \"write\""],
-            &["calendar", "access"],
-            (No, Write, MailAccess::None),
-        ),
-        (
-            &["--access", "read"],
-            &["calendar = \"read\"", "tasks = \"read\""],
-            &["access = "],
-            (Read, Read, MailAccess::None),
-        ),
-        (
-            &["--access", "write", "--calendar", "none"],
             &["tasks = \"write\""],
             &["calendar"],
             (No, Write, MailAccess::None),
         ),
         (
-            &["--access", "read", "--tasks", "write"],
+            &["--tasks", "write", "--calendar", "none"],
+            &["tasks = \"write\""],
+            &["calendar"],
+            (No, Write, MailAccess::None),
+        ),
+        (
+            &["--calendar", "read", "--tasks", "write"],
             &["calendar = \"read\"", "tasks = \"write\""],
             &[],
             (Read, Write, MailAccess::None),
@@ -178,22 +179,26 @@ fn keygen_prints_the_resolved_levels() {
     }
 }
 
+/// There is no shorthand for both sides: a key names each level.
+#[test]
+fn keygen_has_no_access_shorthand() {
+    let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["keygen", "--name", "n", "--access", "write"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(stalwart_mcp::keys::PREFIX),
+        "no key is shown"
+    );
+}
+
 #[test]
 fn keygen_refuses_a_key_that_grants_nothing() {
     for args in [
         vec!["--name", "n"],
         vec!["--name", "n", "--mail", "none"],
         vec!["--name", "n", "--calendar", "none", "--tasks", "none"],
-        vec![
-            "--name",
-            "n",
-            "--access",
-            "write",
-            "--calendar",
-            "none",
-            "--tasks",
-            "none",
-        ],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
             .arg("keygen")
@@ -214,7 +219,7 @@ fn keygen_refuses_a_key_that_grants_nothing() {
 
 #[test]
 fn keygen_rejects_an_unknown_level() {
-    for flag in ["--calendar", "--tasks", "--access"] {
+    for flag in ["--calendar", "--tasks"] {
         let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
             .args(["keygen", "--name", "n", flag, "admin"])
             .output()

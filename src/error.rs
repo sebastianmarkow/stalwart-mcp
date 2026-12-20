@@ -7,10 +7,6 @@ pub enum ToolError {
     InvalidArgument(String),
     NotFound,
     UpstreamAuth,
-    /// The app password expired on this day, by the configuration: nothing
-    /// is sent to Stalwart. To a client it is `upstream_auth` with the
-    /// date.
-    PasswordExpired(chrono::NaiveDate),
     Upstream,
     /// Stalwart's answer was larger than this server reads. To a client it
     /// is an upstream error like any other; inside, it tells a tool to ask
@@ -43,7 +39,7 @@ impl ToolError {
             ToolError::InvalidId => "invalid_id",
             ToolError::InvalidArgument(_) => "invalid_argument",
             ToolError::NotFound => "not_found",
-            ToolError::UpstreamAuth | ToolError::PasswordExpired(_) => "upstream_auth",
+            ToolError::UpstreamAuth => "upstream_auth",
             ToolError::Upstream => "upstream_error",
             ToolError::UpstreamTooLarge => "upstream_error",
             ToolError::ReadOnlyKey => "read_only_key",
@@ -64,11 +60,6 @@ impl ToolError {
             ToolError::UpstreamAuth => "Stalwart rejected the server's app password (wrong, \
                 expired, or missing a permission this tool needs)"
                 .into(),
-            ToolError::PasswordExpired(date) => format!(
-                "the server's Stalwart app password expired on {date} \
-                 (stalwart.password_expires); nothing is sent to Stalwart until the \
-                 server has a new password and a new date"
-            ),
             ToolError::Upstream | ToolError::UpstreamTooLarge => {
                 "Stalwart could not be reached or answered with an error".into()
             }
@@ -112,13 +103,11 @@ mod tests {
     /// The code a client sees for each error; callers match on these.
     #[test]
     fn every_error_has_its_code() {
-        let expired = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
         for (error, code) in [
             (ToolError::InvalidId, "invalid_id"),
             (ToolError::invalid("x"), "invalid_argument"),
             (ToolError::NotFound, "not_found"),
             (ToolError::UpstreamAuth, "upstream_auth"),
-            (ToolError::PasswordExpired(expired), "upstream_auth"),
             (ToolError::Upstream, "upstream_error"),
             (ToolError::UpstreamTooLarge, "upstream_error"),
             (ToolError::ReadOnlyKey, "read_only_key"),
