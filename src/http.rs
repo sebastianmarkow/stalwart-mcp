@@ -19,12 +19,17 @@ struct Gate {
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
+    router_with(crate::tools::Ctx::new(cfg))
+}
+
+/// As `router`, over a context made elsewhere (a test sets its clock).
+pub fn router_with(ctx: crate::tools::Ctx) -> Router {
     let gate = Arc::new(Gate {
-        cfg: cfg.clone(),
+        cfg: ctx.cfg.clone(),
         rejected: Default::default(),
     });
     let mcp = Router::new()
-        .nest_service("/mcp", crate::mcp::service(cfg))
+        .nest_service("/mcp", crate::mcp::service_with(ctx))
         .layer(middleware::from_fn_with_state(gate, authenticate));
     Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))

@@ -51,6 +51,25 @@ pub async fn spawn(
     app_password: &str,
     extra_toml: &str,
 ) -> TestServer {
+    spawn_ahead(
+        stalwart_url,
+        user,
+        app_password,
+        extra_toml,
+        Default::default(),
+    )
+    .await
+}
+
+/// As `spawn`, with a clock that is `ahead` seconds ahead of the time: a
+/// test moves it to let time pass for the server.
+pub async fn spawn_ahead(
+    stalwart_url: &str,
+    user: &str,
+    app_password: &str,
+    extra_toml: &str,
+    ahead: Arc<std::sync::atomic::AtomicI64>,
+) -> TestServer {
     capture_logs();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app-password"), app_password).unwrap();
@@ -87,7 +106,12 @@ pub async fn spawn(
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
-    let app = stalwart_mcp::http::router(Arc::new(cfg));
+    let clock = move || {
+        let ahead = ahead.load(std::sync::atomic::Ordering::SeqCst);
+        chrono::Utc::now() + chrono::Duration::seconds(ahead)
+    };
+    let ctx = stalwart_mcp::tools::Ctx::with_clock(Arc::new(cfg), clock);
+    let app = stalwart_mcp::http::router_with(ctx);
     tokio::spawn(async move {
         stalwart_mcp::http::serve(listener, app, std::future::pending())
             .await

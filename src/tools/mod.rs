@@ -17,6 +17,7 @@ mod collections;
 mod events;
 pub(crate) mod item;
 mod mail;
+pub(crate) mod mail_confirm;
 mod mail_send;
 mod mail_write;
 mod tasks;
@@ -42,14 +43,17 @@ pub struct Ctx {
     writes: DayCounts,
     deletes: DayCounts,
     pub cfg: Arc<Config>,
-    /// What day it is (UTC), for the daily counts.
-    clock: Box<dyn Fn() -> chrono::NaiveDate + Send + Sync>,
+    /// What time it is: its UTC day is the one of the daily counts.
+    clock: Box<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
     pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
+    /// Issues and checks the states of send confirmations. Its key is made
+    /// when the process starts, so a restart ends every open confirmation.
+    pub(crate) confirm: mail_confirm::Signer,
 }
 
 /// Who calls a tool: the client's name (for the audit log) and its key's
@@ -178,7 +182,7 @@ impl Ctx {
                 ),
             ),
         };
-        let today = (self.clock)();
+        let today = self.today();
         if !counts.reserve(client, today, limit) {
             return Err(limit_reached);
         }
@@ -192,13 +196,23 @@ impl Ctx {
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
-        Ctx::with_clock(cfg, || chrono::Utc::now().date_naive())
+        Ctx::with_clock(cfg, chrono::Utc::now)
     }
 
-    /// As `new`, with `clock` saying what day it is (UTC).
+    /// The UTC day it is, for the daily counts.
+    pub(crate) fn today(&self) -> chrono::NaiveDate {
+        (self.clock)().date_naive()
+    }
+
+    /// The time in Unix seconds, for how long a confirmation is good.
+    pub(crate) fn unix_now(&self) -> i64 {
+        (self.clock)().timestamp()
+    }
+
+    /// As `new`, with `clock` saying what time it is.
     pub fn with_clock(
         cfg: Arc<Config>,
-        clock: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
+        clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
     ) -> Ctx {
         Ctx {
             cfg,
@@ -209,6 +223,7 @@ impl Ctx {
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
             sending: Default::default(),
+            confirm: mail_confirm::Signer::random(),
         }
     }
 
@@ -545,12 +560,31 @@ pub fn specs() -> &'static [ToolSpec] {
     &SPECS
 }
 
+/// What a tool call ends with, when it is no error.
+pub enum Reply {
+    /// The tool's result.
+    Done(Value),
+    /// Nothing was done yet: the person at the client is asked first
+    /// (`send_draft`), and the client calls again with the answer.
+    Ask(mail_confirm::Question),
+}
+
+/// Runs the tool `name`. `round` is what the call says about confirmation
+/// by the person; `send_draft` alone reads it.
 pub async fn call(
     ctx: &Ctx,
     caller: Caller<'_>,
     name: &str,
     args: Value,
-) -> Result<Value, ToolError> {
+    round: mail_confirm::Round,
+) -> Result<Reply, ToolError> {
+    if name == "send_draft" {
+        return mail_send::send_draft(ctx, caller, args, round).await;
+    }
+    done(ctx, caller, name, args).await.map(Reply::Done)
+}
+
+async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<Value, ToolError> {
     match name {
         "list_collections" => collections::call(ctx, caller, args).await,
         "list_events" => events::call(ctx, caller, args).await,
@@ -568,7 +602,6 @@ pub async fn call(
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
         "update_email" => mail_write::update_email(ctx, caller, args).await,
-        "send_draft" => mail_send::send_draft(ctx, caller, args).await,
         other => Err(ToolError::invalid(format!("unknown tool {other:?}"))),
     }
 }
@@ -751,7 +784,8 @@ mod tests {
         );
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
-        Ctx::with_clock(Arc::new(Config::load(&path).unwrap()), clock)
+        let noon = move || clock().and_hms_opt(12, 0, 0).unwrap().and_utc();
+        Ctx::with_clock(Arc::new(Config::load(&path).unwrap()), noon)
     }
 
     fn day(n: u32) -> chrono::NaiveDate {
@@ -892,6 +926,9 @@ mod tests {
         let send = specs().iter().find(|s| s.name == "send_draft").unwrap();
         assert!(send.description.contains("show the user the draft"));
         assert!(send.description.contains("explicit yes"));
+        // And what an agent does after a no in the confirmation form.
+        assert!(send.description.contains("not_confirmed"));
+        assert!(send.description.contains("do not call again unasked"));
     }
 
     /// Every schema object of a tool's input, with the path to it.
