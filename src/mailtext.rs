@@ -82,6 +82,21 @@ enum Svg {
     ForeignObject,
 }
 
+impl Svg {
+    /// What an element of this name is in an SVG, if anything.
+    fn of(name: &str) -> Option<Svg> {
+        if name.eq_ignore_ascii_case("svg") {
+            Some(Svg::Root)
+        } else if one_of(&SVG_TEXT, name) {
+            Some(Svg::Text)
+        } else if name.eq_ignore_ascii_case("foreignobject") {
+            Some(Svg::ForeignObject)
+        } else {
+            None
+        }
+    }
+}
+
 /// Elements with content that is not HTML, where `<![CDATA[ … ]]>` is text.
 const FOREIGN: [&str; 2] = ["svg", "math"];
 
@@ -173,7 +188,7 @@ impl<'a> Reader<'a> {
                 self.at += 2;
                 let name = self.name();
                 // An end tag that never ends takes the rest with it.
-                self.attributes();
+                self.tag(name);
                 Some(Token::End(name))
             }
             (Some(b'/'), Some(b'>')) => {
@@ -188,16 +203,8 @@ impl<'a> Reader<'a> {
             (Some(c), _) if c.is_ascii_alphabetic() => {
                 self.at += 1;
                 let name = self.name();
-                match self.attributes() {
-                    Some((hidden, open, self_closing)) => Some(Token::Start(Tag {
-                        name,
-                        hidden,
-                        open,
-                        self_closing,
-                    })),
-                    // A start tag that never ends is no tag; the rest is gone.
-                    None => Some(Token::Nothing),
-                }
+                // A start tag that never ends is no tag; the rest is gone.
+                Some(self.tag(name).map_or(Token::Nothing, Token::Start))
             }
             // A `<` that starts nothing is text.
             _ => {
@@ -217,11 +224,11 @@ impl<'a> Reader<'a> {
         &rest[..end]
     }
 
-    /// Reads the attributes of a tag to its closing `>`, quoted values as a
-    /// browser reads them: whether the element is hidden, and whether it has
-    /// `open`, and whether the tag ends in `/>`. None when the input ends
-    /// inside the tag.
-    fn attributes(&mut self) -> Option<(bool, bool, bool)> {
+    /// Reads the attributes of the tag `name` to its closing `>`, quoted
+    /// values as a browser reads them: whether the element is hidden,
+    /// whether it has `open`, and whether the tag ends in `/>`. None when
+    /// the input ends inside the tag.
+    fn tag(&mut self, name: &'a str) -> Option<Tag<'a>> {
         let b = self.html.as_bytes();
         let mut i = self.at;
         let (mut hidden, mut open, mut styled) = (false, false, false);
@@ -236,7 +243,12 @@ impl<'a> Reader<'a> {
             }
             if b[i] == b'>' {
                 i += 1;
-                break Some((hidden, open, slash));
+                break Some(Tag {
+                    name,
+                    hidden,
+                    open,
+                    self_closing: slash,
+                });
             }
             // An attribute name may start with `=`.
             let name_start = i;
@@ -245,7 +257,7 @@ impl<'a> Reader<'a> {
             {
                 i += 1;
             }
-            let name = &self.html[name_start..i];
+            let attribute = &self.html[name_start..i];
             while i < b.len() && b[i].is_ascii_whitespace() {
                 i += 1;
             }
@@ -275,11 +287,11 @@ impl<'a> Reader<'a> {
                     value = &self.html[from..i];
                 }
             }
-            if name.eq_ignore_ascii_case("hidden") {
+            if attribute.eq_ignore_ascii_case("hidden") {
                 hidden = true;
-            } else if name.eq_ignore_ascii_case("open") {
+            } else if attribute.eq_ignore_ascii_case("open") {
                 open = true;
-            } else if name.eq_ignore_ascii_case("style") && !styled {
+            } else if attribute.eq_ignore_ascii_case("style") && !styled {
                 styled = true;
                 hidden |= style_hides(value);
             }
@@ -324,27 +336,15 @@ impl<'a> Reader<'a> {
 /// or clipping, or by a size that is small but not zero.
 fn visible_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    // The element being left out, and how many of its name are open.
-    let mut skipping: Option<(&str, usize)> = None;
-    // Within it: the opaque elements that are open, innermost last, each
-    // with how many of its name are open. While there are any, only the
-    // innermost one's end tag counts.
-    let mut opaque: Vec<(&str, usize)> = Vec::new();
-    // The SVG elements that are open, innermost last (see `Svg`). An HTML
-    // tag inside an `svg` ends it in a browser; here the `svg` goes on to
-    // its end tag, which errs on the side of leaving text out.
-    let mut svg: Vec<Svg> = Vec::new();
-    // How many of each kind are open, so an end tag for a kind that is not
-    // open costs nothing.
-    let mut svg_open = [0usize; 3];
-    let drawn = |svg: &[Svg]| svg.last() != Some(&Svg::Root);
+    let mut open = Open::default();
     let mut reader = Reader {
         html,
         at: 0,
         cdata_is_text: false,
     };
     loop {
-        reader.cdata_is_text = opaque
+        reader.cdata_is_text = open
+            .opaque
             .last()
             .is_some_and(|(name, _)| one_of(&FOREIGN, name));
         let Some(token) = reader.next() else {
@@ -353,7 +353,7 @@ fn visible_html(html: &str) -> String {
         match token {
             Token::Nothing => {}
             Token::Text(text) => {
-                if skipping.is_none() && drawn(&svg) {
+                if open.shows_text() {
                     out.push_str(&text.replace('<', "&lt;"));
                 }
             }
@@ -369,7 +369,7 @@ fn visible_html(html: &str) -> String {
                     reader.raw(name);
                 } else if one_of(&RAW_SHOWN, name) {
                     let content = reader.raw(name);
-                    if skipping.is_none() && !tag.hidden && drawn(&svg) {
+                    if open.shows_text() && !tag.hidden {
                         // `xmp` shows its text as written; in a `textarea`
                         // entities still count.
                         let content = if name.eq_ignore_ascii_case("xmp") {
@@ -383,22 +383,11 @@ fn visible_html(html: &str) -> String {
                     // Everything after it is text.
                     let content = reader.rest();
                     reader.at = html.len();
-                    if skipping.is_none() && !tag.hidden && drawn(&svg) {
+                    if open.shows_text() && !tag.hidden {
                         out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
                     }
-                } else if let Some((skipped, depth)) = &mut skipping {
-                    if let Some((inner, inner_depth)) = opaque.last_mut()
-                        && name.eq_ignore_ascii_case(inner)
-                    {
-                        *inner_depth += 1;
-                    } else if one_of(&OPAQUE, name) && !name.eq_ignore_ascii_case(skipped) {
-                        opaque.push((name, 1));
-                    } else if opaque.is_empty()
-                        && name.eq_ignore_ascii_case(skipped)
-                        && !one_of(&VOID, name)
-                    {
-                        *depth += 1;
-                    }
+                } else if open.skipping.is_some() {
+                    open.start_in_skipped(name);
                 } else if one_of(&VOID, name) {
                     if !tag.hidden {
                         out.push_str(if name.eq_ignore_ascii_case("br") {
@@ -411,68 +400,21 @@ fn visible_html(html: &str) -> String {
                     || (one_of(&NEVER_RENDERED, name)
                         && !(name.eq_ignore_ascii_case("dialog") && tag.open))
                 {
-                    skipping = Some((name, 1));
+                    open.skipping = Some((name, 1));
                 } else {
                     if !tag.self_closing {
-                        let opens = if name.eq_ignore_ascii_case("svg") {
-                            Some(Svg::Root)
-                        } else if svg.is_empty() {
-                            None
-                        } else if one_of(&SVG_TEXT, name) {
-                            Some(Svg::Text)
-                        } else if name.eq_ignore_ascii_case("foreignobject") {
-                            Some(Svg::ForeignObject)
-                        } else {
-                            None
-                        };
-                        if let Some(kind) = opens {
-                            svg.push(kind);
-                            svg_open[kind as usize] += 1;
-                        }
+                        open.start_svg(name);
                     }
                     out.push_str("<x>");
                 }
             }
-            Token::End(name) => match &mut skipping {
-                Some((skipped, depth)) => {
-                    if let Some((inner, inner_depth)) = opaque.last_mut() {
-                        if name.eq_ignore_ascii_case(inner) {
-                            *inner_depth -= 1;
-                            if *inner_depth == 0 {
-                                opaque.pop();
-                            }
-                        }
-                    } else if name.eq_ignore_ascii_case(skipped) {
-                        *depth -= 1;
-                        if *depth == 0 {
-                            skipping = None;
-                            out.push_str("<x>");
-                        }
+            Token::End(name) => {
+                if open.skipping.is_some() {
+                    if open.end_in_skipped(name) {
+                        out.push_str("<x>");
                     }
-                }
-                None => {
-                    // An end tag closes the innermost element of its kind,
-                    // with what is open inside it.
-                    let closes = if name.eq_ignore_ascii_case("svg") {
-                        Some(Svg::Root)
-                    } else if one_of(&SVG_TEXT, name) {
-                        Some(Svg::Text)
-                    } else if name.eq_ignore_ascii_case("foreignobject") {
-                        Some(Svg::ForeignObject)
-                    } else {
-                        None
-                    };
-                    if let Some(kind) = closes
-                        && svg_open[kind as usize] > 0
-                    {
-                        // Everything looked at here is closed with it.
-                        while let Some(open) = svg.pop() {
-                            svg_open[open as usize] -= 1;
-                            if open == kind {
-                                break;
-                            }
-                        }
-                    }
+                } else {
+                    open.end_svg(name);
                     out.push_str(if name.eq_ignore_ascii_case("p") {
                         "</p>"
                     } else if name.eq_ignore_ascii_case("br") {
@@ -482,10 +424,104 @@ fn visible_html(html: &str) -> String {
                         "<x>"
                     });
                 }
-            },
+            }
         }
     }
     out
+}
+
+/// What is open at a point of the HTML, as far as it decides what is shown.
+#[derive(Default)]
+struct Open<'a> {
+    /// The element being left out, and how many of its name are open.
+    skipping: Option<(&'a str, usize)>,
+    /// Within it: the opaque elements that are open, innermost last, each
+    /// with how many of its name are open. While there are any, only the
+    /// innermost one's end tag counts.
+    opaque: Vec<(&'a str, usize)>,
+    /// The SVG elements that are open, innermost last (see `Svg`). An HTML
+    /// tag inside an `svg` ends it in a browser; here the `svg` goes on to
+    /// its end tag, which errs on the side of leaving text out.
+    svg: Vec<Svg>,
+    /// How many of each kind are open, so an end tag for a kind that is not
+    /// open costs nothing.
+    svg_open: [usize; 3],
+}
+
+impl<'a> Open<'a> {
+    /// Whether text here is shown: outside an element that is left out,
+    /// and not directly in an `svg`, where text is not drawn.
+    fn shows_text(&self) -> bool {
+        self.skipping.is_none() && self.svg.last() != Some(&Svg::Root)
+    }
+
+    /// A start tag inside the element that is left out.
+    fn start_in_skipped(&mut self, name: &'a str) {
+        let Some((skipped, depth)) = &mut self.skipping else {
+            return;
+        };
+        if let Some((inner, inner_depth)) = self.opaque.last_mut()
+            && name.eq_ignore_ascii_case(inner)
+        {
+            *inner_depth += 1;
+        } else if one_of(&OPAQUE, name) && !name.eq_ignore_ascii_case(skipped) {
+            self.opaque.push((name, 1));
+        } else if self.opaque.is_empty()
+            && name.eq_ignore_ascii_case(skipped)
+            && !one_of(&VOID, name)
+        {
+            *depth += 1;
+        }
+    }
+
+    /// An end tag inside the element that is left out. True when it ends
+    /// that element.
+    fn end_in_skipped(&mut self, name: &str) -> bool {
+        let Some((skipped, depth)) = &mut self.skipping else {
+            return false;
+        };
+        if let Some((inner, inner_depth)) = self.opaque.last_mut() {
+            if name.eq_ignore_ascii_case(inner) {
+                *inner_depth -= 1;
+                if *inner_depth == 0 {
+                    self.opaque.pop();
+                }
+            }
+        } else if name.eq_ignore_ascii_case(skipped) {
+            *depth -= 1;
+            if *depth == 0 {
+                self.skipping = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A start tag that is shown: inside an `svg` (or as one), it opens
+    /// what `Svg::of` says it is.
+    fn start_svg(&mut self, name: &str) {
+        let opens = Svg::of(name).filter(|kind| *kind == Svg::Root || !self.svg.is_empty());
+        if let Some(kind) = opens {
+            self.svg.push(kind);
+            self.svg_open[kind as usize] += 1;
+        }
+    }
+
+    /// An end tag that is shown: it closes the innermost element of its
+    /// kind, with what is open inside it.
+    fn end_svg(&mut self, name: &str) {
+        if let Some(kind) = Svg::of(name)
+            && self.svg_open[kind as usize] > 0
+        {
+            // Everything looked at here is closed with it.
+            while let Some(open) = self.svg.pop() {
+                self.svg_open[open as usize] -= 1;
+                if open == kind {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Bytes of a style value that are read.
