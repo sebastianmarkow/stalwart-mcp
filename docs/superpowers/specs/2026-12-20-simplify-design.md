@@ -109,3 +109,27 @@ write gives its count back, reads are not counted; two identical
 `create_draft` calls make two drafts with different Message-IDs; both old
 config keys load with a warning; an expired password sends zero requests
 upstream.
+
+## Follow-up: code-quality pass (2026-12-20)
+
+A read-only review of the result led to a pass that restructures code and
+tests without changing behaviour, except for these calls by the owner:
+
+1. **`list_events` and `list_tasks` refuse a `limit` out of range**
+   (below 1 or above 500) with `invalid_argument`, as the mail tools do.
+   Before, it was replaced by the nearest bound without a word.
+2. **Budgets that count bytes say so.** `fit` and the raw-text checks use
+   `RESULT_BUDGET_BYTES` and `LIST_RESERVE_BYTES`; the counting (bytes, the
+   stricter of the two) is unchanged. `RESULT_BUDGET_CHARS` stays for the
+   mail results, which count characters.
+3. **The JMAP client is https-only when Stalwart's URL is https**, like the
+   CalDAV client. `allow_insecure_http` still works for tests.
+4. **`create_event` and `create_task` keep `idempotency_key`.**
+
+Two smaller effects of giving both clients one way to Stalwart
+(`upstream::Upstream`): the CalDAV client recognises the concurrency
+limit by its JSON problem, as the JMAP client did, and answers a rejected
+app password with `upstream_auth` without reading the response body.
+
+Of the tests named above, "concurrent writes stay within the budget" is
+now a unit test of `Ctx::counted`; one live test per budget remains.

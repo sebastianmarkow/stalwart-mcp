@@ -169,7 +169,8 @@ The mail tools use JMAP (RFC 8620/8621) with the same app password as CalDAV.
 - `apiUrl` names the host the server calls itself (in a container, its id),
   which a client may not be able to reach [O]. stalwart-mcp joins the path
   onto the configured URL, never sends the app password to a host named in a
-  response, and does not follow redirects [T].
+  response, and does not follow redirects [T]. Like the CalDAV client it
+  sends nothing over plain http when the configured URL is https [T].
 - **The session depends on the credential** [T]: `primaryAccounts` and
   `accountCapabilities` list only the capabilities the credential has
   permissions for. A calendar-only app password gets a session without a
@@ -530,7 +531,8 @@ limit gets `400` `application/problem+json` with
 `{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}`
 [T]. A slot is held while a request body uploads [R]. stalwart-mcp sends at
 most 3 requests at once (2 over CalDAV, 1 over JMAP), holds no slot while backing off, and retries a refused
-one (50 ms doubling to 1.6 s, with jitter). Separately, 1000 authenticated HTTP
+one (50 ms doubling to 1.6 s, with jitter). Both clients recognise the refusal
+by that JSON problem, not by its status alone. Separately, 1000 authenticated HTTP
 requests per minute per account are allowed; more get 429 [R]. stalwart-mcp
 does not limit its calls per minute: a tool call is several requests, so a
 count of calls would not hold that limit, and a 429 is not a failed login and
