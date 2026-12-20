@@ -222,3 +222,55 @@ async fn waiting_requests_are_not_sent_after_a_rejection() {
     }
     assert_eq!(s.others.load(Ordering::SeqCst), 1);
 }
+
+/// A tool context as the server builds it at startup, for the stand-in and
+/// with this `stalwart.password_expires`.
+fn context(s: &StandIn, password_expires: &str) -> stalwart_mcp::tools::Ctx {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app-password"), "expired").unwrap();
+    let toml = format!(
+        "default_timezone = \"UTC\"\n[stalwart]\nurl = \"{}\"\n\
+         username = \"alice@example.com\"\npassword_file = \"app-password\"\n\
+         allow_insecure_http = true\npassword_expires = \"{password_expires}\"\n\
+         [[keys]]\nname = \"c\"\nsha256 = \"{}\"\naccess = \"read\"\nmail = \"read\"\n",
+        s.cfg.url,
+        "0".repeat(64)
+    );
+    std::fs::write(dir.path().join("config.toml"), toml).unwrap();
+    let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    stalwart_mcp::tools::Ctx::new(Arc::new(cfg))
+}
+
+async fn read_calls(ctx: &stalwart_mcp::tools::Ctx) -> Vec<Result<serde_json::Value, ToolError>> {
+    use stalwart_mcp::config::{Level, MailAccess};
+    let caller = stalwart_mcp::tools::Caller {
+        name: "c",
+        calendar: Level::Read,
+        tasks: Level::Read,
+        mail: MailAccess::Read,
+    };
+    let mut out = Vec::new();
+    for tool in ["list_collections", "list_mailboxes", "list_collections"] {
+        out.push(stalwart_mcp::tools::call(ctx, caller, tool, serde_json::json!({})).await);
+    }
+    out
+}
+
+/// A password the configuration says has expired is not tried: every
+/// restart would otherwise add failed logins toward Stalwart's ban.
+#[tokio::test]
+async fn a_password_known_to_be_expired_is_not_tried_at_startup() {
+    let s = StandIn::start(401, 401).await;
+    let ctx = context(&s, "2020-01-01");
+    for result in read_calls(&ctx).await {
+        assert_eq!(result, Err(ToolError::UpstreamAuth));
+    }
+    assert_eq!(s.hits(), 0, "no request reached Stalwart");
+    assert!(ToolError::UpstreamAuth.message().contains("expired"));
+
+    // The control: a date that is still ahead changes nothing.
+    let s = StandIn::start(401, 401).await;
+    let ctx = context(&s, "2999-01-01");
+    let _ = read_calls(&ctx).await;
+    assert_eq!(s.hits(), 1, "the first login is tried, then the pause");
+}

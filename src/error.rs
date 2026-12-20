@@ -57,8 +57,8 @@ impl ToolError {
             ToolError::InvalidId => "the id is not valid for this account".into(),
             ToolError::InvalidArgument(m) => m.clone(),
             ToolError::NotFound => "no such item".into(),
-            ToolError::UpstreamAuth => "Stalwart rejected the server's app password (wrong, \
-                expired, or missing a permission this tool needs)"
+            ToolError::UpstreamAuth => "Stalwart does not accept the server's app password \
+                (wrong, expired, or missing a permission this tool needs)"
                 .into(),
             ToolError::Upstream | ToolError::UpstreamTooLarge => {
                 "Stalwart could not be reached or answered with an error".into()

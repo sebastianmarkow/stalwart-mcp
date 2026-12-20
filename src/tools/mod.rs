@@ -155,6 +155,13 @@ impl Ctx {
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
+        // A password known to have expired is not tried: each failed login
+        // counts toward Stalwart's ban. The latch starts as after a
+        // rejection, so a wrong date costs one pause, not the server.
+        let latch = AuthLatch::default();
+        if cfg.password_expired(chrono::Utc::now().date_naive()) {
+            latch.trip();
+        }
         Ctx {
             item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
@@ -162,7 +169,7 @@ impl Ctx {
             writes: Default::default(),
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
-            latch: Arc::new(AuthLatch::default()),
+            latch: Arc::new(latch),
             sending: Default::default(),
         }
     }

@@ -35,7 +35,9 @@ url = "https://mail.example.com"
 username = "alice@example.com"
 # A Stalwart app password limited to calendar permissions (docs/stalwart-notes.md).
 password_file = "stalwart-app-password"
-# The app password's expiry date; the server warns 14 days ahead.
+# The app password's expiry date; the server warns 14 days ahead. Once the
+# date has passed, a server started then does not log in for 30 minutes (each
+# failed login counts toward Stalwart's ban): update it when you rotate.
 # password_expires = "2027-06-30"
 
 # send_draft sends nothing until send_allowed_recipients is set: exact

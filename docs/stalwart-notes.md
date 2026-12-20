@@ -118,7 +118,10 @@ everything outside CalDAV calendars.
   failed logins when it is first met (the requests in flight) and then one
   per pause, 48 a day. That is under the ban rate only as long as little else
   fails from the same address: each restart of stalwart-mcp forgets the pause
-  and can add 3 more.
+  and can add 3 more. Not so for a password the configuration says has
+  expired (`stalwart.password_expires` before today): the server then starts
+  with the pause already running and sends nothing until its first probe
+  [T: `tests/auth_latch.rs`].
 - Stalwart's blob endpoints (`/jmap/download/…`, `/jmap/upload/…`) ignore the
   permission list: any app password of the account can fetch a blob whose id
   it knows [T]. The calendar-only password cannot list mail, so it cannot
