@@ -135,6 +135,48 @@ pub async fn client_2026(server: &TestServer, key: &str) -> McpClient {
     .unwrap()
 }
 
+/// The `_meta` a request of 2026-07-28 carries, with these client
+/// capabilities.
+pub fn meta_2026(capabilities: Value) -> Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": capabilities
+    })
+}
+
+/// Posts one JSON-RPC message as it goes over the wire; returns the HTTP
+/// status and the answer (null when it is no JSON). With `version`, the
+/// request carries the headers of that specification version: 2026-07-28
+/// names the method, and the tool of a call, in headers too.
+pub async fn rpc(
+    server: &TestServer,
+    key: Option<&str>,
+    version: Option<&str>,
+    body: Value,
+) -> (u16, Value) {
+    let mut req = reqwest::Client::new()
+        .post(server.url())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(key) = key {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    if let Some(version) = version {
+        req = req.header("MCP-Protocol-Version", version);
+        if version >= "2026-07-28" {
+            req = req.header("Mcp-Method", body["method"].as_str().unwrap_or_default());
+            if let Some(name) = body["params"]["name"].as_str() {
+                req = req.header("Mcp-Name", name);
+            }
+        }
+    }
+    let response = req.body(body.to_string()).send().await.unwrap();
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
 pub async fn tool_names(c: &McpClient) -> Vec<String> {
     let mut names: Vec<String> = c
         .list_all_tools()
