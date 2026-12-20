@@ -223,9 +223,8 @@ async fn waiting_requests_are_not_sent_after_a_rejection() {
     assert_eq!(s.others.load(Ordering::SeqCst), 1);
 }
 
-/// A tool context as the server builds it at startup, for the stand-in and
-/// with this `stalwart.password_expires`.
-fn context(s: &StandIn, password_expires: &str) -> stalwart_mcp::tools::Ctx {
+/// The configuration for the stand-in with this `stalwart.password_expires`.
+fn config(s: &StandIn, password_expires: &str) -> Arc<stalwart_mcp::config::Config> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app-password"), "expired").unwrap();
     let toml = format!(
@@ -237,8 +236,7 @@ fn context(s: &StandIn, password_expires: &str) -> stalwart_mcp::tools::Ctx {
         "0".repeat(64)
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
-    let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
-    stalwart_mcp::tools::Ctx::new(Arc::new(cfg))
+    Arc::new(stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap())
 }
 
 async fn read_calls(ctx: &stalwart_mcp::tools::Ctx) -> Vec<Result<serde_json::Value, ToolError>> {
@@ -256,21 +254,54 @@ async fn read_calls(ctx: &stalwart_mcp::tools::Ctx) -> Vec<Result<serde_json::Va
     out
 }
 
-/// A password the configuration says has expired is not tried: every
-/// restart would otherwise add failed logins toward Stalwart's ban.
+fn expired_on(date: &str) -> ToolError {
+    ToolError::PasswordExpired(date.parse().unwrap())
+}
+
+/// A password the configuration says has expired is never tried: every
+/// attempt would be a failed login toward Stalwart's ban.
 #[tokio::test]
-async fn a_password_known_to_be_expired_is_not_tried_at_startup() {
+async fn a_password_known_to_be_expired_is_not_tried() {
     let s = StandIn::start(401, 401).await;
-    let ctx = context(&s, "2020-01-01");
+    let ctx = stalwart_mcp::tools::Ctx::new(config(&s, "2020-01-01"));
     for result in read_calls(&ctx).await {
-        assert_eq!(result, Err(ToolError::UpstreamAuth));
+        assert_eq!(result, Err(expired_on("2020-01-01")));
     }
     assert_eq!(s.hits(), 0, "no request reached Stalwart");
-    assert!(ToolError::UpstreamAuth.message().contains("expired"));
+    // To the client it is the error of a rejected password, with the date.
+    let error = expired_on("2020-01-01").to_json();
+    assert_eq!(error["error"], "upstream_auth");
+    assert!(
+        error["message"].as_str().unwrap().contains("2020-01-01"),
+        "{error}"
+    );
 
     // The control: a date that is still ahead changes nothing.
     let s = StandIn::start(401, 401).await;
-    let ctx = context(&s, "2999-01-01");
+    let ctx = stalwart_mcp::tools::Ctx::new(config(&s, "2999-01-01"));
     let _ = read_calls(&ctx).await;
     assert_eq!(s.hits(), 1, "the first login is tried, then the pause");
+}
+
+/// A server that runs past the date stops too: on the expiry day it still
+/// calls Stalwart, from the next day on nothing is sent.
+#[tokio::test]
+async fn calls_stop_when_the_expiry_date_passes_while_running() {
+    let s = StandIn::start(207, 200).await;
+    let today = Arc::new(std::sync::Mutex::new(
+        "2027-06-30".parse::<chrono::NaiveDate>().unwrap(),
+    ));
+    let clock = today.clone();
+    let ctx = stalwart_mcp::tools::Ctx::with_clock(config(&s, "2027-06-30"), move || {
+        *clock.lock().unwrap()
+    });
+    // On the day itself the password still counts as good.
+    assert!(ctx.dav().await.is_ok());
+    let sent = s.hits();
+    assert!(sent > 0);
+    *today.lock().unwrap() = "2027-07-01".parse().unwrap();
+    for result in read_calls(&ctx).await {
+        assert_eq!(result, Err(expired_on("2027-06-30")));
+    }
+    assert_eq!(s.hits(), sent, "nothing more reached Stalwart");
 }

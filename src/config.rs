@@ -554,21 +554,21 @@ impl Config {
         &self.warnings
     }
 
-    /// Whether the app password is known to have expired: the day after
-    /// `stalwart.password_expires` has come.
-    pub fn password_expired(&self, today: chrono::NaiveDate) -> bool {
-        self.password_expires.is_some_and(|expires| expires < today)
+    /// The day the app password expired, if `stalwart.password_expires`
+    /// is before `today`. On the day itself it still counts as good.
+    pub fn password_expired(&self, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
+        self.password_expires.filter(|expires| *expires < today)
     }
 
     /// A warning when the app password expires within 14 days or has expired.
     pub fn expiry_warning(&self, today: chrono::NaiveDate) -> Option<String> {
         let expires = self.password_expires?;
         let days = (expires - today).num_days();
-        if self.password_expired(today) {
+        if self.password_expired(today).is_some() {
             Some(format!(
-                "the Stalwart app password expired on {expires} (stalwart.password_expires); \
-                 a server started now does not log in for 30 minutes; create a new one, \
-                 put its date in the configuration and restart"
+                "the Stalwart app password expired on {expires} (stalwart.password_expires): \
+                 nothing is sent to Stalwart; create a new one, put its date in the \
+                 configuration and restart"
             ))
         } else if days <= 14 {
             Some(format!(

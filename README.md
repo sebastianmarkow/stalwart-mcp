@@ -252,11 +252,11 @@ is what each key can do:
 - **Failed logins get you banned:** Stalwart bans an address after 100 failed
   logins a day, for every client behind it, until an administrator lifts it.
   After Stalwart rejects the app password (wrong or expired), stalwart-mcp
-  stops calling it for 30 minutes; fix the password and restart. When
-  `password_expires` is in the past at startup, the server does not log in
-  at all for the first 30 minutes (calls fail with `upstream_auth`), so
-  restarts with an expired password cost no failed logins: keep the date
-  right when you rotate.
+  stops calling it for 30 minutes; fix the password and restart. A password
+  past its `password_expires` date is never tried: from the day after,
+  calls fail with `upstream_auth` naming the date and nothing is sent to
+  Stalwart, until the configuration has a new password and a new date. Keep
+  the date right: a wrong one blocks the server.
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.

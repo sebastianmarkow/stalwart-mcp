@@ -29,6 +29,9 @@ pub struct Ctx {
     writes: DayCounts,
     deletes: DayCounts,
     pub cfg: Arc<Config>,
+    /// What day it is (UTC): for the daily counts and the password's
+    /// expiry.
+    clock: Box<dyn Fn() -> chrono::NaiveDate + Send + Sync>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
@@ -81,8 +84,7 @@ struct DayCounts(std::sync::Mutex<std::collections::HashMap<String, (chrono::Nai
 
 impl DayCounts {
     /// Counts one for `client` today, unless that would pass `limit`.
-    fn reserve(&self, client: &str, limit: u32) -> bool {
-        let today = chrono::Utc::now().date_naive();
+    fn reserve(&self, client: &str, today: chrono::NaiveDate, limit: u32) -> bool {
         let Ok(mut counts) = self.0.lock() else {
             return false;
         };
@@ -98,8 +100,7 @@ impl DayCounts {
     }
 
     /// Takes back one counted with `reserve` today.
-    fn refund(&self, client: &str) {
-        let today = chrono::Utc::now().date_naive();
+    fn refund(&self, client: &str, today: chrono::NaiveDate) {
         if let Ok(mut counts) = self.0.lock()
             && let Some(entry) = counts.get_mut(client)
             && entry.0 == today
@@ -142,51 +143,64 @@ impl Ctx {
                 ),
             ),
         };
-        if !counts.reserve(client, limit) {
+        let today = (self.clock)();
+        if !counts.reserve(client, today, limit) {
             return Err(limit_reached);
         }
         let out = call.await;
         if let Err(e) = &out
             && changed_nothing(e)
         {
-            counts.refund(client);
+            counts.refund(client, today);
         }
         out
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
-        // A password known to have expired is not tried: each failed login
-        // counts toward Stalwart's ban. The latch starts as after a
-        // rejection, so a wrong date costs one pause, not the server.
-        let latch = AuthLatch::default();
-        if cfg.password_expired(chrono::Utc::now().date_naive()) {
-            latch.trip();
-        }
+        Ctx::with_clock(cfg, || chrono::Utc::now().date_naive())
+    }
+
+    /// As `new`, with `clock` saying what day it is (UTC).
+    pub fn with_clock(
+        cfg: Arc<Config>,
+        clock: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
+    ) -> Ctx {
         Ctx {
             item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
+            clock: Box::new(clock),
             deletes: Default::default(),
             writes: Default::default(),
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
-            latch: Arc::new(latch),
+            latch: Arc::new(AuthLatch::default()),
             sending: Default::default(),
         }
     }
 
-    pub async fn dav(&self) -> Result<&CalDav, ToolError> {
+    /// Whether Stalwart may be called now. Not with a password the
+    /// configuration says has expired: it is never tried, since each
+    /// failed login counts toward Stalwart's ban. Not while the latch is
+    /// tripped either.
+    fn may_call(&self) -> Result<(), ToolError> {
+        if let Some(expired) = self.cfg.password_expired((self.clock)()) {
+            return Err(ToolError::PasswordExpired(expired));
+        }
         if self.latch.tripped() {
             return Err(ToolError::UpstreamAuth);
         }
+        Ok(())
+    }
+
+    pub async fn dav(&self) -> Result<&CalDav, ToolError> {
+        self.may_call()?;
         self.dav
             .get_or_try_init(|| CalDav::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
     }
 
     pub async fn jmap(&self) -> Result<&Jmap, ToolError> {
-        if self.latch.tripped() {
-            return Err(ToolError::UpstreamAuth);
-        }
+        self.may_call()?;
         self.jmap
             .get_or_try_init(|| Jmap::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await

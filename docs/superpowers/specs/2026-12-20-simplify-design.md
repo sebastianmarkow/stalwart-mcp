@@ -51,15 +51,14 @@ missing: how much a key may overwrite in a day.
    with a warning ("no longer used: …"). Every other unknown key is still an
    error.
 
-5. **A password known to be expired pauses logins from the start.** When
-   `stalwart.password_expires` is in the past at startup, the auth latch
-   starts tripped: no login is attempted and calls get the `upstream_auth`
-   error, which says the password may have expired. Before, every restart
-   with an expired password cost up to 3 failed logins toward Stalwart's ban
-   at 100 a day. The latch behaves as after a rejection: one probe per 30
-   minutes. The daily expiry warning stays.
-   *Risk accepted:* a wrong date in the config delays the first login by up
-   to 30 minutes; the startup warning names the date.
+5. **A password known to be expired is never tried.** When
+   `stalwart.password_expires` is before today (UTC), every call is refused
+   with `upstream_auth` naming the date, and nothing is sent to Stalwart:
+   at startup and when the date passes while the server runs. Before, every
+   restart with an expired password cost up to 3 failed logins toward
+   Stalwart's ban at 100 a day. The daily expiry warning stays.
+   *Risk accepted:* a wrong date in the config blocks the server until it
+   is corrected.
 
 6. **Reading oversized messages is planned more simply.** One request for a
    page or thread; when Stalwart's answer is too large to read, each message
