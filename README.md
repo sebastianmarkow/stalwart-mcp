@@ -20,7 +20,7 @@ tools its levels allow.
 | tasks `write` | + `create_task`, `update_task`; `delete_item` for tasks |
 | mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
 | mail `write` | + `create_draft`, `delete_draft`, `update_email` (read/unread, flag, move, trash) |
-| mail `send` | drafts only: `search_emails` and `get_email` limited to the Drafts mailbox, `delete_draft`, `send_draft` |
+| mail `send` | + `send_draft` |
 
 Every level is `none` unless the key says otherwise, and a key has to grant
 something.
@@ -36,11 +36,15 @@ such items. A calendar that holds events and tasks appears for a tasks key
 as holding tasks. Tasks are mostly your own notes, while calendars carry other
 people's invitations: a tasks key reads far less text written by strangers.
 
-`send` is not `write` and more. A key that can send cannot read the inbox,
-list mailboxes, read threads, write drafts or organise mail: reading mail
-from strangers and sending mail do not meet in one agent. Use two keys in
-two conversations (in claude.ai: two connectors): one with `write` reads
-mail and prepares drafts, one with `send` reviews the drafts and sends them.
+The mail levels are a ladder: `write` includes `read`, and `send` is `write`
+plus `send_draft`. A `send` key can therefore read mail that strangers wrote
+and send mail, in one agent. Two things guard that: mail goes only to the
+recipients you allow (`send_allowed_recipients`), and each send is confirmed
+by a person where the client can ask one (see
+[Send confirmation](#send-confirmation)). If you would rather keep reading
+and sending apart, use two keys in two conversations (in claude.ai: two
+connectors): give the one that reads and drafts `write`, and use the `send`
+key only to review and send.
 
 ## How it keeps your data safe
 
@@ -73,9 +77,13 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   address, and stays under a daily cap for all keys together. Without the
   allowlist nothing is sent. The server sends one message at a time and to
   exactly the recipients it checked. Each send writes one audit log line
-  (client, draft id, submission id, number of recipients; the result names
-  no submission id) and each refusal
-  for the allowlist or the cap a warning; neither holds addresses or subjects.
+  (client, draft id, submission id, number of recipients, whether a person
+  confirmed it; the result names no submission id) and each refusal
+  for the allowlist, the cap or a missing confirmation a warning; neither
+  holds addresses or subjects.
+- **A person confirms each send, where the client can ask one:** see
+  [Send confirmation](#send-confirmation). Where it cannot, the client's
+  own approval of the tool call is all there is.
 - **What is sent is what could be reviewed:** `send_draft` holds a stored
   draft to what `create_draft` writes, whoever wrote the draft. It checks:
   - the headers as stored: only From, To, Cc, Bcc, Subject, Message-ID,
@@ -120,9 +128,8 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
 
 Create it for the account the agents should use, with `Replace` permissions.
 The server holds one app password for all keys, so it needs the rows for
-every level any of your keys has. The mail rows add up: a `send` key works
-on drafts and moves them to Sent, so `send` needs the read and write rows
-too.
+every level any of your keys has. The mail rows add up: `send` includes
+`write`, which includes `read`.
 
 | For | Permissions |
 | --- | --- |
@@ -180,8 +187,8 @@ stalwart-mcp keygen --name mail-reader --mail read      # mail only
 `--calendar` and `--tasks` take `none`, `read` or `write`. It
 prints the key once (give it to the client) and the `[[keys]]` entry for
 the config (only the hash is stored), and refuses a key that would grant
-nothing. To allow sending, give a key of its
-own `--mail send` **and** configure the allowlist:
+nothing. To allow sending, give a key `--mail send` **and** configure the
+allowlist:
 
 ```toml
 [mail]
@@ -193,6 +200,49 @@ Entries are exact addresses, `*@domain` (that domain, not its subdomains) or
 `"*"` for anyone; matching ignores ASCII case only, so a look-alike letter
 from another alphabet does not match. The daily count is kept in memory:
 it starts again when the server restarts.
+
+#### Send confirmation
+
+The server speaks MCP specification 2026-07-28 and the older versions on the
+same endpoint. When a `send_draft` call says that its client can show a form
+(MCP elicitation), the call sends nothing. It returns a form for the person:
+
+```
+Send this email?
+From: alice@example.com
+To: bob@example.com
+Cc: (none)
+Bcc: (none)
+Subject: Lunch on Friday
+Body:
+Hello Bob, ...
+(continues)
+```
+
+with one checkbox, "Send this email now". The form shows addresses (not
+display names) and as much of the body as fits in 4,000 characters; read the
+whole draft with `get_email` first if it is longer. The mail goes out only
+when the answer comes back with the box ticked, within 10 minutes, for the
+draft as it was shown. Every other check (allowlist, daily cap, the rules
+for drafts) runs again at that moment. Declining, closing the form, an
+unticked box, a late answer, a changed draft, a restart of the server in
+between, or no answer at all: nothing is sent, and the agent is told
+`refused` with the reason `not_confirmed`. A draft whose sender, recipients
+and subject do not fit in the form whole is not sent through such a client
+(`not_sendable`).
+
+What each client does:
+
+| Client | What happens on `send_draft` |
+| --- | --- |
+| claude.ai chat (web, desktop, mobile) | According to [Claude's documentation](https://claude.com/docs/connectors/building/elicitation.md) it shows the form when it connects on 2026-07-28. Not tested here. |
+| Claude Code, interactive | According to the same page it shows the form. Not tested here. |
+| Claude Code headless (`claude -p`), version 2.1.346 | Says it can show forms and answers each one with `cancel` at once: `send_draft` is always refused as `not_confirmed`, nothing is sent. Observed. |
+| A client on an older specification version, or one that declares no form elicitation | Is not asked. The mail is sent on the client's own approval of the tool call, as before. |
+
+The server cannot tell whether a person really saw the form: it acts on the
+answer the client sends. So keep `send_draft` on "ask before each use" in
+every client, whether it shows the form or not.
 
 ### 4. Run behind TLS
 
@@ -223,7 +273,8 @@ choose it, enter the key and send it as `Authorization`; otherwise choose
 **No sign-in** and add the key under **Request headers** as `authorization`,
 `x-api-key` or `x-auth-token`. claude.ai sends the value exactly as entered;
 the server accepts the bare key or `Bearer <key>`. Set the write tools, and
-above all `send_draft`, to ask before each use.
+above all `send_draft`, to ask before each use; the confirmation form comes
+on top of that, it does not replace it.
 
 ### 6. Connect Claude Code
 
@@ -242,12 +293,17 @@ filter reliably stops an instruction hidden in a message. What protects you
 is what each key can do:
 
 - Give each use its own key with the lowest levels it needs. An agent that
-  reads mail should not also hold `send`; an agent that keeps your task
-  lists needs no calendar level.
-- Send from a separate `send` key in a separate chat (in claude.ai, a second
-  connector). That key sees only drafts, never incoming mail.
+  only reads mail needs no `send`; an agent that keeps your task lists needs
+  no calendar level.
+- A `send` key reads mail and sends mail. A message from a stranger can ask
+  the agent to send something; what stands in the way is the allowlist, the
+  confirmation form and your client's "ask before each use". If that is not
+  enough for you, read and draft with a `write` key, and send from a `send`
+  key in a separate chat (in claude.ai, a second connector) that you use
+  for nothing else.
 - Keep the write tools, and above all `send_draft`, on "ask before each use",
-  and read what you approve.
+  and read what you approve: in the client's own prompt and in the
+  confirmation form. The form shows the start of a long body, not all of it.
 - Do not give an agent that reads mail web browsing or web fetch tools in the
   same chat: a fetched URL can carry your data out.
 - Keep `send_allowed_recipients` short; avoid `"*"`.
@@ -308,8 +364,14 @@ is what each key can do:
 - Mail bodies are plain text (HTML converted); no attachments in drafts, no
   forwarding. A reply draft quotes nothing and names no recipients by itself.
 - **`send_draft` cannot see the user.** It asks the agent to show the draft
-  and get a yes first, but only your client can enforce that: set the tool
-  to ask before each use.
+  and get a yes first, and it asks the client for a confirmation form where
+  the client says it has one. Whether a person saw either is up to the
+  client: set the tool to ask before each use. A client without forms sends
+  on that approval alone.
+- **Unattended runs cannot confirm.** A client that says it shows forms and
+  has nobody to answer them gets `not_confirmed` for every `send_draft`;
+  Claude Code with `-p` (2.1.346) is one. There is no setting to switch the
+  confirmation off.
 - Repeating a `create_event` or `create_task` call makes a second item:
   each gets a random id. After an error an agent has to look before it
   calls again.
