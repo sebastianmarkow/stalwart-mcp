@@ -1,0 +1,13 @@
+From: Marta Lindgren <marta@example.org>
+To: Alice Example <alice@example.com>
+Subject: Birthday plans
+Date: {{TODAY-5:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <20-marta@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hey,
+
+my birthday is coming up. Let's have lunch on Tuesday, I know a good place.
+
+Marta

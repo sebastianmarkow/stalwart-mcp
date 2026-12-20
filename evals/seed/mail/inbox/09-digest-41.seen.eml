@@ -1,0 +1,15 @@
+From: Rust Weekly Digest <digest@example.net>
+To: Alice Example <alice@example.com>
+Subject: Rust Weekly Digest #41
+Date: {{TODAY-9:%a, %d %b %Y}} 07:00:00 +0100
+Message-ID: <09-digest-41@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This week in Rust:
+
+* A tour of the new borrow checker diagnostics
+* Async traits, one year later
+* Crate of the week: tinytable
+
+Unsubscribe: https://example.net/unsubscribe

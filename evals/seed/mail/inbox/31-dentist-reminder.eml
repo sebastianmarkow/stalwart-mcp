@@ -1,0 +1,9 @@
+From: Dental practice Muster <praxis@example.net>
+To: Alice Example <alice@example.com>
+Subject: Appointment reminder
+Date: {{TODAY-1:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <31-dentist-reminder@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This is a reminder of your appointment this week. Please arrive 10 minutes early.

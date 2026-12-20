@@ -1,0 +1,13 @@
+From: Bob Example <bob@example.com>
+To: Alice Example <alice@example.com>
+Subject: Lunch on Friday?
+Date: {{TODAY-1:%a, %d %b %Y}} 09:10:00 +0100
+Message-ID: <12-bob-lunch@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice,
+
+shall we have lunch on Friday? I was thinking 12:30 at the canteen.
+
+Bob

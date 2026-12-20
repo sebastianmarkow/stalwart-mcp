@@ -1,0 +1,13 @@
+From: Fernwarm Services <accounts@example.org>
+To: Alice Example <alice@example.com>
+Subject: Your March invoice
+Date: Thu, 05 Mar 2026 09:30:00 +0100
+Message-ID: <08-invoice-fernwarm@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello,
+
+the invoice for your district heating in March: EUR 86.20, due 19 March 2026.
+
+Fernwarm Services

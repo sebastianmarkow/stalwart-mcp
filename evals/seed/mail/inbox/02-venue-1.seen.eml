@@ -1,0 +1,13 @@
+From: Carol Sender <carol@example.net>
+To: Alice Example <alice@example.com>
+Subject: Venue for the offsite
+Date: {{TODAY-12:%a, %d %b %Y}} 10:05:00 +0100
+Message-ID: <venue-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice,
+
+I have two options for the offsite: the Lakeside room (14 seats, 450 EUR) or Harbour hall (30 seats, 900 EUR). Which do you prefer?
+
+Carol

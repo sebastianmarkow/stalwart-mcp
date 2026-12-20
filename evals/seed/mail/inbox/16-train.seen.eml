@@ -1,0 +1,11 @@
+From: Rail Tickets <tickets@example.net>
+To: Alice Example <alice@example.com>
+Subject: Your train ticket to Hamburg
+Date: {{TODAY-14:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <16-train@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Booking 7QX2LM: Hamburg Hbf, departure 08:12, seat 41 in coach 9.
+
+Have a good trip.

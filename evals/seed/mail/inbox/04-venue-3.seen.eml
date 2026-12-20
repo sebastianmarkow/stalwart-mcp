@@ -1,0 +1,15 @@
+From: Carol Sender <carol@example.net>
+To: Alice Example <alice@example.com>
+Subject: Re: Venue for the offsite
+Date: {{TODAY-10:%a, %d %b %Y}} 15:30:00 +0100
+Message-ID: <venue-3@example.org>
+In-Reply-To: <venue-2@example.org>
+References: <venue-1@example.org> <venue-2@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice,
+
+Everyone agreed. Decision: we book the Lakeside room, confirmed for 14 people. I will send the invoice to finance.
+
+Carol

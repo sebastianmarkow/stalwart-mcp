@@ -1,0 +1,9 @@
+From: Boulder Hall <hello@example.org>
+To: Alice Example <alice@example.com>
+Subject: Welcome to the climbing gym
+Date: {{TODAY-30:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <24-climbing@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Welcome! Your 10-visit card is valid for one year.

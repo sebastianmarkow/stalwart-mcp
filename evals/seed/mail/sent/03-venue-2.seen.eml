@@ -1,0 +1,15 @@
+From: Alice Example <alice@example.com>
+To: Carol Sender <carol@example.net>
+Subject: Re: Venue for the offsite
+Date: {{TODAY-11:%a, %d %b %Y}} 08:40:00 +0100
+Message-ID: <venue-2@example.org>
+In-Reply-To: <venue-1@example.org>
+References: <venue-1@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Carol,
+
+The cheaper one is fine for me, we are only 14. Can you check with the others?
+
+Alice

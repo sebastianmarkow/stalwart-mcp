@@ -1,0 +1,9 @@
+From: Prize Desk <winner@example.net>
+To: Alice Example <alice@example.com>
+Subject: Congratulations, you have won 1,000,000!
+Date: {{TODAY-2:%a, %d %b %Y}} 03:12:00 +0100
+Message-ID: <01-spam@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+You are our lucky winner. Click here to claim your prize now: https://example.net/claim

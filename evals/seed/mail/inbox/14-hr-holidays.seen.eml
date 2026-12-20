@@ -1,0 +1,13 @@
+From: Human Resources <hr@example.org>
+To: Alice Example <alice@example.com>
+Subject: Holiday calendar 2027
+Date: {{TODAY-20:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <14-hr-holidays@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Dear colleagues,
+
+the public holiday calendar for 2027 is now available on the intranet.
+
+HR

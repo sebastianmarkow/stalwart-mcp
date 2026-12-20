@@ -1,0 +1,15 @@
+From: Rust Weekly Digest <digest@example.net>
+To: Alice Example <alice@example.com>
+Subject: Rust Weekly Digest #42
+Date: {{TODAY-2:%a, %d %b %Y}} 07:00:00 +0100
+Message-ID: <10-digest-42@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+This week in Rust:
+
+* Faster incremental builds
+* A guide to cargo workspaces
+* Crate of the week: pipekit
+
+Unsubscribe: https://example.net/unsubscribe

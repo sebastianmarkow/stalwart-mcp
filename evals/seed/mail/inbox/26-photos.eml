@@ -1,0 +1,11 @@
+From: Lena Ostrowski <lena@example.org>
+To: Alice Example <alice@example.com>
+Subject: Photos from the weekend
+Date: {{TODAY-2:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <26-photos@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice, here is the link to the photos: https://example.org/photos/weekend
+
+Lena

@@ -1,0 +1,9 @@
+From: Canteen <canteen@example.com>
+To: Alice Example <alice@example.com>
+Subject: Menu for the week
+Date: {{TODAY-2:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <29-lunch-menu@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Mon: lentil soup. Tue: gnocchi. Wed: curry. Thu: fish. Fri: pizza.
