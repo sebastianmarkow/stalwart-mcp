@@ -1,9 +1,12 @@
-//! What the CalDAV and JMAP clients share when reading Stalwart's answers.
+//! What the CalDAV and JMAP clients share: how a request is sent to
+//! Stalwart with the app password, and when none is.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::StalwartConfig;
+use reqwest::StatusCode;
+
+use crate::config::{Secret, StalwartConfig};
 use crate::error::ToolError;
 
 /// How long the server stops calling Stalwart after it rejected the app
@@ -126,10 +129,148 @@ impl Drop for Pass<'_> {
     }
 }
 
-/// The HTTP client both clients call Stalwart with: 30 seconds per request,
-/// the redirects `redirects` allows, and https only when Stalwart's URL is
-/// https (plain http is for tests, `stalwart.allow_insecure_http`).
-pub(crate) fn http_client(
+/// Waits before retrying a request Stalwart refused for exceeding its
+/// concurrency limit (another client of the account may hold the slots).
+const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
+/// One client's way to Stalwart: every request it sends goes through
+/// `send`, which holds what the two clients must do alike. At most
+/// `max_in_flight` of its requests run at once; none is sent while the
+/// latch is closed; each carries the app password; the answer settles the
+/// latch; a body is read up to `MAX_RESPONSE_BYTES`; a request refused for
+/// Stalwart's concurrency limit is tried again.
+pub(crate) struct Upstream {
+    http: reqwest::Client,
+    latch: Arc<AuthLatch>,
+    in_flight: tokio::sync::Semaphore,
+    user: String,
+    password: Secret,
+}
+
+/// What differs between requests.
+#[derive(Clone, Copy)]
+pub(crate) struct Rules {
+    /// A 403 says Stalwart refused the app password, as a 401 does. (To a
+    /// CalDAV write it says Stalwart refused the change.)
+    pub(crate) forbidden_rejects_login: bool,
+    /// A 503 is tried again like a concurrency limit.
+    pub(crate) retry_unavailable: bool,
+}
+
+/// Stalwart's answer to a request, whatever its status.
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) body: String,
+    pub(crate) etag: Option<String>,
+    /// Seconds from a `Retry-After` header.
+    retry_after: Option<u64>,
+}
+
+impl Upstream {
+    /// A way to the Stalwart of `cfg`: 30 seconds per request, the
+    /// redirects `redirects` allows, and https only when Stalwart's URL is
+    /// https (plain http is for tests, `stalwart.allow_insecure_http`).
+    pub(crate) fn new(
+        cfg: &StalwartConfig,
+        latch: Arc<AuthLatch>,
+        max_in_flight: usize,
+        redirects: reqwest::redirect::Policy,
+    ) -> Result<Upstream, ToolError> {
+        Ok(Upstream {
+            http: http_client(cfg, redirects)?,
+            latch,
+            in_flight: tokio::sync::Semaphore::new(max_in_flight),
+            user: cfg.username.clone(),
+            password: cfg.password.clone(),
+        })
+    }
+
+    /// Sends the request `request` builds, again after a wait while
+    /// Stalwart is too busy for it. A rejected app password is
+    /// `UpstreamAuth` and closes the latch; any other answer is returned.
+    pub(crate) async fn send(
+        &self,
+        rules: Rules,
+        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<Answer, ToolError> {
+        let mut backoff = LIMIT_BACKOFF_MS.iter();
+        loop {
+            let answer = self.send_once(rules, &request).await?;
+            let over_limit = is_concurrency_limit(answer.status, &answer.body);
+            let unavailable =
+                rules.retry_unavailable && answer.status == StatusCode::SERVICE_UNAVAILABLE;
+            if !over_limit && !unavailable {
+                return Ok(answer);
+            }
+            let Some(ms) = backoff.next() else {
+                tracing::warn!(status = %answer.status, "Stalwart still busy after retries");
+                return Err(ToolError::Upstream);
+            };
+            let wait = if over_limit {
+                ms + rand::random::<u64>() % (ms / 2 + 1)
+            } else {
+                answer.retry_after.map_or(*ms, |s| s.min(5) * 1000)
+            };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+    }
+
+    async fn send_once(
+        &self,
+        rules: Rules,
+        request: &impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<Answer, ToolError> {
+        // Hold a slot only while the request runs, not while backing off.
+        let _permit = self
+            .in_flight
+            .acquire()
+            .await
+            .map_err(|_| ToolError::Upstream)?;
+        // Asked only now: the password may have been rejected while this
+        // request waited for its slot.
+        let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
+        let resp = request(&self.http)
+            .basic_auth(&self.user, Some(self.password.expose()))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e.without_url(), "Stalwart request failed");
+                ToolError::Upstream
+            })?;
+        let status = resp.status();
+        // A 403 for the credential counts toward Stalwart's ban like a 401
+        // (e.g. an allowedIps mismatch): pause too.
+        if status == StatusCode::UNAUTHORIZED
+            || (status == StatusCode::FORBIDDEN && rules.forbidden_rejects_login)
+        {
+            tracing::warn!(%status, "Stalwart rejected the app password; pausing calls to it");
+            pass.rejected();
+            return Err(ToolError::UpstreamAuth);
+        }
+        if answers_login(status) {
+            pass.accepted();
+        }
+        let header = |name| {
+            resp.headers()
+                .get(name)
+                .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let etag = header(reqwest::header::ETAG);
+        let retry_after =
+            header(reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
+        let body = read_capped(resp).await?;
+        Ok(Answer {
+            status,
+            body,
+            etag,
+            retry_after,
+        })
+    }
+}
+
+/// The HTTP client of an `Upstream`.
+fn http_client(
     cfg: &StalwartConfig,
     redirects: reqwest::redirect::Policy,
 ) -> Result<reqwest::Client, ToolError> {
@@ -141,9 +282,21 @@ pub(crate) fn http_client(
         .map_err(|_| ToolError::Upstream)
 }
 
+/// Stalwart's answer to a request over the account's concurrency limit: 400
+/// (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
+fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST && status != StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|problem| {
+        problem["type"] == "urn:ietf:params:jmap:error:limit"
+            && problem["limit"] == "maxConcurrentRequests"
+    })
+}
+
 /// Whether a response with this status shows that Stalwart took the
 /// password. Server errors and its "too many requests" answers do not.
-pub(crate) fn answers_login(status: reqwest::StatusCode) -> bool {
+fn answers_login(status: StatusCode) -> bool {
     !(status.is_server_error() || matches!(status.as_u16(), 400 | 401 | 403 | 429))
 }
 
@@ -152,7 +305,7 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The response body as text, refused when it is larger than
 /// `MAX_RESPONSE_BYTES` or not UTF-8.
-pub(crate) async fn read_capped(mut resp: reqwest::Response) -> Result<String, ToolError> {
+async fn read_capped(mut resp: reqwest::Response) -> Result<String, ToolError> {
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|_| ToolError::Upstream)? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
@@ -209,6 +362,39 @@ mod tests {
         let lax = http_client(&cfg(&plain), none()).unwrap();
         assert!(lax.get(&plain).send().await.is_ok());
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recognises_stalwart_concurrency_limit() {
+        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
+        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            "malformed REPORT"
+        ));
+        assert!(!is_concurrency_limit(StatusCode::MULTI_STATUS, body));
+    }
+
+    #[test]
+    fn limit_problem_is_recognised() {
+        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
+        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
+        assert!(is_concurrency_limit(StatusCode::TOO_MANY_REQUESTS, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"type":"about:blank","status":429}"#
+        ));
+        assert!(!is_concurrency_limit(StatusCode::OK, body));
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"urn:ietf:params:jmap:error:notJSON","status":400}"#
+        ));
+        // Another limit (request too large) does not go away by waiting.
+        assert!(!is_concurrency_limit(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}"#
+        ));
+        assert!(!is_concurrency_limit(StatusCode::BAD_REQUEST, "not json"));
     }
 
     #[tokio::test]

@@ -7,9 +7,9 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::config::{Secret, StalwartConfig};
+use crate::config::StalwartConfig;
 use crate::error::ToolError;
-use crate::upstream::{AuthLatch, read_capped};
+use crate::upstream::{AuthLatch, Rules, Upstream};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -20,10 +20,6 @@ const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 /// client's two, the server uses at most 3 of the 4 concurrent requests
 /// Stalwart allows one account.
 const MAX_IN_FLIGHT: usize = 1;
-
-/// Waits before retrying a request Stalwart refused for exceeding its
-/// concurrency limit; the same as the CalDAV client's.
-const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 /// A JMAP id as RFC 8620 defines it: 1 to 255 characters of
 /// `A-Z a-z 0-9 - _`. Checked before an id is sent anywhere.
@@ -81,11 +77,7 @@ impl Session {
 }
 
 pub struct Jmap {
-    http: reqwest::Client,
-    latch: Arc<AuthLatch>,
-    in_flight: tokio::sync::Semaphore,
-    user: String,
-    password: Secret,
+    upstream: Upstream,
     session: Session,
     roles: tokio::sync::Mutex<Option<(std::time::Instant, MailboxRoles)>>,
 }
@@ -103,13 +95,9 @@ impl Jmap {
         cfg: &StalwartConfig,
         latch: Arc<AuthLatch>,
     ) -> Result<Jmap, ToolError> {
-        let http = crate::upstream::http_client(cfg, reqwest::redirect::Policy::none())?;
+        let no_redirects = reqwest::redirect::Policy::none();
         let mut jmap = Jmap {
-            http,
-            latch,
-            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
-            user: cfg.username.clone(),
-            password: cfg.password.clone(),
+            upstream: Upstream::new(cfg, latch, MAX_IN_FLIGHT, no_redirects)?,
             session: Session {
                 account_id: String::new(),
                 api: cfg.url.clone(),
@@ -195,80 +183,32 @@ impl Jmap {
     }
 
     /// Sends a GET (no body) or a JSON POST and parses the JSON answer.
-    /// 401 and 403 are `UpstreamAuth` and trip the latch. A request
-    /// refused for Stalwart's concurrency limit is retried. Bodies are
+    /// 401 and 403 are `UpstreamAuth` and trip the latch. Bodies are
     /// parsed, never logged.
     async fn send(&self, url: url::Url, body: Option<String>) -> Result<Value, ToolError> {
-        let mut backoff = LIMIT_BACKOFF_MS.iter();
-        loop {
-            let (status, text) = {
-                // Hold the slot only while the request runs, not while backing off.
-                let _permit = self
-                    .in_flight
-                    .acquire()
-                    .await
-                    .map_err(|_| ToolError::Upstream)?;
-                // Asked only now: the password may have been rejected while
-                // this request waited for its slot.
-                let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
-                let req = match &body {
-                    Some(b) => self
-                        .http
-                        .post(url.clone())
-                        .header("Content-Type", "application/json")
-                        .body(b.clone()),
-                    None => self.http.get(url.clone()),
-                };
-                let resp = req
-                    .basic_auth(&self.user, Some(self.password.expose()))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(error = %e.without_url(), "Stalwart request failed");
-                        ToolError::Upstream
-                    })?;
-                let status = resp.status();
-                if status == StatusCode::UNAUTHORIZED {
-                    tracing::warn!("Stalwart rejected the app password; pausing calls to it");
-                    pass.rejected();
-                    return Err(ToolError::UpstreamAuth);
-                }
-                if status == StatusCode::FORBIDDEN {
-                    // Counts toward Stalwart's ban like a 401 (e.g. an
-                    // allowedIps mismatch): pause too.
-                    tracing::warn!("Stalwart refused the app password; pausing calls to it");
-                    pass.rejected();
-                    return Err(ToolError::UpstreamAuth);
-                }
-                if crate::upstream::answers_login(status) {
-                    pass.accepted();
-                }
-                let text = read_capped(resp).await?;
-                (status, text)
-            };
-            if is_concurrency_limit(status, &text) {
-                match backoff.next() {
-                    Some(ms) => {
-                        let jitter = rand::random::<u64>() % (ms / 2 + 1);
-                        tokio::time::sleep(Duration::from_millis(ms + jitter)).await;
-                        continue;
-                    }
-                    None => {
-                        tracing::warn!(%status, "Stalwart still busy after retries");
-                        return Err(ToolError::Upstream);
-                    }
-                }
+        let rules = Rules {
+            forbidden_rejects_login: true,
+            retry_unavailable: false,
+        };
+        let answer = self
+            .upstream
+            .send(rules, |http| match &body {
+                Some(b) => http
+                    .post(url.clone())
+                    .header("Content-Type", "application/json")
+                    .body(b.clone()),
+                None => http.get(url.clone()),
+            })
+            .await?;
+        match answer.status {
+            StatusCode::OK => serde_json::from_str(&answer.body).map_err(|_| {
+                tracing::warn!("unreadable JMAP response from Stalwart");
+                ToolError::Upstream
+            }),
+            other => {
+                tracing::warn!(status = %other, "unexpected JMAP status from Stalwart");
+                Err(ToolError::Upstream)
             }
-            return match status {
-                StatusCode::OK => serde_json::from_str(&text).map_err(|_| {
-                    tracing::warn!("unreadable JMAP response from Stalwart");
-                    ToolError::Upstream
-                }),
-                other => {
-                    tracing::warn!(status = %other, "unexpected JMAP status from Stalwart");
-                    Err(ToolError::Upstream)
-                }
-            };
         }
     }
 }
@@ -319,21 +259,10 @@ pub(crate) fn loggable_type(kind: &str) -> &str {
     }
 }
 
-/// Stalwart's answer to a request over the account's concurrency limit: 400
-/// (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
-fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
-    if status != StatusCode::BAD_REQUEST && status != StatusCode::TOO_MANY_REQUESTS {
-        return false;
-    }
-    serde_json::from_str::<Value>(body).is_ok_and(|problem| {
-        problem["type"] == "urn:ietf:params:jmap:error:limit"
-            && problem["limit"] == "maxConcurrentRequests"
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Secret;
     use serde_json::json;
 
     #[test]
@@ -446,28 +375,6 @@ mod tests {
             ["error", {"type": "invalidResultReference"}, "1"]
         ]});
         assert_eq!(method_results(&mixed, 2), Err(ToolError::UpstreamAuth));
-    }
-
-    #[test]
-    fn limit_problem_is_recognised() {
-        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
-        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
-        assert!(is_concurrency_limit(StatusCode::TOO_MANY_REQUESTS, body));
-        assert!(!is_concurrency_limit(
-            StatusCode::TOO_MANY_REQUESTS,
-            r#"{"type":"about:blank","status":429}"#
-        ));
-        assert!(!is_concurrency_limit(StatusCode::OK, body));
-        assert!(!is_concurrency_limit(
-            StatusCode::BAD_REQUEST,
-            r#"{"type":"urn:ietf:params:jmap:error:notJSON","status":400}"#
-        ));
-        // Another limit (request too large) does not go away by waiting.
-        assert!(!is_concurrency_limit(
-            StatusCode::BAD_REQUEST,
-            r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}"#
-        ));
-        assert!(!is_concurrency_limit(StatusCode::BAD_REQUEST, "not json"));
     }
 
     /// A stand-in for Stalwart answering every request with `status`;

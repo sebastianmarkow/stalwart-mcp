@@ -2,13 +2,11 @@
 
 pub mod xml;
 
-use std::time::Duration;
-
 use reqwest::{Method, StatusCode};
 
-use crate::config::{Secret, StalwartConfig};
+use crate::config::StalwartConfig;
 use crate::error::ToolError;
-use crate::upstream::read_capped;
+use crate::upstream::{Rules, Upstream};
 use xml::{APPLE, CALDAV, DAV, DavResponse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,10 +77,6 @@ pub struct RawItem {
 /// shared with the account's other clients.
 const MAX_IN_FLIGHT: usize = 2;
 
-/// Waits before retrying a request Stalwart refused for exceeding its
-/// concurrency limit (another client of the account may hold the slots).
-const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
-
 /// Condition a write is made under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Precondition {
@@ -107,12 +101,8 @@ const ICALENDAR: &str = "text/calendar; charset=utf-8";
 pub use crate::upstream::AuthLatch;
 
 pub struct CalDav {
-    http: reqwest::Client,
-    latch: std::sync::Arc<AuthLatch>,
-    in_flight: tokio::sync::Semaphore,
+    upstream: Upstream,
     base: url::Url,
-    user: String,
-    password: Secret,
     home: String,
 }
 
@@ -149,14 +139,9 @@ impl CalDav {
                 attempt.follow()
             }
         });
-        let http = crate::upstream::http_client(cfg, redirects)?;
         let mut dav = CalDav {
-            http,
-            latch,
-            in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
+            upstream: Upstream::new(cfg, latch, MAX_IN_FLIGHT, redirects)?,
             base: cfg.url.clone(),
-            user: cfg.username.clone(),
-            password: cfg.password.clone(),
             home: String::new(),
         };
         let principal = dav
@@ -415,10 +400,9 @@ impl CalDav {
         })
     }
 
-    /// Sends a request; maps 401/403 to `UpstreamAuth`, 404 to `NotFound`,
-    /// transport errors to `Upstream`. Retries when Stalwart refuses it for
-    /// its per-account concurrency limit. Response bodies are never logged.
-    #[allow(clippy::too_many_arguments)]
+    /// Sends a request. A rejected app password is `UpstreamAuth`, 404 is
+    /// `NotFound`, a write Stalwart refuses says why; every other answer
+    /// is returned with its status. Response bodies are never logged.
     async fn send(
         &self,
         kind: Kind,
@@ -428,9 +412,6 @@ impl CalDav {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<(StatusCode, String, Option<String>), ToolError> {
-        if self.latch.tripped() {
-            return Err(ToolError::UpstreamAuth);
-        }
         let url = self.base.join(path).map_err(|_| ToolError::InvalidId)?;
         // The joined URL must be exactly the path asked for, on Stalwart's
         // origin: no dot segments resolved, no trimmed characters, no host
@@ -439,131 +420,46 @@ impl CalDav {
             tracing::warn!("refused a request path that the URL parser would rewrite");
             return Err(ToolError::InvalidId);
         }
-        let mut backoff = LIMIT_BACKOFF_MS.iter();
-        loop {
-            let (status, text, etag, retry_after) = {
-                // Hold a slot only while the request runs, not while backing off.
-                let _permit = self
-                    .in_flight
-                    .acquire()
-                    .await
-                    .map_err(|_| ToolError::Upstream)?;
-                // Asked only now: the password may have been rejected while
-                // this request waited for its slot.
-                let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
-                let mut req = self
-                    .http
+        let rules = Rules {
+            // On a read a 403 is about the app password; on a write it is
+            // about the change.
+            forbidden_rejects_login: kind == Kind::Read,
+            retry_unavailable: true,
+        };
+        let answer = self
+            .upstream
+            .send(rules, |http| {
+                let mut req = http
                     .request(method.clone(), url.clone())
-                    .basic_auth(&self.user, Some(self.password.expose()))
                     .header("Content-Type", content_type);
                 for (k, v) in headers {
                     req = req.header(*k, *v);
                 }
-                if let Some(b) = body {
-                    req = req.body(b.to_string());
+                match body {
+                    Some(b) => req.body(b.to_string()),
+                    None => req,
                 }
-                let resp = req.send().await.map_err(|e| {
-                    tracing::warn!(error = %e.without_url(), "Stalwart request failed");
-                    ToolError::Upstream
-                })?;
-                let status = resp.status();
-                if status == StatusCode::UNAUTHORIZED
-                    || (status == StatusCode::FORBIDDEN && kind == Kind::Read)
-                {
-                    pass.rejected();
-                } else if crate::upstream::answers_login(status) {
-                    pass.accepted();
-                }
-                let header = |name| {
-                    resp.headers()
-                        .get(name)
-                        .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
-                        .map(str::to_string)
-                };
-                let etag = header(reqwest::header::ETAG);
-                let retry_after =
-                    header(reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
-                let text = read_capped(resp).await?;
-                (status, text, etag, retry_after)
-            };
-            let wait = if is_concurrency_limit(status, &text) {
-                backoff.next().map(|ms| {
-                    let jitter = rand::random::<u64>() % (ms / 2 + 1);
-                    Duration::from_millis(ms + jitter)
-                })
-            } else if status == StatusCode::SERVICE_UNAVAILABLE {
-                backoff
-                    .next()
-                    .map(|ms| Duration::from_millis(retry_after.map_or(*ms, |s| s.min(5) * 1000)))
-            } else {
-                None
-            };
-            if let Some(w) = wait {
-                tokio::time::sleep(w).await;
-                continue;
-            }
-            return match status {
-                StatusCode::UNAUTHORIZED => {
-                    tracing::warn!("Stalwart rejected the app password; pausing calls to it");
-                    self.latch.trip();
-                    Err(ToolError::UpstreamAuth)
-                }
-                StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
-                    match xml::error_condition(&text) {
-                        Some(condition) => Err(ToolError::invalid(format!(
-                            "Stalwart rejected the item ({condition})"
-                        ))),
-                        None if status == StatusCode::PRECONDITION_FAILED => {
-                            Err(ToolError::Conflict)
-                        }
-                        None => {
-                            tracing::warn!(%status, "Stalwart refused a change");
-                            Err(ToolError::UpstreamForbidden)
-                        }
+            })
+            .await?;
+        let status = answer.status;
+        match status {
+            StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
+                match xml::error_condition(&answer.body) {
+                    Some(condition) => Err(ToolError::invalid(format!(
+                        "Stalwart rejected the item ({condition})"
+                    ))),
+                    None if status == StatusCode::PRECONDITION_FAILED => Err(ToolError::Conflict),
+                    None => {
+                        tracing::warn!(%status, "Stalwart refused a change");
+                        Err(ToolError::UpstreamForbidden)
                     }
                 }
-                StatusCode::FORBIDDEN => {
-                    // Counts toward Stalwart's ban like a 401 (e.g. an
-                    // allowedIps mismatch): pause too.
-                    tracing::warn!(%status, "Stalwart refused the app password; pausing calls to it");
-                    self.latch.trip();
-                    Err(ToolError::UpstreamAuth)
-                }
-                StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(ToolError::NotFound),
-                StatusCode::INSUFFICIENT_STORAGE if kind == Kind::Write => {
-                    Err(ToolError::invalid("the account is over its storage quota"))
-                }
-                _ if is_concurrency_limit(status, &text)
-                    || status == StatusCode::SERVICE_UNAVAILABLE =>
-                {
-                    tracing::warn!(%status, "Stalwart still busy after retries");
-                    Err(ToolError::Upstream)
-                }
-                _ => Ok((status, text, etag)),
-            };
+            }
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(ToolError::NotFound),
+            StatusCode::INSUFFICIENT_STORAGE if kind == Kind::Write => {
+                Err(ToolError::invalid("the account is over its storage quota"))
+            }
+            _ => Ok((status, answer.body, answer.etag)),
         }
-    }
-}
-
-/// Stalwart's answer to a request over the account's concurrency limit:
-/// 400 (or 429) with a JMAP `limit` problem naming `maxConcurrentRequests`.
-fn is_concurrency_limit(status: StatusCode, body: &str) -> bool {
-    (status == StatusCode::BAD_REQUEST || status == StatusCode::TOO_MANY_REQUESTS)
-        && body.contains("maxConcurrentRequests")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognises_stalwart_concurrency_limit() {
-        let body = r#"{"type":"urn:ietf:params:jmap:error:limit","status":400,"detail":"The request exceeds the maximum number of concurrent requests.","limit":"maxConcurrentRequests"}"#;
-        assert!(is_concurrency_limit(StatusCode::BAD_REQUEST, body));
-        assert!(!is_concurrency_limit(
-            StatusCode::BAD_REQUEST,
-            "malformed REPORT"
-        ));
-        assert!(!is_concurrency_limit(StatusCode::MULTI_STATUS, body));
     }
 }
