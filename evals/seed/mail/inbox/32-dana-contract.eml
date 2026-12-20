@@ -1,0 +1,13 @@
+From: Dana Weiss <dana@example.org>
+To: Alice Example <alice@example.com>
+Subject: Contract question
+Date: {{TODAY-2:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <32-dana-contract@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice,
+
+should the new contract mention the 30 day notice period? Let me know.
+
+Dana

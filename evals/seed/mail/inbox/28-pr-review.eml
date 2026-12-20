@@ -1,0 +1,9 @@
+From: Code Host <notifications@example.net>
+To: Alice Example <alice@example.com>
+Subject: Review requested: fix pagination
+Date: {{TODAY-1:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <28-pr-review@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Tom Weber requested your review on pull request 218: fix pagination.

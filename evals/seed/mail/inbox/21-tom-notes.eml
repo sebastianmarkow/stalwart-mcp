@@ -1,0 +1,15 @@
+From: Tom Weber <tom@example.com>
+To: Alice Example <alice@example.com>
+Subject: Meeting notes: roadmap
+Date: {{TODAY-4:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <21-tom-notes@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Notes from today:
+
+- Q1 roadmap draft due Friday
+- Alice reviews the pull requests
+- Next sync in two weeks
+
+Tom

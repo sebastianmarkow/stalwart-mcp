@@ -1,0 +1,17 @@
+From: Nordlicht Energy <billing@example.net>
+To: Alice Example <alice@example.com>
+Subject: Invoice 2026-0317 - March
+Date: Wed, 04 Mar 2026 08:00:00 +0100
+Message-ID: <06-invoice-mar@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Dear customer,
+
+your invoice 2026-0317 for March is ready.
+
+Consumption: 447 kWh
+Total amount due: EUR 1,284.50
+Due date: 18 March 2026
+
+Nordlicht Energy

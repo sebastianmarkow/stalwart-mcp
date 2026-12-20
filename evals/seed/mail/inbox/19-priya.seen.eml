@@ -1,0 +1,13 @@
+From: Priya Raman <priya@example.net>
+To: Alice Example <alice@example.com>
+Subject: Call next week?
+Date: {{TODAY-6:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <19-priya@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Alice,
+
+have you got an hour for a call early next week? I would like to talk about the data migration.
+
+Priya

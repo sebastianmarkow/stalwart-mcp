@@ -1,0 +1,11 @@
+From: Finance <finance@example.com>
+To: Alice Example <alice@example.com>
+Subject: Expense policy update
+Date: {{TODAY-9:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <22-expense-policy@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+From next month, receipts above 25 EUR are mandatory for all expense reports.
+
+Finance

@@ -1,0 +1,11 @@
+From: Trattoria Sole <reservations@example.net>
+To: Alice Example <alice@example.com>
+Subject: Your table at Trattoria Sole is confirmed
+Date: {{TODAY-1:%a, %d %b %Y}} 12:00:00 +0100
+Message-ID: <02-trattoria@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Dear guest, your table for 4 on Saturday at 20:00 is confirmed. See you soon!
+
+Trattoria Sole

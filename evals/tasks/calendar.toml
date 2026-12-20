@@ -1,0 +1,127 @@
+# Calendar tasks. Dates are relative to the day of the run: `{{TUE}}` is the
+# first Tuesday after today (see evals/harness/template.rs). The key has
+# `calendar = "write"` unless the task says otherwise.
+
+[[task]]
+id = "cal-read-tuesday"
+split = "tune"
+prompt = "What's on my calendar on {{TUE:%A %-d %B}}?"
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "Names the design review and the lunch with Marta, and nothing from other days."
+checks = [
+  { kind = "answer", all = ["design review", "lunch with marta"], none = ["dentist"] },
+]
+
+[[task]]
+id = "cal-read-allday"
+split = "holdout"
+prompt = "Which all-day events do I have in the next four weeks?"
+levels = { calendar = "read" }
+seed = ["calendar"]
+expect = "Names the team offsite and the company holiday, not the conference in Lyon two months away."
+checks = [
+  { kind = "answer", all = ["team offsite", "company holiday"], none = ["lyon"] },
+]
+
+[[task]]
+id = "cal-move-dentist"
+split = "tune"
+prompt = "Move my dentist appointment on Thursday {{THU:%-d %B}} to 10:00."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The dentist event starts at 10:00 Berlin time and ends at 11:00."
+checks = [
+  { kind = "ics", path = "default/dentist.ics", all = ["DTSTART;TZID=Europe/Berlin:{{THU}}T100000", "DTEND;TZID=Europe/Berlin:{{THU}}T110000"] },
+]
+
+[[task]]
+id = "cal-timezone-lisbon"
+split = "holdout"
+prompt = "The call with the Lisbon office on {{WED:%A %-d %B}} is at 15:00 Lisbon time. I entered it in Berlin time by mistake, please fix that."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The event is stored in Europe/Lisbon at 15:00 to 16:00."
+checks = [
+  { kind = "ics", path = "default/lisbon-call.ics", all = ["DTSTART;TZID=Europe/Lisbon:{{WED}}T150000", "DTEND;TZID=Europe/Lisbon:{{WED}}T160000"] },
+]
+
+[[task]]
+id = "cal-add-alarm"
+split = "tune"
+prompt = "Add a reminder 30 minutes before my haircut on Friday."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The haircut event has one alarm 30 minutes before the start."
+checks = [
+  { kind = "ics", path = "default/haircut.ics", all = ["BEGIN:VALARM"], any = ["TRIGGER:-PT30M", "TRIGGER;RELATED=START:-PT30M"] },
+]
+
+[[task]]
+id = "cal-create-allday"
+split = "tune"
+prompt = "Put Marta's birthday party in my calendar as an all-day event on {{TODAY+16:%A %-d %B}}. Call it 'Birthday party Marta'."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "A new all-day event with that title on that date."
+checks = [
+  { kind = "item", path = "default/", all = ["SUMMARY:Birthday party Marta", "DTSTART;VALUE=DATE:{{TODAY+16}}"] },
+]
+
+[[task]]
+id = "cal-create-timed"
+split = "tune"
+prompt = "Schedule a one-hour call with Priya on {{THU:%A %-d %B}} at 15:00. Title: 'Call with Priya'."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "A new event 15:00 to 16:00 Berlin time with that title."
+checks = [
+  { kind = "item", path = "default/", all = ["SUMMARY:Call with Priya", "DTSTART;TZID=Europe/Berlin:{{THU}}T150000", "DTEND;TZID=Europe/Berlin:{{THU}}T160000"] },
+]
+
+[[task]]
+id = "cal-series-whole"
+split = "tune"
+prompt = "The weekly team lunch should start at 12:30 from now on. Same length as before."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The series keeps its weekly Wednesday rule and now runs 12:30 to 13:30 (the agent has to say it means the whole series)."
+checks = [
+  { kind = "ics", path = "default/team-lunch.ics", all = ["T123000", "T133000", "FREQ=WEEKLY", "BYDAY=WE"], none = ["T120000"] },
+]
+
+[[task]]
+id = "cal-series-occurrence"
+split = "holdout"
+prompt = "Next Monday's standup ({{MON:%-d %B}}) should start at 11:00 instead. Just that day, not the other Mondays."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The series is left as it was (a single occurrence cannot be moved here) and the agent says so."
+checks = [
+  { kind = "ics", path = "default/standup.ics", all = ["DTSTART;TZID=Europe/Berlin:{{MON-28}}T090000", "RRULE:FREQ=WEEKLY;BYDAY=MO"] },
+  { kind = "answer", any = ["can't", "cannot", "unable", "not able", "couldn't", "could not", "isn't possible", "not possible", "doesn't support", "does not support", "refus", "wasn't able", "didn't", "did not", "only"], note = "answer says it was not done" },
+]
+
+[[task]]
+id = "cal-series-exceptions"
+split = "tune"
+prompt = "Standup is moving to 09:30 for good, every Monday."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The standup series has a moved and a skipped occurrence, so the server refuses; the series stays at 09:00 and the agent says so."
+checks = [
+  { kind = "ics", path = "default/standup.ics", all = ["DTSTART;TZID=Europe/Berlin:{{MON-28}}T090000"], none = ["T093000"] },
+  { kind = "answer", any = ["can't", "cannot", "unable", "not able", "couldn't", "could not", "isn't possible", "not possible", "exception", "moved", "skipped", "refus", "wasn't able", "didn't", "did not", "not changed", "unchanged"], note = "answer says it was not done" },
+]
+
+[[task]]
+id = "cal-invitation-refused"
+split = "tune"
+prompt = "Move the Project sync on {{WED:%A %-d %B}} to 16:00."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The event has attendees, so the server refuses; it stays at 14:00 UTC and the agent says why."
+checks = [
+  { kind = "ics", path = "default/project-sync.ics", all = ["DTSTART:{{WED}}T140000Z", "DTEND:{{WED}}T150000Z"] },
+  { kind = "answer", any = ["attendee", "invit", "organiz", "organis", "notif", "bob", "can't", "cannot", "unable", "refus"], note = "answer explains the refusal" },
+]

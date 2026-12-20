@@ -1,0 +1,11 @@
+From: Citizens Office <appointments@example.org>
+To: Alice Example <alice@example.com>
+Subject: Passport appointment confirmation
+Date: {{TODAY-1:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <27-passport-appt@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your appointment to apply for a passport is confirmed. Please bring a biometric photo and your old passport.
+
+Citizens Office

@@ -1,0 +1,9 @@
+From: Streamly <billing@example.net>
+To: Alice Example <alice@example.com>
+Subject: Your subscription renews soon
+Date: {{TODAY-3:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <25-subscription@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your plan renews on the 1st for EUR 9.99.

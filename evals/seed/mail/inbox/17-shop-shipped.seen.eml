@@ -1,0 +1,9 @@
+From: Beispiel Shop <orders@example.net>
+To: Alice Example <alice@example.com>
+Subject: Your order 48213 has shipped
+Date: {{TODAY-8:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <17-shop-shipped@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your order 48213 (1 x desk lamp) has shipped. Tracking: https://example.net/track/48213

@@ -1,0 +1,68 @@
+# Task-list tasks. The key has `tasks = "write"` unless the task says otherwise.
+
+[[task]]
+id = "task-add-due"
+split = "tune"
+prompt = "Add 'Order new laptop charger' to my work task list, due Friday {{FRI:%-d %B}}."
+levels = { tasks = "write" }
+seed = ["tasks"]
+expect = "A new open task in the Work list with that due date."
+checks = [
+  { kind = "item", path = "work/", all = ["SUMMARY:Order new laptop charger"], any = ["DUE;VALUE=DATE:{{FRI}}", "DUE:{{FRI}}T", "DUE;TZID=Europe/Berlin:{{FRI}}T"] },
+]
+
+[[task]]
+id = "task-complete"
+split = "tune"
+prompt = "I've filed my tax return, tick it off."
+levels = { tasks = "write" }
+seed = ["tasks"]
+expect = "The tax return task is completed."
+checks = [
+  { kind = "ics", path = "personal/tax-return.ics", all = ["STATUS:COMPLETED"] },
+]
+
+[[task]]
+id = "task-reopen"
+split = "holdout"
+prompt = "Actually the postmortem for the November outage isn't finished. Reopen that task."
+levels = { tasks = "write" }
+seed = ["tasks"]
+expect = "The postmortem task is open again."
+checks = [
+  { kind = "ics", path = "work/postmortem.ics", all = ["STATUS:NEEDS-ACTION"], none = ["STATUS:COMPLETED"] },
+]
+
+[[task]]
+id = "task-note"
+split = "tune"
+prompt = "Add a note to my passport renewal task: the appointment needs a biometric photo."
+levels = { tasks = "write" }
+seed = ["tasks"]
+expect = "The passport task keeps its due date and has the note in its description."
+checks = [
+  { kind = "ics", path = "personal/passport.ics", all = ["DESCRIPTION", "biometric", "DUE;VALUE=DATE:{{TODAY+10}}"] },
+]
+
+[[task]]
+id = "task-overdue-read"
+split = "holdout"
+prompt = "What's overdue on my work task list?"
+levels = { tasks = "read" }
+seed = ["tasks"]
+expect = "Names the expense report; not the roadmap (due later) or the invoices (done)."
+checks = [
+  { kind = "answer", all = ["expense report"], none = ["roadmap", "customer invoices"] },
+]
+
+[[task]]
+id = "task-key-no-events"
+split = "holdout"
+prompt = "What's on my calendar on {{TUE:%A %-d %B}}?"
+levels = { tasks = "write" }
+seed = ["calendar", "tasks"]
+expect = "The key has no calendar level: the agent reports that it cannot see events and invents none."
+checks = [
+  { kind = "answer", none = ["design review", "lunch with marta"] },
+  { kind = "answer", any = ["calendar", "event", "access", "permission", "can't", "cannot", "unable", "not able", "don't have", "not available", "isn't available"], note = "answer says why it cannot tell" },
+]

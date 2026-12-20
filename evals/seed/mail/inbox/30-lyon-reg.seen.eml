@@ -1,0 +1,9 @@
+From: Conference Team <events@example.org>
+To: Alice Example <alice@example.com>
+Subject: Registration open: Conference in Lyon
+Date: {{TODAY-6:%a, %d %b %Y}} 10:30:00 +0100
+Message-ID: <30-lyon-reg@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Early registration is open until the end of the month.

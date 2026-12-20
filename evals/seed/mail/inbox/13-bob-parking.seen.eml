@@ -1,0 +1,13 @@
+From: Bob Example <bob@example.com>
+To: Alice Example <alice@example.com>
+Subject: Parking permit for next year
+Date: {{TODAY-15:%a, %d %b %Y}} 11:00:00 +0100
+Message-ID: <13-bob-parking@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Alice,
+
+the parking permits for 2027 can be requested at the front desk until the end of January.
+
+Bob
