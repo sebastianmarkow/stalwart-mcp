@@ -608,8 +608,6 @@ mod tests {
         assert_eq!(key, item_name_key("s3cret-value"), "stable across restarts");
         assert_ne!(key, item_name_key("another-value"), "changes on rotation");
         assert_ne!(key[..], sha2::Sha256::digest(b"s3cret-value")[..]);
-        // Not the key of the drafts' Message-IDs: one does not give the other.
-        assert_ne!(key, super::super::mail_write::draft_id_key("s3cret-value"));
     }
 
     /// The name is the same for the same request and cannot be worked out

@@ -2,11 +2,10 @@
 //! logs its arguments or anything a message contains.
 
 use serde_json::{Value, json};
-use sha2::Digest;
 
 use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
-    fetch_email, has_keyword, id_strings, list, off_the_runtime, structures,
+    fetch_email, has_keyword, list, off_the_runtime,
 };
 use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::MailAccess;
@@ -30,21 +29,15 @@ const _: () = assert!(
 /// Characters of a recipient's display name: short enough that the most
 /// recipients a draft may have are always shown in full by get_email.
 const MAX_NAME_CHARS: usize = 64;
-/// Characters of an idempotency key.
-const MAX_KEY_CHARS: usize = 200;
 /// Characters of a message id taken over from the message replied to.
 const MAX_MESSAGE_ID_CHARS: usize = 256;
 /// Message ids a reply's `References` holds: the first and the newest.
 const MAX_REFERENCES: usize = 20;
-/// Drafts looked through for an earlier one of the same request: the
-/// newest.
-const DRAFTS_SEARCHED: usize = 500;
-
-/// A draft is created once per request; repeating the call returns it.
+/// Every call writes a draft; repeating one writes a second.
 const CREATE_DRAFT: Hints = Hints {
     read_only: false,
     destructive: false,
-    idempotent: true,
+    idempotent: false,
     open_world: true,
 };
 
@@ -77,10 +70,9 @@ pub fn specs() -> Vec<ToolSpec> {
                  body at most 30,000. With reply_to_email_id the draft answers that message: \
                  it joins its conversation, and without a subject gets \"Re: \" and the \
                  original's; it quotes nothing and addresses nobody by itself, so name the \
-                 recipients. Repeating the same call returns the draft made the first time \
-                 (existing: true) instead of a second one, as long as that draft exists; once \
-                 it was sent, the same call writes a new draft. Returns the draft as get_email \
-                 does, plus existing. ",
+                 recipients. Every call writes a draft: repeating a call makes a second draft, \
+                 so after an error look in Drafts (search_emails) before calling again. Returns \
+                 the draft as get_email does. ",
                 untrusted!()
             ),
             input_schema: schema::<CreateDraftArgs>(),
@@ -155,9 +147,6 @@ struct CreateDraftArgs {
     /// Id of the message this draft answers (from search_emails or
     /// get_email).
     reply_to_email_id: Option<String>,
-    /// Any string unique to this request; repeating a create with the same
-    /// key returns the draft created the first time.
-    idempotency_key: Option<String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -255,13 +244,6 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
              on one letter)",
         ));
     }
-    if let Some(key) = &a.idempotency_key
-        && !(1..=MAX_KEY_CHARS).contains(&key.chars().count())
-    {
-        return Err(invalid(format!(
-            "idempotency_key has 1 to {MAX_KEY_CHARS} characters"
-        )));
-    }
     Ok(())
 }
 
@@ -279,43 +261,12 @@ fn jmap_addresses(list: Option<&Vec<Recipient>>) -> Value {
     }
 }
 
-/// The secret the draft ids are keyed with, from the Stalwart app
-/// password: stable across restarts, new when the password is rotated.
-/// Never logged.
-pub(crate) fn draft_id_key(app_password: &str) -> [u8; 32] {
-    sha2::Sha256::digest(format!("stalwart-mcp draft message-id v1\n{app_password}").as_bytes())
-        .into()
-}
-
-/// The `Message-ID` (without angle brackets) of the draft a request makes:
-/// the same for a retry of the request, so the draft itself is the marker
-/// and no header has to be added that would go out with the mail. `raw` is
-/// the request as it came in; an `idempotency_key` in it decides alone.
-/// `occurrence` counts the drafts of this request that were sent already:
-/// each further one gets an id of its own.
-fn draft_message_id(key: &[u8; 32], occurrence: u32, raw: &Value, from: &str) -> String {
-    let request = match raw.get("idempotency_key").and_then(Value::as_str) {
-        Some(key) => format!("key\n{key}"),
-        None => {
-            // Keys sorted, nulls dropped: how a request is written does
-            // not change which draft it means.
-            let canonical: std::collections::BTreeMap<&String, &Value> = match raw {
-                Value::Object(map) => map.iter().filter(|(_, v)| !v.is_null()).collect(),
-                _ => Default::default(),
-            };
-            format!(
-                "request\n{}",
-                serde_json::to_string(&canonical).unwrap_or_default()
-            )
-        }
-    };
-    // Keyed: the id goes out with the mail, and an unkeyed hash of the
-    // request would let a recipient test guesses about it (a Bcc, say).
-    let digest = crate::keys::hmac_sha256(
-        key,
-        format!("draft\n{occurrence}\n{from}\n{request}").as_bytes(),
-    );
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+/// A new `Message-ID` (without angle brackets) for a draft written from
+/// `from`: 128 random bits at the sender's domain. Random, so it says
+/// nothing about the draft to those who receive it.
+fn new_message_id(from: &str) -> String {
+    let random: [u8; 16] = rand::random();
+    let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let domain = from.rsplit('@').next().unwrap_or_default();
     format!("{hex}@{domain}")
 }
@@ -404,79 +355,6 @@ pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<(String, String, Strin
         .collect())
 }
 
-/// The newest messages that match `filter`, with their `messageId` and
-/// keywords, `DRAFTS_SEARCHED` at most.
-///
-/// Read in two steps, the second with `structures`: messages can carry
-/// Message-ID headers of any size (hundreds of ids, hundreds of kilobytes
-/// per message), and a few dozen of them in one answer would be more than
-/// this server reads. `structures` then asks in smaller groups; a message
-/// too large by itself comes back without ids, so it carries none of ours.
-async fn newest_with_message_ids(jmap: &Jmap, filter: Value) -> Result<Vec<Value>, ToolError> {
-    let responses = jmap
-        .call(vec![(
-            "Email/query",
-            json!({
-                "filter": filter,
-                "sort": [{"property": "receivedAt", "isAscending": false}],
-                "limit": DRAFTS_SEARCHED
-            }),
-        )])
-        .await?;
-    let ids = id_strings(list(&responses[0], "ids")?);
-    structures(jmap, &ids, &["id", "messageId", "keywords"], &[]).await
-}
-
-fn carries(email: &Value, message_id: &str) -> bool {
-    email["messageId"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == message_id))
-}
-
-/// The id of the draft with this `Message-ID` among the newest drafts.
-async fn find_draft(
-    jmap: &Jmap,
-    drafts: &str,
-    message_id: &str,
-) -> Result<Option<String>, ToolError> {
-    // Read and compared here: a search by header goes through Stalwart's
-    // text index, which lags behind a message just stored.
-    Ok(newest_with_message_ids(jmap, json!({"inMailbox": drafts}))
-        .await?
-        .iter()
-        .find(|e| has_keyword(e, "$draft") && carries(e, message_id))
-        .and_then(|e| e["id"].as_str())
-        .map(str::to_string))
-}
-
-/// Whether a message with this `Message-ID` exists outside the drafts: one
-/// that was sent (or filed away). A receiving server may drop a second
-/// mail with an id it knows, so such an id is not used again.
-///
-/// Read and compared here: Stalwart answers a search for a `Message-ID`
-/// header with nothing. Looked through are the newest messages in Sent and
-/// the newest outside Drafts anywhere, `DRAFTS_SEARCHED` each.
-async fn message_id_used(
-    jmap: &Jmap,
-    drafts: &str,
-    sent: Option<&str>,
-    message_id: &str,
-) -> Result<bool, ToolError> {
-    let mut filters = vec![json!({"inMailboxOtherThan": [drafts]})];
-    filters.extend(sent.map(|sent| json!({"inMailbox": sent})));
-    for filter in filters {
-        let found = newest_with_message_ids(jmap, filter).await?;
-        if found.iter().any(|e| carries(e, message_id)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Drafts of one request that may have been sent before a further one is
-/// refused.
-const MAX_OCCURRENCES: u32 = 100;
-
 /// The id of the mailbox with this role, which every account has.
 fn mailbox_with_role<'a>(boxes: &'a Mailboxes, role: &str) -> Result<&'a str, ToolError> {
     boxes.with_role(role).ok_or_else(|| {
@@ -486,7 +364,6 @@ fn mailbox_with_role<'a>(boxes: &'a Mailboxes, role: &str) -> Result<&'a str, To
 }
 
 pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
-    let raw = args.clone();
     let a: CreateDraftArgs = parse(args)?;
     check_input(&a)?;
     let reply_to = a.reply_to_email_id.as_deref().map(valid_id).transpose()?;
@@ -499,6 +376,7 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         })?;
 
     let mut email = json!({
+        "messageId": [new_message_id(&from)],
         "mailboxIds": {drafts: true},
         "keywords": {"$draft": true, "$seen": true},
         "from": [{"name": Some(name).filter(|n| !n.trim().is_empty()), "email": from}],
@@ -536,60 +414,26 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         }
     }
 
-    let (id, existing) = {
-        let _one_at_a_time = ctx.draft_creation.lock().await;
-        // The request's draft, if it is still one; else a new draft under
-        // the first id no message of the account has yet.
-        let mut found = None;
-        for occurrence in 0..MAX_OCCURRENCES {
-            let message_id = draft_message_id(&ctx.draft_id_key, occurrence, &raw, &from);
-            if let Some(id) = find_draft(jmap, drafts, &message_id).await? {
-                found = Some((Some(id), message_id));
-                break;
-            }
-            if !message_id_used(jmap, drafts, boxes.with_role("sent"), &message_id).await? {
-                found = Some((None, message_id));
-                break;
-            }
-        }
-        match found {
-            None => {
-                return Err(ToolError::refused(
-                    "repeated_too_often",
-                    "this exact request was already drafted and sent many times; change it \
-                     or give another idempotency_key",
-                ));
-            }
-            Some((Some(id), _)) => (id, true),
-            Some((None, message_id)) => {
-                email["messageId"] = json!([message_id]);
-                let responses = jmap
-                    .call(vec![("Email/set", json!({"create": {"d": email}}))])
-                    .await?;
-                match responses[0]["created"]["d"]["id"].as_str() {
-                    Some(id) => (id.to_string(), false),
-                    None => {
-                        let kind = responses[0]["notCreated"]["d"]["type"]
-                            .as_str()
-                            .unwrap_or_default();
-                        tracing::warn!(
-                            error_type = loggable_type(kind),
-                            "Stalwart did not store the draft"
-                        );
-                        return Err(if kind == "invalidProperties" {
-                            invalid("Stalwart did not accept the draft as written")
-                        } else {
-                            ToolError::Upstream
-                        });
-                    }
-                }
-            }
-        }
+    let responses = jmap
+        .call(vec![("Email/set", json!({"create": {"d": email}}))])
+        .await?;
+    let Some(id) = responses[0]["created"]["d"]["id"].as_str() else {
+        let kind = responses[0]["notCreated"]["d"]["type"]
+            .as_str()
+            .unwrap_or_default();
+        tracing::warn!(
+            error_type = loggable_type(kind),
+            "Stalwart did not store the draft"
+        );
+        return Err(if kind == "invalidProperties" {
+            invalid("Stalwart did not accept the draft as written")
+        } else {
+            ToolError::Upstream
+        });
     };
-    let stored = fetch_email(ctx, valid_id(&id).map_err(|_| ToolError::Upstream)?).await?;
-    let mut out =
+    let stored = fetch_email(ctx, valid_id(id).map_err(|_| ToolError::Upstream)?).await?;
+    let out =
         off_the_runtime(move || email_result(&stored, DEFAULT_BODY_CHARS as usize, &boxes)).await?;
-    out.insert("existing".into(), json!(existing));
     Ok(Value::Object(out))
 }
 
@@ -885,74 +729,13 @@ mod tests {
         assert_eq!(message_ids(&ids), ["ok@example.net"]);
     }
 
-    const KEY: [u8; 32] = [7; 32];
-
-    fn id(raw: &Value, from: &str) -> String {
-        draft_message_id(&KEY, 0, raw, from)
-    }
-
     #[test]
-    fn message_id_is_stable_per_request_and_sender() {
-        let a = json!({"to": [{"email": "bob@example.com"}], "body": "x", "subject": null});
-        let same = json!({"body": "x", "to": [{"email": "bob@example.com"}]});
-        let other = json!({"to": [{"email": "bob@example.com"}], "body": "y"});
-        let first = id(&a, "alice@example.com");
-        assert_eq!(first, id(&same, "alice@example.com"));
-        assert_ne!(first, id(&other, "alice@example.com"));
-        assert_ne!(first, id(&a, "alice@example.org"));
-        assert!(first.ends_with("@example.com") && first.len() == 32 + "@example.com".len());
-        // A key decides alone, and is not the same as a body of that text.
-        let keyed = |body: &str| json!({"body": body, "idempotency_key": "k"});
-        assert_eq!(
-            id(&keyed("x"), "alice@example.com"),
-            id(&keyed("y"), "alice@example.com")
-        );
-    }
-
-    /// M3: the id is keyed. Without the key nobody can compute the id a
-    /// guessed request (say, one with a Bcc) would have had.
-    #[test]
-    fn message_id_depends_on_the_servers_secret() {
-        let raw = json!({
-            "to": [{"email": "bob@example.com"}],
-            "bcc": [{"email": "carol@example.net"}],
-            "body": "x"
-        });
-        let ours = draft_message_id(&KEY, 0, &raw, "alice@example.com");
-        assert_eq!(ours, draft_message_id(&KEY, 0, &raw, "alice@example.com"));
-        assert_ne!(
-            ours,
-            draft_message_id(&[8; 32], 0, &raw, "alice@example.com")
-        );
-        // And it is not the plain hash of what a recipient knows.
-        let unkeyed = sha2::Sha256::digest(
-            format!(
-                "draft\nalice@example.com\nrequest\n{}",
-                serde_json::to_string(&raw).unwrap()
-            )
-            .as_bytes(),
-        );
-        let unkeyed: String = unkeyed[..16].iter().map(|b| format!("{b:02x}")).collect();
-        assert!(!ours.starts_with(&unkeyed));
-    }
-
-    /// I4: the n-th draft of the same request gets an id of its own.
-    #[test]
-    fn message_id_differs_per_occurrence() {
-        let raw = json!({"to": [{"email": "bob@example.com"}], "body": "x"});
-        let ids: Vec<String> = (0..3)
-            .map(|n| draft_message_id(&KEY, n, &raw, "alice@example.com"))
-            .collect();
-        assert_ne!(ids[0], ids[1]);
-        assert_ne!(ids[1], ids[2]);
-        assert_ne!(ids[0], ids[2]);
-    }
-
-    #[test]
-    fn draft_id_key_is_derived_from_the_password_and_differs_from_it() {
-        let key = draft_id_key("s3cret-value");
-        assert_eq!(key, draft_id_key("s3cret-value"), "stable across restarts");
-        assert_ne!(key, draft_id_key("another-value"), "changes on rotation");
-        assert_ne!(key[..], sha2::Sha256::digest(b"s3cret-value")[..]);
+    fn message_ids_are_random_at_the_senders_domain() {
+        let a = new_message_id("alice@example.com");
+        let (local, domain) = a.split_once('@').unwrap();
+        assert_eq!(domain, "example.com");
+        assert_eq!(local.len(), 32);
+        assert!(local.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, new_message_id("alice@example.com"));
     }
 }

@@ -302,14 +302,10 @@ is what each key can do:
   secret, so it cannot be worked out from the request alone. The secret is
   derived from the Stalwart app password: after the password is rotated, a
   repeated call from before makes a second item.
-- Repeating a `create_draft` call returns the draft it made, as long as it
-  is a draft (the draft's `Message-ID` is derived from the request and a
-  server secret). After that draft was sent, the same call writes a new
-  draft with a `Message-ID` of its own. The server recognises an earlier
-  message among the newest 500 in Sent and the newest 500 outside Drafts.
-  The secret is derived from the Stalwart app password. That is sound for
-  the random secrets Stalwart generates; do not run the server with a
-  password a person chose.
+- Repeating a `create_draft` call writes a second draft: each draft gets a
+  random `Message-ID` and none is looked for first. After an error, look in
+  Drafts before calling again; a draft too many is deleted with
+  `delete_draft`.
 - **Hidden channels remain.** The draft tools refuse characters a reader
   cannot see, but an agent that may send mail can still encode data in what
   is visible: a selector on an emoji or digit, a joiner between two emoji,

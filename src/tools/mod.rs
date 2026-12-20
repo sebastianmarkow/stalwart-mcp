@@ -32,11 +32,6 @@ pub struct Ctx {
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
-    /// Held while a draft is looked up and created, so a retry running at
-    /// the same time finds the first one's draft.
-    pub(crate) draft_creation: tokio::sync::Mutex<()>,
-    /// Keys the Message-IDs of drafts (see `mail_write::draft_id_key`).
-    pub(crate) draft_id_key: [u8; 32],
     /// Keys the names of created events and tasks (see
     /// `write::item_name_key`).
     pub(crate) item_name_key: [u8; 32],
@@ -133,7 +128,6 @@ impl Ctx {
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
         Ctx {
-            draft_id_key: mail_write::draft_id_key(cfg.stalwart.password.expose()),
             item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
             deletes: Default::default(),
@@ -141,7 +135,6 @@ impl Ctx {
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
-            draft_creation: tokio::sync::Mutex::new(()),
             sending: Default::default(),
         }
     }

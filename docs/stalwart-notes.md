@@ -483,26 +483,17 @@ On top of the read set [T]:
   Message-ID, Date, MIME-Version, Content-Type, Content-Transfer-Encoding,
   plus Cc, Bcc, In-Reply-To and References when given; no `X-` header.
   A reply with `inReplyTo`/`references` joins the original's thread.
-- **Finding a request's earlier draft** [T]: stalwart-mcp reads `messageId`
-  of the newest 500 drafts and compares here. It does not search by header:
-  text search lags behind a new message (see "Reading").
-- **The key of the draft Message-IDs** is SHA-256 over a fixed label and the
-  app password. An offline guess of a request (to test for a Bcc, say) then
-  needs the app password; Stalwart generates those secrets randomly [O], so
-  that is as hard as guessing the password. A password chosen by a person
-  would make the ids guessable.
+- **A draft's `Message-ID`** is 128 random bits at the domain of `From`.
+  `create_draft` does not look for an earlier draft of the same request: a
+  repeated call writes a second draft.
 - Messages can carry `Message-ID` headers of any size: 520 ids of about 900
   characters in one folded header are stored as 520 `messageId` values, and
-  about 75 such messages in one answer exceed 32 MiB [R]. `create_draft`
-  reads the ids with the same ask-again split as message headers [T,
-  against a stand-in].
+  about 75 such messages in one answer exceed 32 MiB [R].
 - **`Email/query` cannot find a message by its `Message-ID`** [O]: the
   filter `{"header": ["Message-ID", <id>]}` (with or without angle brackets,
   or with the header name alone) and `{"text": <id>}` answer with an empty
   list and no error, for an indexed message that `{"header": ["Subject",
-  ...]}` finds. To see whether a derived id was used by a message that has
-  been sent, stalwart-mcp reads `messageId` of the newest 500 messages in
-  Sent and of the newest 500 outside Drafts [T].
+  ...]}` finds.
 - **A second mail with a known `Message-ID` is not delivered again** [R]:
   the review sent two messages with the same id to the same local account;
   the submission was accepted and one copy arrived. With ids of their own

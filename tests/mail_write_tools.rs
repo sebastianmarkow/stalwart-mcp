@@ -185,6 +185,11 @@ async fn write_tools_are_annotated() {
     };
     let create = hints("create_draft");
     assert_eq!(create.destructive_hint, Some(false));
+    assert_eq!(
+        create.idempotent_hint,
+        Some(false),
+        "a repeat makes a second draft"
+    );
     let delete = hints("delete_draft");
     assert_eq!(delete.destructive_hint, Some(true));
     let update = hints("update_email");
@@ -210,7 +215,7 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
         }),
     )
     .await;
-    assert_eq!(out["existing"], false);
+    assert!(out.get("existing").is_none(), "{out}");
     assert!(
         out["content_warning"]
             .as_str()
@@ -256,7 +261,7 @@ async fn draft_gets_no_header_of_its_own_making() {
     let out = ok(
         &c,
         "create_draft",
-        json!({"to": bob(), "subject": "Header check", "body": "x", "idempotency_key": "hdr-1"}),
+        json!({"to": bob(), "subject": "Header check", "body": "x"}),
     )
     .await;
     let stored = s.email(out["id"].as_str().unwrap(), &["headers"]).await;
@@ -357,40 +362,52 @@ async fn reply_to_an_unknown_message_is_an_error_and_creates_nothing() {
     );
 }
 
+/// A draft is not looked for before it is written: the same request twice
+/// makes two drafts, each with a random Message-ID at the sender's domain.
 #[tokio::test]
-async fn retry_returns_the_existing_draft() {
+async fn identical_requests_create_two_drafts_with_message_ids_of_their_own() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
-    let args = json!({"to": bob(), "subject": "Retry me", "body": "same request"});
+    let args = json!({"to": bob(), "subject": "Twice the same", "body": "same request"});
     let first = ok(&c, "create_draft", args.clone()).await;
-    assert_eq!(first["existing"], false);
     let again = ok(&c, "create_draft", args).await;
-    assert_eq!(again["existing"], true);
-    assert_eq!(again["id"], first["id"]);
-    assert_eq!(again["body"], "same request");
-    assert_eq!(drafts_with_subject(s, mail, "Retry me").await.len(), 1);
-    // The retry marker is the Message-ID: 32 hex digits at the sender's domain.
-    let message_id = first["message_id"][0].as_str().expect("message_id");
-    let (local, domain) = message_id.split_once('@').expect("an @");
-    assert_eq!(domain, "example.com");
-    assert_eq!(local.len(), 32, "{message_id}");
-    assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{message_id}");
+    assert_ne!(again["id"], first["id"]);
+    assert_ne!(again["message_id"], first["message_id"]);
+    assert_eq!(
+        drafts_with_subject(s, mail, "Twice the same").await.len(),
+        2
+    );
+    for draft in [&first, &again] {
+        let message_id = draft["message_id"][0].as_str().expect("message_id");
+        let (local, domain) = message_id.split_once('@').expect("an @");
+        assert_eq!(domain, "example.com");
+        assert_eq!(local.len(), 32, "{message_id}");
+        assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{message_id}");
+    }
 }
 
 #[tokio::test]
-async fn idempotency_key_decides_over_the_content() {
+async fn create_draft_takes_no_idempotency_key() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
-    let args = |body: &str, key: &str| json!({"to": bob(), "subject": "Keyed", "body": body, "idempotency_key": key});
-    let first = ok(&c, "create_draft", args("one", "key-1")).await;
-    let same_key = ok(&c, "create_draft", args("two", "key-1")).await;
-    assert_eq!(same_key["existing"], true);
-    assert_eq!(same_key["id"], first["id"]);
-    assert_eq!(same_key["body"], "one", "the first draft is returned");
-    let other_key = ok(&c, "create_draft", args("one", "key-2")).await;
-    assert_eq!(other_key["existing"], false);
-    assert_ne!(other_key["id"], first["id"]);
-    assert_eq!(drafts_with_subject(s, mail, "Keyed").await.len(), 2);
+    let out = fails(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Keyed no more", "body": "x", "idempotency_key": "k"}),
+    )
+    .await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+    assert!(
+        drafts_with_subject(s, mail, "Keyed no more")
+            .await
+            .is_empty()
+    );
+    let tools = c.list_all_tools().await.unwrap();
+    let create = tools.iter().find(|t| t.name == "create_draft").unwrap();
+    let schema = serde_json::to_string(&create.input_schema).unwrap();
+    assert!(!schema.contains("idempotency_key"), "{schema}");
+    let described = create.description.as_deref().unwrap_or_default();
+    assert!(described.contains("second draft"), "{described}");
 }
 
 #[tokio::test]
@@ -409,24 +426,9 @@ async fn different_requests_create_different_drafts() {
         json!({"to": bob(), "subject": "Twins", "body": "b"}),
     )
     .await;
-    assert_eq!(b["existing"], false);
     assert_ne!(a["id"], b["id"]);
     assert_ne!(a["message_id"], b["message_id"]);
     assert_eq!(drafts_with_subject(s, mail, "Twins").await.len(), 2);
-}
-
-#[tokio::test]
-async fn concurrent_identical_requests_create_one_draft() {
-    let (s, mail) = stalwart().await;
-    let (_server, c) = connect().await;
-    let args = json!({"to": bob(), "subject": "Racing", "body": "same"});
-    let (a, b) = tokio::join!(
-        ok(&c, "create_draft", args.clone()),
-        ok(&c, "create_draft", args.clone())
-    );
-    assert_eq!(a["id"], b["id"]);
-    assert_ne!(a["existing"], b["existing"], "one created it");
-    assert_eq!(drafts_with_subject(s, mail, "Racing").await.len(), 1);
 }
 
 #[tokio::test]
@@ -525,7 +527,7 @@ async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
         }),
     )
     .await;
-    assert_eq!(out["existing"], false);
+    assert_eq!(out["subject"], "s".repeat(1000));
 }
 
 /// Sec2 12: emoji are written with a selector and joiners; a draft holds
