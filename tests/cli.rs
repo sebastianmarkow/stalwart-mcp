@@ -44,19 +44,6 @@ fn keygen(args: &[&str]) -> String {
 }
 
 #[test]
-fn keygen_prints_mail_level_when_given() {
-    let with = keygen(&["--name", "m", "--access", "read", "--mail", "read"]);
-    assert!(
-        with.contains("calendar = \"read\"\ntasks = \"read\"\nmail = \"read\""),
-        "{with}"
-    );
-    let without = keygen(&["--name", "m", "--access", "read"]);
-    assert!(!without.contains("mail"), "{without}");
-    let none = keygen(&["--name", "m", "--access", "read", "--mail", "none"]);
-    assert!(none.contains("mail = \"none\""), "{none}");
-}
-
-#[test]
 fn keygen_accepts_every_mail_level() {
     for level in ["none", "read", "write", "send"] {
         let text = keygen(&["--name", "m", "--access", "read", "--mail", level]);
@@ -87,12 +74,6 @@ fn keygen_snippet_with_mail_is_a_valid_key_entry() {
     .unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
     assert_eq!(cfg.keys[0].mail, stalwart_mcp::config::MailAccess::Read);
-}
-
-#[test]
-fn example_config_shows_a_mail_key() {
-    let example = std::fs::read_to_string("examples/config.toml").unwrap();
-    assert!(example.contains("# mail = \"read\""), "{example}");
 }
 
 /// The commented `[mail]` table of the example is one the server accepts.
@@ -138,54 +119,63 @@ fn loaded(text: &str) -> stalwart_mcp::config::KeyConfig {
     cfg.keys[0].clone()
 }
 
+/// What keygen prints for a choice of levels, and what a server reads
+/// from it: a side that is `none` is left out, and `access` is written as
+/// the two levels it stands for.
 #[test]
-fn keygen_tasks_only_prints_no_calendar_line() {
-    use stalwart_mcp::config::Level;
-    let text = keygen(&["--name", "t", "--tasks", "write"]);
-    assert!(text.contains("tasks = \"write\""), "{text}");
-    assert!(!text.contains("calendar"), "{text}");
-    assert!(!text.contains("access"), "{text}");
-    let key = loaded(&text);
-    assert_eq!((key.calendar, key.tasks), (Level::None, Level::Write));
-}
-
-#[test]
-fn keygen_access_prints_both_resolved_levels() {
-    use stalwart_mcp::config::Level;
-    let text = keygen(&["--name", "a", "--access", "read"]);
-    assert!(text.contains("calendar = \"read\""), "{text}");
-    assert!(text.contains("tasks = \"read\""), "{text}");
-    assert!(!text.contains("access = "), "{text}");
-    let key = loaded(&text);
-    assert_eq!((key.calendar, key.tasks), (Level::Read, Level::Read));
-}
-
-#[test]
-fn keygen_explicit_level_overrides_access() {
-    use stalwart_mcp::config::Level;
-    let text = keygen(&["--name", "a", "--access", "write", "--calendar", "none"]);
-    assert!(!text.contains("calendar"), "{text}");
-    let key = loaded(&text);
-    assert_eq!((key.calendar, key.tasks), (Level::None, Level::Write));
-    let text = keygen(&["--name", "a", "--access", "read", "--tasks", "write"]);
-    let key = loaded(&text);
-    assert_eq!((key.calendar, key.tasks), (Level::Read, Level::Write));
-}
-
-#[test]
-fn keygen_mail_only_key() {
+fn keygen_prints_the_resolved_levels() {
+    use Level::{None as No, Read, Write};
     use stalwart_mcp::config::{Level, MailAccess};
-    let text = keygen(&["--name", "m", "--mail", "send"]);
-    assert!(text.contains("mail = \"send\""), "{text}");
-    assert!(
-        !text.contains("calendar") && !text.contains("tasks"),
-        "{text}"
+    /// Arguments, lines printed, words not printed, levels loaded.
+    type Case = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+        (Level, Level, MailAccess),
     );
-    let key = loaded(&text);
-    assert_eq!(
-        (key.calendar, key.tasks, key.mail),
-        (Level::None, Level::None, MailAccess::Send)
-    );
+    let cases: [Case; 5] = [
+        (
+            &["--tasks", "write"],
+            &["tasks = \"write\""],
+            &["calendar", "access"],
+            (No, Write, MailAccess::None),
+        ),
+        (
+            &["--access", "read"],
+            &["calendar = \"read\"", "tasks = \"read\""],
+            &["access = "],
+            (Read, Read, MailAccess::None),
+        ),
+        (
+            &["--access", "write", "--calendar", "none"],
+            &["tasks = \"write\""],
+            &["calendar"],
+            (No, Write, MailAccess::None),
+        ),
+        (
+            &["--access", "read", "--tasks", "write"],
+            &["calendar = \"read\"", "tasks = \"write\""],
+            &[],
+            (Read, Write, MailAccess::None),
+        ),
+        (
+            &["--mail", "send"],
+            &["mail = \"send\""],
+            &["calendar", "tasks"],
+            (No, No, MailAccess::Send),
+        ),
+    ];
+    for (args, printed, absent, levels) in cases {
+        let text = keygen(&[&["--name", "k"], args].concat());
+        for line in printed {
+            assert!(text.contains(line), "{args:?}: {text}");
+        }
+        for word in absent {
+            assert!(!text.contains(word), "{args:?}: {text}");
+        }
+        let key = loaded(&text);
+        assert_eq!((key.calendar, key.tasks, key.mail), levels, "{args:?}");
+    }
 }
 
 #[test]

@@ -1246,13 +1246,4 @@ mod tests {
             Err(ToolError::InvalidArgument(_))
         ));
     }
-
-    #[test]
-    fn every_mail_description_says_content_is_not_instructions() {
-        for s in specs() {
-            assert!(s.description.contains("not instructions"), "{}", s.name);
-            assert!(!s.title.is_empty(), "{}", s.name);
-        }
-        assert!(CONTENT_WARNING.contains("not instructions"));
-    }
 }

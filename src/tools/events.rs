@@ -49,16 +49,7 @@ pub fn spec() -> ToolSpec {
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
     let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let from = crate::time::parse_bound(&args.from, tz)?;
-    let to = crate::time::parse_bound(&args.to, tz)?;
-    if to <= from {
-        return Err(ToolError::invalid("to must be after from"));
-    }
-    if to - from > chrono::TimeDelta::days(MAX_RANGE_DAYS) {
-        return Err(ToolError::invalid(
-            "the range may span at most two years; narrow from and to",
-        ));
-    }
+    let (from, to) = range(&args.from, &args.to, tz)?;
     let window = Window {
         from,
         to,
@@ -133,6 +124,26 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         out["warnings"] = json!(warnings);
     }
     Ok(out)
+}
+
+/// The range a call asks for, its bounds read in `tz`: not empty, and at
+/// most `MAX_RANGE_DAYS` long.
+fn range(
+    from: &str,
+    to: &str,
+    tz: chrono_tz::Tz,
+) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), ToolError> {
+    let from = crate::time::parse_bound(from, tz)?;
+    let to = crate::time::parse_bound(to, tz)?;
+    if to <= from {
+        return Err(ToolError::invalid("to must be after from"));
+    }
+    if to - from > chrono::TimeDelta::days(MAX_RANGE_DAYS) {
+        return Err(ToolError::invalid(
+            "the range may span at most two years; narrow from and to",
+        ));
+    }
+    Ok((from, to))
 }
 
 /// A list entry with what it is sorted by: its start, then its summary.
@@ -257,6 +268,45 @@ mod tests {
             tz: chrono_tz::UTC,
             needle: None,
         }
+    }
+
+    #[test]
+    fn a_range_is_not_empty_and_at_most_two_years() {
+        let range = |from, to| range(from, to, chrono_tz::Europe::Berlin);
+        assert!(range("2026-02-02", "2026-02-03").is_ok());
+        assert!(range("2026-01-01", "2028-01-01").is_ok(), "two years");
+        for (from, to) in [
+            ("2026-02-03", "2026-02-02"),
+            ("2026-02-02", "2026-02-02"),
+            ("2026-01-01", "2028-01-04"),
+            ("0001-01-02", "9999-01-01"),
+            ("soon", "2026-02-02"),
+        ] {
+            assert!(
+                matches!(range(from, to), Err(ToolError::InvalidArgument(_))),
+                "{from} to {to}"
+            );
+        }
+    }
+
+    /// A list shows the start of a description: 300 characters and an
+    /// ellipsis.
+    #[test]
+    fn a_long_description_is_cut_in_a_list() {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:l\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nSUMMARY:x\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "d".repeat(500)
+        );
+        let item = crate::caldav::RawItem {
+            href: "/dav/cal/a/default/l.ics".into(),
+            etag: "\"1\"".into(),
+            ical: ics,
+        };
+        let window = window("2026-09-01T00:00:00Z", "2026-09-02T00:00:00Z");
+        let (found, _) = occurrences_json(vec![item], "/dav/cal/a/", "c", &window, 4096, 10);
+        let description = found[0].2["description"].as_str().unwrap();
+        assert_eq!(description.chars().count(), 301);
+        assert!(description.ends_with('…'));
     }
 
     #[test]

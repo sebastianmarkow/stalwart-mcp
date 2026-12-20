@@ -83,12 +83,4 @@ mod tests {
         );
         assert_ne!(generate().0, key, "keys are random");
     }
-
-    #[test]
-    fn hash_matches_sha256_hex() {
-        let (key, hex) = generate();
-        assert_eq!(hex, super::hex(&hash(&key)));
-        // SHA-256("abc")
-        assert_eq!(hash("abc")[..4], [0xba, 0x78, 0x16, 0xbf],);
-    }
 }

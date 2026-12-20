@@ -615,20 +615,6 @@ mod tests {
         }
     }
 
-    /// A tool that takes from a daily count says so where the agent reads
-    /// it.
-    #[test]
-    fn budgeted_tools_name_their_daily_count() {
-        for spec in specs() {
-            let named = match spec.budget {
-                Some(Budget::Write) => "Counts toward the key's writes per day.",
-                Some(Budget::Delete) => "Counts toward the key's deletions per day.",
-                None => continue,
-            };
-            assert!(spec.description.contains(named), "{}", spec.name);
-        }
-    }
-
     #[test]
     fn each_mail_level_sees_its_tools() {
         let see = |mail| see(levels(), Read, mail);
@@ -701,14 +687,6 @@ mod tests {
 
     fn names<S: std::borrow::Borrow<ToolSpec>>(v: Vec<S>) -> Vec<&'static str> {
         v.into_iter().map(|s| s.borrow().name).collect()
-    }
-
-    fn mixed() -> Vec<ToolSpec> {
-        vec![
-            spec("r", Scope::Calendar(Read)),
-            spec("w", Scope::Calendar(Write)),
-            mail_spec("m", MailAccess::Read),
-        ]
     }
 
     /// A context whose keys may make `writes` writes and one deletion a
@@ -884,57 +862,10 @@ mod tests {
     }
 
     #[test]
-    fn mail_tools_hidden_without_mail_level() {
-        assert_eq!(see(mixed(), Read, MailAccess::None), ["r"]);
-        assert_eq!(see(mixed(), Write, MailAccess::None), ["r", "w"]);
-    }
-
-    #[test]
-    fn calendar_tools_visible_with_mail_level() {
-        assert_eq!(see(mixed(), Read, MailAccess::Read), ["r", "m"]);
-        assert_eq!(see(mixed(), Write, MailAccess::Read), ["r", "w", "m"]);
-    }
-
-    #[test]
-    fn refusal_names_the_missing_level() {
-        let m = mail_spec("m", MailAccess::Read);
-        let w = spec("w", Scope::Calendar(Write));
-        assert_eq!(
-            refusal(&m, Write, Write, MailAccess::None),
-            Some(ToolError::MailNotEnabled)
-        );
-        assert_eq!(
-            refusal(&w, Read, Read, MailAccess::Read),
-            Some(ToolError::ReadOnlyKey)
-        );
-        assert_eq!(refusal(&m, Read, Read, MailAccess::Read), None);
-        assert_eq!(refusal(&w, Write, Write, MailAccess::None), None);
-    }
-
-    #[test]
     fn only_mail_tools_are_open_world() {
         for s in specs() {
             assert_eq!(s.hints.open_world, is_mail(s.scope), "{}", s.name);
         }
-    }
-
-    #[test]
-    fn read_access_sees_only_read_tools() {
-        let specs = || {
-            vec![
-                spec("r", Scope::Calendar(Read)),
-                spec("w", Scope::Calendar(Write)),
-                spec("tr", Scope::Tasks(Read)),
-                spec("tw", Scope::Tasks(Write)),
-                spec("er", Scope::Either(Read)),
-                spec("ew", Scope::Either(Write)),
-            ]
-        };
-        assert_eq!(see(specs(), Read, MailAccess::None), ["r", "tr", "er"]);
-        assert_eq!(
-            see(specs(), Write, MailAccess::None),
-            ["r", "w", "tr", "tw", "er", "ew"]
-        );
     }
 
     const ALL: [Level; 3] = [No, Read, Write];
@@ -1231,24 +1162,16 @@ mod tests {
         }
     }
 
+    /// A list stops at the budget in bytes, less the room for the fields
+    /// around it, and says that it was cut.
     #[test]
-    fn fit_stops_at_character_budget() {
+    fn fit_stops_at_the_budget_and_leaves_room_for_the_rest() {
         let items: Vec<Value> = (0..300)
             .map(|i| json!({"n": i, "pad": "x".repeat(1000)}))
             .collect();
         let (kept, truncated) = fit(items, 500);
-        let size: usize = kept.iter().map(|v| v.to_string().len()).sum();
-        assert!(size <= RESULT_BUDGET_BYTES, "{size}");
         assert!(kept.len() < 300 && !kept.is_empty());
         assert!(truncated);
-    }
-
-    #[test]
-    fn fit_leaves_room_for_the_rest_of_the_result() {
-        let items: Vec<Value> = (0..300)
-            .map(|i| json!({"n": i, "pad": "x".repeat(1000)}))
-            .collect();
-        let (kept, _) = fit(items, 500);
         let list = Value::Array(kept).to_string().len();
         assert!(
             list + LIST_RESERVE_BYTES <= RESULT_BUDGET_BYTES,

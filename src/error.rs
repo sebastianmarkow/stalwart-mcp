@@ -109,26 +109,32 @@ impl ToolError {
 mod tests {
     use super::*;
 
+    /// The code a client sees for each error; callers match on these.
     #[test]
-    fn upstream_auth_message_mentions_missing_permissions() {
-        let m = ToolError::UpstreamAuth.message();
-        assert!(m.contains("missing a permission"), "{m}");
-    }
-
-    #[test]
-    fn mail_not_enabled_has_its_own_code() {
-        let v = ToolError::MailNotEnabled.to_json();
-        assert_eq!(v["error"], "mail_not_enabled");
-        assert_eq!(v["message"], "this key has no access to mail");
-    }
-
-    #[test]
-    fn missing_sides_have_their_own_codes() {
-        let v = ToolError::CalendarNotEnabled.to_json();
-        assert_eq!(v["error"], "calendar_not_enabled");
-        assert_eq!(v["message"], "this key has no access to the calendar");
-        let v = ToolError::TasksNotEnabled.to_json();
-        assert_eq!(v["error"], "tasks_not_enabled");
-        assert_eq!(v["message"], "this key has no access to tasks");
+    fn every_error_has_its_code() {
+        let expired = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        for (error, code) in [
+            (ToolError::InvalidId, "invalid_id"),
+            (ToolError::invalid("x"), "invalid_argument"),
+            (ToolError::NotFound, "not_found"),
+            (ToolError::UpstreamAuth, "upstream_auth"),
+            (ToolError::PasswordExpired(expired), "upstream_auth"),
+            (ToolError::Upstream, "upstream_error"),
+            (ToolError::UpstreamTooLarge, "upstream_error"),
+            (ToolError::ReadOnlyKey, "read_only_key"),
+            (ToolError::MailNotEnabled, "mail_not_enabled"),
+            (ToolError::CalendarNotEnabled, "calendar_not_enabled"),
+            (ToolError::TasksNotEnabled, "tasks_not_enabled"),
+            (ToolError::UpstreamForbidden, "upstream_forbidden"),
+            (ToolError::Conflict, "conflict"),
+            (ToolError::refused("why", "hint"), "refused"),
+        ] {
+            let json = error.to_json();
+            assert_eq!(json["error"], code, "{error:?}");
+            assert!(json["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+        // A refusal carries its reason, and no other error has one.
+        assert_eq!(ToolError::refused("why", "hint").to_json()["reason"], "why");
+        assert!(ToolError::NotFound.to_json().get("reason").is_none());
     }
 }

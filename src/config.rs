@@ -832,57 +832,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn levels_are_ordered_none_read_write() {
-        assert!(Level::None < Level::Read && Level::Read < Level::Write);
-        assert_eq!(Level::default(), Level::None);
-        for (level, text) in [
-            (Level::None, "none"),
-            (Level::Read, "read"),
-            (Level::Write, "write"),
-        ] {
-            assert_eq!(level.as_str(), text);
-        }
-    }
-
     fn key_with(extra: &str) -> String {
         format!("[[keys]]\nname = \"m\"\nsha256 = \"{HASH}\"\naccess = \"read\"\n{extra}\n")
-    }
-
-    #[test]
-    fn mail_defaults_to_none() {
-        let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
-        assert_eq!(cfg.keys[0].mail, MailAccess::None);
-    }
-
-    #[test]
-    fn parses_mail_read() {
-        let cfg = load(&base(
-            "https://mail.example.com",
-            "",
-            &key_with("mail = \"read\""),
-            "UTC",
-        ))
-        .unwrap();
-        assert_eq!(cfg.keys[0].mail, MailAccess::Read);
-        let none = load(&base(
-            "https://mail.example.com",
-            "",
-            &key_with("mail = \"none\""),
-            "UTC",
-        ))
-        .unwrap();
-        assert_eq!(none.keys[0].mail, MailAccess::None);
-    }
-
-    #[test]
-    fn parses_mail_write_and_send() {
-        for (level, expected) in [("write", MailAccess::Write), ("send", MailAccess::Send)] {
-            let keys = key_with(&format!("mail = \"{level}\""));
-            let cfg = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap();
-            assert_eq!(cfg.keys[0].mail, expected);
-            assert_eq!(expected.as_str(), level);
-        }
     }
 
     fn with_mail(table: &str) -> Result<Config, ConfigError> {

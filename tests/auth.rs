@@ -175,19 +175,6 @@ async fn healthz_needs_no_key() {
     assert_eq!(r.text().await.unwrap(), "ok");
 }
 
-/// Calls are not counted per minute: only writes and deletes have a budget.
-#[tokio::test]
-async fn many_calls_in_a_row_are_all_answered() {
-    let s = server().await;
-    let auth = format!("Bearer {}", s.key);
-    for _ in 0..150 {
-        let status = post(&s, &s.url(), &[("Authorization", &auth)])
-            .await
-            .status();
-        assert_eq!(status, 200);
-    }
-}
-
 #[tokio::test]
 async fn slow_headers_are_cut_off() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

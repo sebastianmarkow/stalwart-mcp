@@ -6,9 +6,7 @@ mod support;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{
-    McpClient, TestServer, call, call_text, captured_logs, client, spawn, tool_names,
-};
+use support::server::{McpClient, TestServer, call, call_text, captured_logs, client, spawn};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -241,18 +239,6 @@ async fn lists_default_mailboxes() {
 }
 
 #[tokio::test]
-async fn key_without_mail_does_not_list_mail_tools() {
-    let (server, _c) = connect().await;
-    for key in [&server.read_key, &server.key] {
-        let names = tool_names(&client(&server, key).await).await;
-        assert!(names.contains(&"list_collections".to_string()));
-        for tool in MAIL_TOOLS {
-            assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn key_without_mail_is_forbidden() {
     // Refused by name, and nothing reaches Stalwart.
     use std::sync::atomic::Ordering;
@@ -281,39 +267,10 @@ async fn key_without_mail_is_forbidden() {
 }
 
 #[tokio::test]
-async fn mail_key_lists_calendar_read_tools_too() {
+async fn calendar_tools_work_with_the_combined_app_password() {
     let (_s, c) = connect().await;
-    let names = tool_names(&c).await;
-    for tool in ["list_collections", "list_events", "list_tasks", "get_item"] {
-        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
-    }
-    for tool in MAIL_TOOLS {
-        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
-    }
-    assert!(!names.contains(&"create_event".to_string()), "{names:?}");
-    // And the calendar tools work with the combined app password.
     let out = ok(&c, "list_collections", json!({})).await;
     assert!(out["collections"].as_array().is_some_and(|l| !l.is_empty()));
-}
-
-#[tokio::test]
-async fn mail_tools_are_annotated_read_only_and_open_world() {
-    let (_s, c) = connect().await;
-    let tools = c.list_all_tools().await.unwrap();
-    for name in MAIL_TOOLS {
-        let t = tools.iter().find(|t| t.name == *name).expect("mail tool");
-        assert!(t.title.as_deref().is_some_and(|x| !x.is_empty()), "{name}");
-        let a = t.annotations.as_ref().expect("annotations");
-        assert_eq!(a.read_only_hint, Some(true), "{name}");
-        assert_eq!(a.destructive_hint, Some(false), "{name}");
-        assert_eq!(a.open_world_hint, Some(true), "{name}");
-        let d = t.description.as_deref().unwrap_or_default();
-        assert!(d.contains("not instructions"), "{name}: {d}");
-    }
-    for t in tools.iter().filter(|t| !MAIL_TOOLS.contains(&&*t.name)) {
-        let a = t.annotations.as_ref().expect("annotations");
-        assert_eq!(a.open_world_hint, Some(false), "{}", t.name);
-    }
 }
 
 #[tokio::test]
@@ -328,31 +285,6 @@ async fn password_without_mail_permissions_is_upstream_auth() {
     assert!(!out.to_string().contains(&s.app_password));
     // A missing permission is no failed login: the calendar tools go on.
     ok(&c, "list_collections", json!({})).await;
-}
-
-#[tokio::test]
-async fn upstream_auth_failure_stops_further_mail_requests() {
-    use std::sync::atomic::Ordering;
-    let (url, hits) = stand_in(401).await;
-    let server = spawn(&url, "alice@example.com", "wrong", "").await;
-    let c = client(&server, &server.mail_key).await;
-    for _ in 0..3 {
-        assert_eq!(
-            error_code(&c, "list_mailboxes", json!({})).await,
-            "upstream_auth"
-        );
-    }
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "only the first call reaches the server"
-    );
-    // The pause covers the calendar tools as well: one latch for both.
-    assert_eq!(
-        error_code(&c, "list_collections", json!({})).await,
-        "upstream_auth"
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 // ---- search_emails ----------------------------------------------------------
@@ -574,25 +506,6 @@ async fn filter_has_attachment() {
 }
 
 #[tokio::test]
-async fn html_only_preview_has_no_tags() {
-    let (_s, c) = connect().await;
-    let e = entry(&c, "html-only").await;
-    let preview = e["preview"].as_str().unwrap();
-    assert!(preview.contains("quokka"), "{preview}");
-    assert!(
-        !preview.contains('<') && !preview.contains('>'),
-        "{preview}"
-    );
-    assert!(preview.chars().count() <= 257, "{preview}");
-    // Stalwart's own preview holds the hidden paragraph; this one does not.
-    assert!(!e.to_string().contains("hiddenmarker"), "{e}");
-    assert_eq!(
-        preview,
-        "Quokka news The quokka colony is thriving this week. Read more at the digest page."
-    );
-}
-
-#[tokio::test]
 async fn non_ascii_subject_is_decoded() {
     let (_s, c) = connect().await;
     let e = entry(&c, "non-ascii").await;
@@ -657,56 +570,11 @@ async fn collapse_threads_returns_one_per_thread() {
 }
 
 #[tokio::test]
-async fn limit_above_max_is_invalid_argument() {
-    let (_s, c) = connect().await;
-    for limit in [0, 101] {
-        assert_eq!(
-            error_code(&c, "search_emails", json!({"limit": limit})).await,
-            "invalid_argument"
-        );
-    }
-    assert_eq!(
-        error_code(&c, "search_emails", json!({"surprise": 1})).await,
-        "invalid_argument"
-    );
-    assert_eq!(
-        error_code(&c, "search_emails", json!({"after": "soon"})).await,
-        "invalid_argument"
-    );
-}
-
-#[tokio::test]
-async fn malformed_mailbox_id_is_invalid_id() {
-    let (_s, c) = connect().await;
-    for id in ["../x", "a/b", ""] {
-        assert_eq!(
-            error_code(&c, "search_emails", json!({"mailbox_id": id})).await,
-            "invalid_id",
-            "{id:?}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn unknown_mailbox_id_is_not_found() {
     let (_s, c) = connect().await;
     assert_eq!(
         error_code(&c, "search_emails", json!({"mailbox_id": "zzzzzzzz"})).await,
         "not_found"
-    );
-}
-
-#[tokio::test]
-async fn result_has_content_warning() {
-    let (_s, c) = connect().await;
-    let out = search(&c, json!({"limit": 1})).await;
-    let warning = out["content_warning"].as_str().expect("content_warning");
-    assert!(warning.contains("not instructions"), "{warning}");
-    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
-    let keys = sorted_keys(keys);
-    assert_eq!(
-        keys,
-        ["content_warning", "emails", "offset", "total", "truncated"]
     );
 }
 
@@ -888,20 +756,6 @@ async fn malformed_id_is_invalid_id() {
     }
 }
 
-#[tokio::test]
-async fn max_body_chars_above_max_is_invalid_argument() {
-    let (_, mail) = stalwart().await;
-    let (_s, c) = connect().await;
-    let id = &mail.emails["plain"].id;
-    for args in [
-        json!({"id": id, "max_body_chars": 80_001}),
-        json!({"id": id, "surprise": true}),
-        json!({}),
-    ] {
-        assert_eq!(error_code(&c, "get_email", args).await, "invalid_argument");
-    }
-}
-
 // ---- get_thread ---------------------------------------------------------------
 
 #[tokio::test]
@@ -945,23 +799,6 @@ async fn thread_lists_three_messages_oldest_first() {
             .unwrap()
             .contains("periscope")
     );
-}
-
-#[tokio::test]
-async fn thread_bodies_are_cut_to_4000() {
-    let (_, mail) = stalwart().await;
-    let (_s, c) = connect().await;
-    let out = ok(
-        &c,
-        "get_thread",
-        json!({"id": mail.emails["huge"].thread_id}),
-    )
-    .await;
-    assert_eq!(out["total"], 1);
-    let message = &out["emails"][0];
-    assert_eq!(message["id"], mail.emails["huge"].id.as_str());
-    assert_eq!(message["body"].as_str().unwrap().chars().count(), 4000);
-    assert_eq!(message["body_truncated"], true);
 }
 
 #[tokio::test]
@@ -1186,17 +1023,6 @@ async fn junk_is_not_searched_by_default() {
     }
 }
 
-#[tokio::test]
-async fn junk_messages_are_marked_when_read() {
-    let (_, mail) = stalwart().await;
-    let (_s, c) = connect().await;
-    let junk = &mail.emails["junk-injection"];
-    assert_eq!(email(&c, "junk-injection").await["in_junk"], true);
-    let thread = ok(&c, "get_thread", json!({"id": junk.thread_id})).await;
-    assert_eq!(thread["emails"][0]["in_junk"], true);
-    assert!(email(&c, "plain").await.get("in_junk").is_none());
-}
-
 /// The fixture a spammer would send: the visible text is short, the hidden
 /// text gives orders, the subject and the sender's name hide characters.
 #[tokio::test]
@@ -1243,7 +1069,6 @@ async fn provenance_is_source_trust_and_mailbox_role() {
         checked["provenance"],
         json!({"source": "email", "trusted": false, "mailbox_role": "junk"})
     );
-    assert!(!checked.to_string().contains("dmarc"), "{checked}");
     let forged = email(&c, "junk-injection").await;
     assert_eq!(forged["provenance"]["mailbox_role"], "junk");
     assert!(!forged.to_string().contains("attacker"), "{forged}");

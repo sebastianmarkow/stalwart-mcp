@@ -156,3 +156,26 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_is_one_of_three_and_open_by_default() {
+        let status = |args: Value| parse::<Args>(args).map(|a| a.status);
+        assert!(matches!(status(json!({})), Ok(StatusFilter::Open)));
+        assert!(matches!(
+            status(json!({"status": "completed"})),
+            Ok(StatusFilter::Completed)
+        ));
+        assert!(matches!(
+            status(json!({"status": "all"})),
+            Ok(StatusFilter::All)
+        ));
+        assert!(matches!(
+            status(json!({"status": "done"})),
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+}

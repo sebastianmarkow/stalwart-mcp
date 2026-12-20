@@ -72,6 +72,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_time_zone_is_an_iana_name_or_the_default() {
+        let berlin = chrono_tz::Europe::Berlin;
+        assert_eq!(parse_tz(None, berlin), Ok(berlin));
+        assert_eq!(
+            parse_tz(Some("America/New_York"), berlin),
+            Ok(chrono_tz::America::New_York)
+        );
+        for bad in ["Mars/Olympus", "", "+02:00"] {
+            assert!(
+                matches!(
+                    parse_tz(Some(bad), berlin),
+                    Err(ToolError::InvalidArgument(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_bound_forms() {
         let berlin = chrono_tz::Europe::Berlin;
         assert_eq!(

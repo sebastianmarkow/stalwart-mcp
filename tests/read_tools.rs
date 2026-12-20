@@ -167,6 +167,15 @@ async fn single_event_in_range() {
     assert_eq!(e["uid"], "event-single@example.com");
     assert!(e["etag"].as_str().is_some_and(|t| !t.is_empty()));
     assert_eq!(out["truncated"], false);
+    // A list says which zone it read the range in: the server's default,
+    // or the one asked for.
+    assert_eq!(out["time_zone"], "Europe/Berlin");
+    let elsewhere = events(
+        &c,
+        json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "America/New_York"}),
+    )
+    .await;
+    assert_eq!(elsewhere["time_zone"], "America/New_York");
 }
 
 #[tokio::test]
@@ -294,62 +303,6 @@ async fn collection_filter() {
     assert_eq!(list[0]["collection_id"], work);
 }
 
-#[tokio::test]
-async fn limit_truncates_in_order() {
-    let (_s, c) = connect().await;
-    let out = events(
-        &c,
-        json!({"from": "2026-07-01", "to": "2026-07-08", "limit": 5}),
-    )
-    .await;
-    let names: Vec<_> = out["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["summary"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        ["Batch 1", "Batch 2", "Batch 3", "Batch 4", "Batch 5"]
-    );
-    assert_eq!(out["truncated"], true);
-}
-
-#[tokio::test]
-async fn description_cut_to_300_chars() {
-    let (_s, c) = connect().await;
-    let out = events(&c, json!({"from": "2026-09-01", "to": "2026-09-02"})).await;
-    let d = out["events"][0]["description"].as_str().unwrap();
-    assert_eq!(d.chars().count(), 301, "300 characters and an ellipsis");
-    assert!(d.ends_with('…'));
-}
-
-#[tokio::test]
-async fn to_before_from_is_invalid_argument() {
-    let (_s, c) = connect().await;
-    let (err, out) = call(
-        &c,
-        "list_events",
-        json!({"from": "2026-02-03", "to": "2026-02-02"}),
-    )
-    .await;
-    assert!(err);
-    assert_eq!(out["error"], "invalid_argument");
-}
-
-#[tokio::test]
-async fn bad_time_zone_is_invalid_argument() {
-    let (_s, c) = connect().await;
-    let (err, out) = call(
-        &c,
-        "list_events",
-        json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "Mars/Olympus"}),
-    )
-    .await;
-    assert!(err);
-    assert_eq!(out["error"], "invalid_argument");
-}
-
 /// Stalwart allows 4 concurrent requests per account by default and answers
 /// more with a 400 `maxConcurrentRequests` error. Three servers (like three
 /// clients of one account) with many parallel calls each must all succeed.
@@ -396,6 +349,7 @@ fn summaries(out: &Value) -> Vec<String> {
 async fn default_lists_open_only() {
     let (_s, c) = connect().await;
     let out = tasks(&c, json!({})).await;
+    assert_eq!(out["time_zone"], "Europe/Berlin", "server default");
     assert_eq!(
         summaries(&out),
         ["Write report", "Pick up parcel", "Buy milk", "Call plumber"],
@@ -465,14 +419,6 @@ async fn tasks_in_task_only_collection_are_listed() {
             .iter()
             .all(|t| t["collection_id"] == errands)
     );
-}
-
-#[tokio::test]
-async fn unknown_status_is_invalid_argument() {
-    let (_s, c) = connect().await;
-    let (err, out) = call(&c, "list_tasks", json!({"status": "done"})).await;
-    assert!(err);
-    assert_eq!(out["error"], "invalid_argument");
 }
 
 async fn item_id(c: &McpClient, from: &str, to: &str, summary: &str) -> String {
@@ -622,49 +568,6 @@ async fn list_tasks_text_filter() {
 }
 
 #[tokio::test]
-async fn lists_echo_time_zone() {
-    let (_s, c) = connect().await;
-    let ev = events(
-        &c,
-        json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "America/New_York"}),
-    )
-    .await;
-    assert_eq!(ev["time_zone"], "America/New_York");
-    let t = tasks(&c, json!({})).await;
-    assert_eq!(t["time_zone"], "Europe/Berlin", "server default");
-}
-
-#[tokio::test]
-async fn range_longer_than_two_years_is_invalid_argument() {
-    let (_s, c) = connect().await;
-    let (err, out) = call(
-        &c,
-        "list_events",
-        json!({"from": "0001-01-02", "to": "9999-01-01", "limit": 1}),
-    )
-    .await;
-    assert!(err);
-    assert_eq!(out["error"], "invalid_argument");
-}
-
-#[tokio::test]
-async fn calendar_results_carry_a_content_warning() {
-    let (_s, c) = connect().await;
-    let ev = events(&c, json!({"from": "2026-02-02", "to": "2026-02-03"})).await;
-    let t = tasks(&c, json!({})).await;
-    let id = ev["events"][0]["id"].clone();
-    let item = get(&c, json!({"id": id})).await;
-    for out in [&ev, &t, &item] {
-        assert!(
-            out["content_warning"]
-                .as_str()
-                .is_some_and(|w| w.contains("not instructions")),
-            "{out}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn list_tasks_pages_with_offset_and_total() {
     let (_s, c) = connect().await;
     let all = tasks(&c, json!({"status": "all"})).await;
@@ -700,6 +603,9 @@ async fn content_warning_comes_before_calendar_content() {
             "{tool} does not start with the warning: {}",
             &text[..text.len().min(80)]
         );
+        let out: Value = serde_json::from_str(&text).unwrap();
+        let said = out["content_warning"].as_str().unwrap();
+        assert!(said.contains("not instructions"), "{tool}: {said}");
         let warning = text.find("\"content_warning\"").unwrap();
         for field in [content, "\"description\"", "\"location\"", "\"raw\""] {
             if let Some(at) = text.find(field) {

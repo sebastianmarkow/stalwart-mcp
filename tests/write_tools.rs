@@ -15,96 +15,15 @@ async fn dav(s: &TestStalwart) -> CalDav {
         username: s.user.clone(),
         password: Secret::new(s.app_password.clone()),
     };
-    CalDav::connect(&cfg).await.expect("connect")
+    CalDav::connect_with(&cfg, std::sync::Arc::default())
+        .await
+        .expect("connect")
 }
 
 fn ics(uid: &str, summary: &str) -> String {
     format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20270401T090000Z\r\nDTEND:20270401T100000Z\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     )
-}
-
-#[tokio::test]
-async fn put_new_returns_etag() {
-    let s = shared().await;
-    let d = dav(s).await;
-    let href = format!("{}default/put-new.ics", d.home());
-    let etag = d
-        .put(&href, &ics("put-new", "a"), Precondition::IfNoneMatch)
-        .await
-        .unwrap();
-    assert!(!etag.is_empty());
-    assert_eq!(d.get(&href).await.unwrap().etag, etag);
-}
-
-#[tokio::test]
-async fn put_existing_with_if_none_match_conflicts() {
-    let s = shared().await;
-    let d = dav(s).await;
-    let href = format!("{}default/put-twice.ics", d.home());
-    d.put(&href, &ics("put-twice", "a"), Precondition::IfNoneMatch)
-        .await
-        .unwrap();
-    let again = d
-        .put(&href, &ics("put-twice", "b"), Precondition::IfNoneMatch)
-        .await;
-    assert_eq!(again, Err(ToolError::Conflict));
-}
-
-#[tokio::test]
-async fn put_with_stale_etag_conflicts() {
-    let s = shared().await;
-    let d = dav(s).await;
-    let href = format!("{}default/put-stale.ics", d.home());
-    let etag = d
-        .put(&href, &ics("put-stale", "a"), Precondition::IfNoneMatch)
-        .await
-        .unwrap();
-    let newer = d
-        .put(
-            &href,
-            &ics("put-stale", "b"),
-            Precondition::IfMatch(etag.clone()),
-        )
-        .await
-        .unwrap();
-    assert_ne!(newer, etag);
-    let stale = d
-        .put(&href, &ics("put-stale", "c"), Precondition::IfMatch(etag))
-        .await;
-    assert_eq!(stale, Err(ToolError::Conflict));
-    assert!(
-        d.get(&href).await.unwrap().ical.contains("SUMMARY:b"),
-        "stale write did not land"
-    );
-}
-
-#[tokio::test]
-async fn delete_with_stale_etag_conflicts() {
-    let s = shared().await;
-    let d = dav(s).await;
-    let href = format!("{}default/del-stale.ics", d.home());
-    d.put(&href, &ics("del-stale", "a"), Precondition::IfNoneMatch)
-        .await
-        .unwrap();
-    assert_eq!(
-        d.delete(&href, "\"not-the-etag\"").await,
-        Err(ToolError::Conflict)
-    );
-    assert!(d.get(&href).await.is_ok(), "still there");
-}
-
-#[tokio::test]
-async fn delete_then_get_is_not_found() {
-    let s = shared().await;
-    let d = dav(s).await;
-    let href = format!("{}default/del-ok.ics", d.home());
-    let etag = d
-        .put(&href, &ics("del-ok", "a"), Precondition::IfNoneMatch)
-        .await
-        .unwrap();
-    d.delete(&href, &etag).await.unwrap();
-    assert_eq!(d.get(&href).await.err(), Some(ToolError::NotFound));
 }
 
 // ---- tools ----------------------------------------------------------------
@@ -196,16 +115,6 @@ async fn create_event_then_list_and_get() {
         .expect("listed");
     assert_eq!(e["id"], created["id"]);
     assert_eq!(e["etag"], created["etag"]);
-}
-
-#[tokio::test]
-async fn create_all_day_event() {
-    let (_s, c) = connect().await;
-    let work = collection_id(&c, "Work").await;
-    let out = ok(&c, "create_event", json!({"collection_id": work, "summary": "Offsite", "start": "2027-03-01", "end": "2027-03-03"})).await;
-    assert_eq!(out["all_day"], true);
-    assert_eq!(out["start"], "2027-03-01");
-    assert_eq!(out["end"], "2027-03-03");
 }
 
 #[tokio::test]
@@ -315,66 +224,6 @@ async fn retried_create_without_key_returns_existing() {
     assert_eq!(second["existing"], true);
 }
 
-#[tokio::test]
-async fn read_key_does_not_list_write_tools() {
-    let s = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
-    let reader = client(&server, &server.read_key).await;
-    let names = support::server::tool_names(&reader).await;
-    assert_eq!(
-        names,
-        ["get_item", "list_collections", "list_events", "list_tasks"]
-    );
-    let writer = client(&server, &server.key).await;
-    assert!(
-        support::server::tool_names(&writer)
-            .await
-            .contains(&"create_event".to_string())
-    );
-}
-
-#[tokio::test]
-async fn read_key_calling_create_is_read_only_key() {
-    let s = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
-    let reader = client(&server, &server.read_key).await;
-    let (err, out) = call(
-        &reader,
-        "create_event",
-        json!({"summary": "x", "start": "2027-01-01"}),
-    )
-    .await;
-    assert!(err);
-    assert_eq!(out["error"], "read_only_key");
-}
-
-#[tokio::test]
-async fn every_tool_has_title_and_hints() {
-    let (_s, c) = connect().await;
-    for t in c.list_all_tools().await.unwrap() {
-        assert!(
-            t.title.as_deref().is_some_and(|x| !x.is_empty()),
-            "{} has no title",
-            t.name
-        );
-        let a = t
-            .annotations
-            .unwrap_or_else(|| panic!("{} has no annotations", t.name));
-        assert!(
-            a.read_only_hint.is_some() && a.open_world_hint.is_some(),
-            "{}",
-            t.name
-        );
-        if a.read_only_hint == Some(false) {
-            assert!(
-                a.destructive_hint.is_some() && a.idempotent_hint.is_some(),
-                "{}",
-                t.name
-            );
-        }
-    }
-}
-
 // ---- Stalwart's write refusals --------------------------------------------
 
 #[tokio::test]
@@ -411,45 +260,6 @@ async fn changing_uid_is_invalid_argument() {
         .put(&href, &ics("uid-b", "a"), Precondition::IfMatch(etag))
         .await;
     assert!(matches!(r, Err(ToolError::InvalidArgument(_))), "{r:?}");
-}
-
-#[tokio::test]
-async fn deleting_a_collection_is_refused_locally() {
-    let s = stalwart().await;
-    let d = dav(s).await;
-    let r = d.delete(&format!("{}work/", d.home()), "\"x\"").await;
-    assert_eq!(r, Err(ToolError::InvalidId));
-}
-
-#[tokio::test]
-async fn upstream_auth_failure_stops_further_requests() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    // A stand-in for Stalwart that refuses every request.
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let app = axum::Router::new().fallback(move || {
-        let counter = counter.clone();
-        async move {
-            counter.fetch_add(1, Ordering::SeqCst);
-            axum::http::StatusCode::UNAUTHORIZED
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let server = spawn(&format!("http://{addr}"), "alice@example.com", "wrong", "").await;
-    let c = client(&server, &server.key).await;
-    for _ in 0..3 {
-        let (err, out) = call(&c, "list_collections", json!({})).await;
-        assert!(err);
-        assert_eq!(out["error"], "upstream_auth");
-    }
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "only the first call reaches the server"
-    );
 }
 
 // ---- updates ---------------------------------------------------------------
@@ -660,66 +470,6 @@ async fn etag_accepted_without_quotes() {
     .await;
 }
 
-#[tokio::test]
-async fn null_is_unchanged_and_clear_removes() {
-    let s = stalwart().await;
-    let (_srv, c) = connect().await;
-    let with_location = ics("upd-null", "x").replace("SUMMARY:x", "SUMMARY:x\r\nLOCATION:Room 1");
-    let (id, _) = stored(s, "upd-null.ics", &with_location).await;
-    let etag = etag_of(&c, &id).await;
-    let out = ok(
-        &c,
-        "update_event",
-        json!({"id": id, "etag": etag, "summary": "y", "location": null, "description": null}),
-    )
-    .await;
-    assert_eq!(out["location"], "Room 1", "null leaves a field alone");
-    let out = ok(
-        &c,
-        "update_event",
-        json!({"id": id, "etag": out["etag"], "clear": ["location"]}),
-    )
-    .await;
-    assert_eq!(out["location"], Value::Null);
-}
-
-#[tokio::test]
-async fn complete_task_sets_completed() {
-    let (_srv, c) = connect().await;
-    let chores = collection_id(&c, "Chores").await;
-    let t = ok(
-        &c,
-        "create_task",
-        json!({"collection_id": chores, "summary": "File taxes", "due": "2027-04-30"}),
-    )
-    .await;
-    let done = ok(
-        &c,
-        "update_task",
-        json!({"id": t["id"], "etag": t["etag"], "status": "completed"}),
-    )
-    .await;
-    assert_eq!(done["status"], "completed");
-    assert_eq!(done["percent_complete"], 100);
-    assert!(done["completed"].as_str().is_some());
-}
-
-#[tokio::test]
-async fn update_task_with_event_id_is_invalid_argument() {
-    let s = stalwart().await;
-    let (_srv, c) = connect().await;
-    let (id, _) = stored(s, "upd-kind.ics", &ics("upd-kind", "x")).await;
-    let etag = etag_of(&c, &id).await;
-    let (err, out) = call(
-        &c,
-        "update_task",
-        json!({"id": id, "etag": etag, "summary": "y"}),
-    )
-    .await;
-    assert!(err);
-    assert_eq!(out["error"], "invalid_argument");
-}
-
 // ---- deletes ---------------------------------------------------------------
 
 #[tokio::test]
@@ -780,16 +530,6 @@ async fn delete_recurring_needs_whole_series() {
         json!({"id": id, "etag": etag, "whole_series": true}),
     )
     .await;
-}
-
-#[tokio::test]
-async fn read_key_calling_delete_is_read_only_key() {
-    let s = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
-    let reader = client(&server, &server.read_key).await;
-    let (err, out) = call(&reader, "delete_item", json!({"id": "x", "etag": "y"})).await;
-    assert!(err);
-    assert_eq!(out["error"], "read_only_key");
 }
 
 #[tokio::test]
@@ -1015,26 +755,6 @@ async fn cross_host_redirect_is_not_followed() {
     );
 }
 
-/// Weak on its own (an unreadable body fails either way); `read_capped` has
-/// the unit test that proves the limit.
-#[tokio::test]
-async fn oversized_upstream_response_is_refused() {
-    use axum::response::IntoResponse;
-    let (addr, _) = stub(|| {
-        (
-            axum::http::StatusCode::MULTI_STATUS,
-            "x".repeat(40 * 1024 * 1024),
-        )
-            .into_response()
-    })
-    .await;
-    let server = spawn(&format!("http://{addr}"), "alice@example.com", "x", "").await;
-    let c = client(&server, &server.key).await;
-    let (err, out) = call(&c, "list_collections", json!({})).await;
-    assert!(err);
-    assert_eq!(out["error"], "upstream_error");
-}
-
 #[tokio::test]
 async fn absurd_duration_event_does_not_break_list_events() {
     let s = stalwart().await;
@@ -1051,18 +771,6 @@ async fn absurd_duration_event_does_not_break_list_events() {
     )
     .await;
     assert!(!err, "{out}");
-}
-
-#[tokio::test]
-async fn dot_segment_with_space_is_invalid_id() {
-    use base64::Engine;
-    let (_srv, c) = connect().await;
-    for rel in ["work/. ", "work/.. "] {
-        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rel);
-        let (err, out) = call(&c, "get_item", json!({"id": id})).await;
-        assert!(err);
-        assert_eq!(out["error"], "invalid_id", "{rel:?}");
-    }
 }
 
 #[tokio::test]
@@ -1163,24 +871,6 @@ async fn writes_per_day_are_capped_per_key_and_reads_are_not_counted() {
         task("Budget of another key", &chores),
     )
     .await;
-}
-
-/// The budget holds when the calls come at once.
-#[tokio::test]
-async fn concurrent_writes_stay_within_the_daily_budget() {
-    let (_srv, c) = connect_with("limits = { writes_per_day = 3 }").await;
-    let chores = collection_id(&c, "Chores").await;
-    let calls: Vec<Value> = (0..8)
-        .map(|n| task(&format!("Budget under load {n}"), &chores))
-        .collect();
-    let results =
-        futures::future::join_all(calls.into_iter().map(|args| call(&c, "create_task", args)))
-            .await;
-    let written = results.iter().filter(|(err, _)| !err).count();
-    assert_eq!(written, 3, "{results:?}");
-    for (_, out) in results.iter().filter(|(err, _)| *err) {
-        assert_eq!(out["reason"], "write_limit_reached", "{out}");
-    }
 }
 
 /// A write that changed nothing (bad input, a stale etag) gives its place

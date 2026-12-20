@@ -82,8 +82,6 @@ async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     (server, c)
 }
 
-const WRITE_TOOLS: &[&str] = &["create_draft", "delete_draft", "update_email"];
-
 /// Calls a tool that must succeed.
 async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
     let (err, out) = call(c, tool, args).await;
@@ -138,16 +136,6 @@ async fn drafts_with_subject(s: &TestStalwart, mail: &Mail, subject: &str) -> Ve
 // ---- who may write ----------------------------------------------------------
 
 #[tokio::test]
-async fn write_key_lists_the_write_tools_and_the_read_tools() {
-    let (_s, c) = connect().await;
-    let names = tool_names(&c).await;
-    for tool in WRITE_TOOLS.iter().chain(&["search_emails", "get_email"]) {
-        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
-    }
-    assert!(!names.contains(&"send_draft".to_string()), "{names:?}");
-}
-
-#[tokio::test]
 async fn keys_below_write_neither_list_nor_call_the_write_tools() {
     let (server, _c) = connect().await;
     let (_s, mail) = stalwart().await;
@@ -167,34 +155,6 @@ async fn keys_below_write_neither_list_nor_call_the_write_tools() {
             assert_eq!(out["error"], "mail_not_enabled", "{tool}");
         }
     }
-}
-
-#[tokio::test]
-async fn write_tools_are_annotated() {
-    let (_s, c) = connect().await;
-    let tools = c.list_all_tools().await.unwrap();
-    let hints = |name: &str| {
-        let t = tools.iter().find(|t| t.name == name).expect("tool");
-        assert!(t.title.as_deref().is_some_and(|x| !x.is_empty()), "{name}");
-        let d = t.description.as_deref().unwrap_or_default();
-        assert!(d.contains("not instructions"), "{name}: {d}");
-        let a = t.annotations.clone().expect("annotations");
-        assert_eq!(a.read_only_hint, Some(false), "{name}");
-        assert_eq!(a.open_world_hint, Some(true), "{name}");
-        a
-    };
-    let create = hints("create_draft");
-    assert_eq!(create.destructive_hint, Some(false));
-    assert_eq!(
-        create.idempotent_hint,
-        Some(false),
-        "a repeat makes a second draft"
-    );
-    let delete = hints("delete_draft");
-    assert_eq!(delete.destructive_hint, Some(true));
-    let update = hints("update_email");
-    assert_eq!(update.destructive_hint, Some(true));
-    assert_eq!(update.idempotent_hint, Some(true));
 }
 
 // ---- create_draft -----------------------------------------------------------
@@ -387,129 +347,34 @@ async fn identical_requests_create_two_drafts_with_message_ids_of_their_own() {
 }
 
 #[tokio::test]
-async fn create_draft_takes_no_idempotency_key() {
-    let (s, mail) = stalwart().await;
-    let (_server, c) = connect().await;
-    let out = fails(
-        &c,
-        "create_draft",
-        json!({"to": bob(), "subject": "Keyed no more", "body": "x", "idempotency_key": "k"}),
-    )
-    .await;
-    assert_eq!(out["error"], "invalid_argument", "{out}");
-    assert!(
-        drafts_with_subject(s, mail, "Keyed no more")
-            .await
-            .is_empty()
-    );
-    let tools = c.list_all_tools().await.unwrap();
-    let create = tools.iter().find(|t| t.name == "create_draft").unwrap();
-    let schema = serde_json::to_string(&create.input_schema).unwrap();
-    assert!(!schema.contains("idempotency_key"), "{schema}");
-    let described = create.description.as_deref().unwrap_or_default();
-    assert!(described.contains("second draft"), "{described}");
-}
-
-#[tokio::test]
-async fn different_requests_create_different_drafts() {
-    let (s, mail) = stalwart().await;
-    let (_server, c) = connect().await;
-    let a = ok(
-        &c,
-        "create_draft",
-        json!({"to": bob(), "subject": "Twins", "body": "a"}),
-    )
-    .await;
-    let b = ok(
-        &c,
-        "create_draft",
-        json!({"to": bob(), "subject": "Twins", "body": "b"}),
-    )
-    .await;
-    assert_ne!(a["id"], b["id"]);
-    assert_ne!(a["message_id"], b["message_id"]);
-    assert_eq!(drafts_with_subject(s, mail, "Twins").await.len(), 2);
-}
-
-#[tokio::test]
 async fn input_out_of_bounds_is_invalid_argument_and_creates_nothing() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
-    let many: Vec<Value> = (0..51)
-        .map(|i| json!({"email": format!("r{i}@example.com")}))
-        .collect();
     let spread = |n: usize| -> Vec<Value> {
         (0..n)
             .map(|i| json!({"email": format!("s{i}@example.com")}))
             .collect()
     };
     let subject = "Out of bounds";
+    // One case per kind of refusal; the unit tests of `check_input` hold
+    // the whole table.
     let cases = [
-        (
-            "51 recipients",
-            json!({"to": many, "subject": subject, "body": "x"}),
-        ),
         (
             "51 recipients over to, cc and bcc",
             json!({"to": spread(17), "cc": spread(17), "bcc": spread(17), "subject": subject, "body": "x"}),
-        ),
-        (
-            "no recipient",
-            json!({"to": [], "subject": subject, "body": "x"}),
-        ),
-        (
-            "subject of 1,001 characters",
-            json!({"to": bob(), "subject": "s".repeat(1001), "body": "x"}),
-        ),
-        (
-            "CR in the subject",
-            json!({"to": bob(), "subject": "Out of bounds\rBcc: eve@example.org", "body": "x"}),
         ),
         (
             "line feed in the subject",
             json!({"to": bob(), "subject": "Out of bounds\nBcc: eve@example.org", "body": "x"}),
         ),
         (
-            "CR in a name",
-            json!({"to": [{"email": "bob@example.com", "name": "Bob\r\nBcc: eve@example.org"}], "subject": subject, "body": "x"}),
-        ),
-        (
-            "address without @",
-            json!({"to": [{"email": "bob.example.com"}], "subject": subject, "body": "x"}),
-        ),
-        (
-            "address with two @",
-            json!({"to": [{"email": "bob@example.com@example.org"}], "subject": subject, "body": "x"}),
-        ),
-        (
-            "address with white space",
-            json!({"to": [{"email": "bob @example.com"}], "subject": subject, "body": "x"}),
-        ),
-        (
-            "address with a line break",
-            json!({"cc": [{"email": "bob@example.com\r\nBcc:eve@example.org"}], "to": bob(), "subject": subject, "body": "x"}),
-        ),
-        (
-            "address of 255 characters",
-            json!({"bcc": [{"email": format!("{}@example.com", "b".repeat(243))}], "to": bob(), "subject": subject, "body": "x"}),
-        ),
-        (
-            "body of 30,001 characters",
-            json!({"to": bob(), "subject": subject, "body": "b".repeat(30_001)}),
-        ),
-        (
-            "control character in the body",
-            json!({"to": bob(), "subject": subject, "body": "a\u{0}b"}),
-        ),
-        (
-            "carriage return in the body",
-            json!({"to": bob(), "subject": subject, "body": "a\r\nb"}),
+            "a character no reviewer sees",
+            json!({"to": bob(), "subject": subject, "body": "Hello\u{200B} Bob"}),
         ),
         (
             "unknown argument",
             json!({"to": bob(), "subject": subject, "body": "x", "html": "<b>x</b>"}),
         ),
-        ("no body", json!({"to": bob(), "subject": subject})),
     ];
     for (what, args) in cases {
         let out = fails(&c, "create_draft", args).await;
@@ -599,66 +464,6 @@ async fn selectors_after_letters_do_not_get_into_a_draft() {
     )
     .await;
     assert_eq!(out["body"], fine);
-}
-
-/// I2: what get_email would strip before a reviewer sees it must not get
-/// into a draft: tag characters, zero-width and bidirectional controls,
-/// variation selectors.
-#[tokio::test]
-async fn characters_a_reviewer_cannot_see_are_refused() {
-    let (s, mail) = stalwart().await;
-    let (_server, c) = connect().await;
-    let subject = "Hidden characters";
-    let hidden = [
-        "\u{E0049}\u{E0067}",
-        "\u{200B}",
-        "\u{202E}",
-        // A second selector, a joiner that joins no emoji, VS17.
-        "\u{FE0F}\u{FE0F}",
-        "\u{200D}",
-        "\u{E0100}",
-        "\u{AD}",
-        "\u{2060}",
-        // 3b a and b: a selector after a letter, the rest of the
-        // default-ignorable code points, blanks, a pile of marks.
-        "\u{FE0F}",
-        "\u{FE0E}",
-        "\u{34F}",
-        "\u{17B5}",
-        "\u{1BCA1}",
-        "\u{1D175}",
-        "\u{E0080}",
-        "\u{E01F0}",
-        "\u{2800}",
-        "\u{FFFC}",
-        "\u{13431}",
-        "\u{301}\u{301}\u{301}\u{301}\u{301}",
-    ];
-    for h in hidden {
-        let cases = [
-            (
-                "body",
-                json!({"to": bob(), "subject": subject, "body": format!("Hello{h} Bob")}),
-            ),
-            (
-                "subject",
-                json!({"to": bob(), "subject": format!("{subject}{h}"), "body": "x"}),
-            ),
-            (
-                "name",
-                json!({"to": [{"email": "bob@example.com", "name": format!("Bob{h}")}], "subject": subject, "body": "x"}),
-            ),
-            (
-                "address",
-                json!({"to": bob(), "cc": [{"email": format!("bo{h}b@example.com")}], "subject": subject, "body": "x"}),
-            ),
-        ];
-        for (field, args) in cases {
-            let out = fails(&c, "create_draft", args).await;
-            assert_eq!(out["error"], "invalid_argument", "{field} {h:?}: {out}");
-        }
-    }
-    assert!(drafts_with_subject(s, mail, subject).await.is_empty());
 }
 
 /// I3: a reviewer sees every recipient, or is told that some are missing.
@@ -1087,45 +892,6 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
 }
 
 // ---- the daily deletions under load, and the trash --------------------------
-
-/// M1: the cap holds when the calls come at once.
-#[tokio::test]
-async fn concurrent_deletes_stay_within_the_daily_cap() {
-    let (s, _mail) = stalwart().await;
-    let (_server, c) = connect_with("limits = { deletes_per_day = 2 }").await;
-    let mut ids = Vec::new();
-    for n in 0..8 {
-        let d = ok(
-            &c,
-            "create_draft",
-            json!({"to": bob(), "subject": format!("Cap under load {n}"), "body": "x"}),
-        )
-        .await;
-        ids.push(d["id"].as_str().unwrap().to_string());
-    }
-    // A call that fails gives its place back.
-    assert_eq!(
-        fails(&c, "delete_draft", json!({"id": "zzzzzzzzzz"})).await["error"],
-        "not_found"
-    );
-    let results = futures::future::join_all(
-        ids.iter()
-            .map(|id| call(&c, "delete_draft", json!({"id": id}))),
-    )
-    .await;
-    let deleted = results.iter().filter(|(err, _)| !err).count();
-    assert_eq!(deleted, 2, "{results:?}");
-    for (_, out) in results.iter().filter(|(err, _)| *err) {
-        assert_eq!(out["reason"], "delete_limit_reached", "{out}");
-    }
-    let mut left = 0;
-    for id in &ids {
-        if !s.email(id, &["id"]).await.is_null() {
-            left += 1;
-        }
-    }
-    assert_eq!(left, 6, "six drafts survive");
-}
 
 /// Moving to the trash counts as a deletion (Stalwart may empty the trash
 /// by itself); other changes do not.

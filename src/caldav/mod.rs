@@ -119,12 +119,8 @@ fn href_path(href: &str) -> String {
 }
 
 impl CalDav {
-    /// Discovers the account's calendar home.
-    pub async fn connect(cfg: &StalwartConfig) -> Result<CalDav, ToolError> {
-        CalDav::connect_with(cfg, std::sync::Arc::new(AuthLatch::default())).await
-    }
-
-    /// As `connect`, sharing `latch` with the caller.
+    /// Discovers the account's calendar home. The latch is shared with
+    /// the caller: while it is tripped no request is sent.
     pub async fn connect_with(
         cfg: &StalwartConfig,
         latch: std::sync::Arc<AuthLatch>,
