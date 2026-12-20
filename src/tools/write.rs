@@ -4,7 +4,7 @@ use serde_json::Value;
 use sha2::Digest;
 
 use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse};
-use crate::caldav::{Comp, Precondition, RawCollection};
+use crate::caldav::{Comp, Precondition, RawCollection, RawItem};
 use crate::config::Level;
 use crate::error::ToolError;
 use crate::ical_write::{self, EventField, EventInput, TaskField, TaskInput, TaskStatus};
@@ -217,13 +217,6 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
-fn comp_name(comp: Comp) -> &'static str {
-    match comp {
-        Comp::Event => "events",
-        Comp::Task => "tasks",
-    }
-}
-
 /// Where a new item goes: the given collection, the configured default, or
 /// the only candidate.
 async fn target(
@@ -231,7 +224,7 @@ async fn target(
     caller: Caller<'_>,
     collection_id: Option<&str>,
     comp: Comp,
-) -> Result<(String, RawCollection), ToolError> {
+) -> Result<RawCollection, ToolError> {
     let dav = ctx.dav().await?;
     let all = dav.collections().await?;
     let id_of = |c: &RawCollection| ids::encode(dav.home(), &c.href).unwrap_or_default();
@@ -279,7 +272,7 @@ async fn target(
                                 .collect();
                             return Err(ToolError::invalid(format!(
                                 "several collections hold {}: {}; pass collection_id",
-                                comp_name(comp),
+                                comp.plural(),
                                 list.join(", ")
                             )));
                         }
@@ -299,10 +292,10 @@ async fn target(
         };
         return Err(ToolError::invalid(format!(
             "{which} does not hold {}",
-            comp_name(comp)
+            comp.plural()
         )));
     }
-    Ok((id_of(c), c.clone()))
+    Ok(c.clone())
 }
 
 /// The secret the names of created items are keyed with, from the
@@ -349,7 +342,8 @@ async fn store_new(
 
 /// What identifies a create for retries: the explicit key, or the whole
 /// request (keys sorted, nulls dropped), scoped by kind and collection.
-fn create_key(kind: &str, collection_href: &str, explicit: Option<&str>, args: &Value) -> String {
+fn create_key(kind: Comp, collection_href: &str, explicit: Option<&str>, args: &Value) -> String {
+    let kind = kind.name();
     if let Some(key) = explicit {
         return format!("{kind}\n{collection_href}\nkey\n{key}");
     }
@@ -369,10 +363,10 @@ fn create_key(kind: &str, collection_href: &str, explicit: Option<&str>, args: &
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let raw = args.clone();
     let a: CreateEventArgs = parse(args)?;
-    let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
+    let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
     let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let key = create_key(
-        "event",
+        Comp::Event,
         &collection.href,
         a.idempotency_key.as_deref(),
         &raw,
@@ -389,7 +383,7 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
         alarms: a.alarms,
         clear: Vec::new(),
     };
-    let (_, ics) = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
+    let ics = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
     let name = resource_name(&ctx.item_name_key, &key);
     store_new(ctx, caller, &collection, &name, &ics, tz).await
 }
@@ -397,9 +391,14 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
 pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let raw = args.clone();
     let a: CreateTaskArgs = parse(args)?;
-    let (_, collection) = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
+    let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
     let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let key = create_key("task", &collection.href, a.idempotency_key.as_deref(), &raw);
+    let key = create_key(
+        Comp::Task,
+        &collection.href,
+        a.idempotency_key.as_deref(),
+        &raw,
+    );
     let input = TaskInput {
         summary: Some(a.summary),
         due: a.due,
@@ -411,14 +410,69 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         percent_complete: None,
         clear: Vec::new(),
     };
-    let (_, ics) = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
+    let ics = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
     let name = resource_name(&ctx.item_name_key, &key);
     store_new(ctx, caller, &collection, &name, &ics, tz).await
 }
 
-/// Reads the item, checks that it is of the tool's kind and that the
-/// caller's key may change it, checks the caller's etag, applies `patch`
-/// and stores the result conditionally.
+/// Refuses a change that names no etag: before anything is read.
+fn required_etag(etag: &str) -> Result<(), ToolError> {
+    if etag.trim().is_empty() {
+        return Err(ToolError::invalid(
+            "etag is required: pass the etag from your read",
+        ));
+    }
+    Ok(())
+}
+
+/// The stored item `id`, for a change based on `etag` by a tool for items
+/// of `kind` (either kind when none): read, and checked in this order.
+///
+/// The key's level for the item comes before the etag is compared and
+/// before any other refusal: a key without the level is told the level it
+/// lacks, which says that the id exists and of which kind it is, and
+/// nothing else (not whether its etag was right, nor that the item has
+/// attendees or recurs).
+async fn load_for_change(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    kind: Option<Comp>,
+    id: &str,
+    etag: &str,
+) -> Result<RawItem, ToolError> {
+    let dav = ctx.dav().await?;
+    let href = ids::decode(dav.home(), id)?;
+    // A collection: changing it would change a whole calendar.
+    if href.ends_with('/') {
+        return Err(ToolError::InvalidId);
+    }
+    required_etag(etag)?;
+    let current = dav.get(&href).await?;
+    let stored = Stored::of(&current.ical);
+    if let Some(kind) = kind
+        && !stored.holds(kind)
+        && stored.holds(kind.other())
+    {
+        return Err(ToolError::invalid(match kind {
+            Comp::Event => "this id is a task; use update_task",
+            Comp::Task => "this id is an event; use update_event",
+        }));
+    }
+    stored.check(caller, Level::Write)?;
+    if current.etag.trim().is_empty() {
+        return Err(ToolError::refused(
+            "no_etag",
+            "Stalwart returned no etag for this item, so it cannot be changed safely",
+        ));
+    }
+    if normalised_etag(&current.etag) != normalised_etag(etag) {
+        return Err(ToolError::Conflict);
+    }
+    Ok(current)
+}
+
+/// Loads the item for a change (`load_for_change`), applies `patch` and
+/// stores the result on the condition that the item is still the one read.
 async fn change(
     ctx: &Ctx,
     caller: Caller<'_>,
@@ -428,53 +482,16 @@ async fn change(
     tz: chrono_tz::Tz,
     patch: impl FnOnce(&str) -> Result<String, ToolError>,
 ) -> Result<Value, ToolError> {
-    let dav = ctx.dav().await?;
-    let href = ids::decode(dav.home(), id)?;
-    if href.ends_with('/') {
-        return Err(ToolError::InvalidId);
-    }
-    if etag.trim().is_empty() {
-        return Err(ToolError::invalid(
-            "etag is required: pass the etag from your read",
-        ));
-    }
-    let current = dav.get(&href).await?;
-    // Before the etag is compared and before any other refusal: a key
-    // without the level for the item is told the level it lacks, which
-    // says that the id exists and of which kind it is, and nothing else,
-    // not even whether its etag was right.
-    let stored = Stored::of(&current.ical);
-    let other = match kind {
-        Comp::Event => Comp::Task,
-        Comp::Task => Comp::Event,
-    };
-    if !stored.holds(kind) && stored.holds(other) {
-        return Err(ToolError::InvalidArgument(
-            match kind {
-                Comp::Event => "this id is a task; use update_task",
-                Comp::Task => "this id is an event; use update_event",
-            }
-            .into(),
-        ));
-    }
-    stored.check(caller, Level::Write)?;
-    if current.etag.trim().is_empty() {
-        return Err(ToolError::refused(
-            "no_etag",
-            "Stalwart returned no etag for this item, so it cannot be changed safely",
-        ));
-    }
-    let wanted = normalised_etag(etag);
-    if normalised_etag(&current.etag) != wanted {
-        return Err(ToolError::Conflict);
-    }
+    let current = load_for_change(ctx, caller, Some(kind), id, etag).await?;
     let new_text = patch(&current.ical)?;
-    dav.put(
-        &href,
-        &new_text,
-        Precondition::IfMatch(normalised_etag(&current.etag)),
-    )
-    .await?;
+    ctx.dav()
+        .await?
+        .put(
+            &current.href,
+            &new_text,
+            Precondition::IfMatch(normalised_etag(&current.etag)),
+        )
+        .await?;
     tracing::info!(item = %id, "updated");
     super::item::item_json(ctx, caller, id, false, tz).await
 }
@@ -525,32 +542,9 @@ pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 
 pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
-    if a.etag.trim().is_empty() {
-        return Err(ToolError::invalid(
-            "etag is required: pass the etag from your read",
-        ));
-    }
-    let dav = ctx.dav().await?;
-    let href = ids::decode(dav.home(), &a.id)?;
-    if href.ends_with('/') {
-        return Err(ToolError::InvalidId);
-    }
-    let current = dav.get(&href).await?;
-    // Before the etag is compared and before any other refusal: a key
-    // without the level for the item is told the level it lacks, which
-    // says that the id exists and of which kind it is, and nothing else
-    // (not whether its etag was right, nor that the item has attendees
-    // or recurs).
-    Stored::of(&current.ical).check(caller, Level::Write)?;
-    if current.etag.trim().is_empty() {
-        return Err(ToolError::refused(
-            "no_etag",
-            "Stalwart returned no etag for this item, so it cannot be changed safely",
-        ));
-    }
-    if normalised_etag(&current.etag) != normalised_etag(&a.etag) {
-        return Err(ToolError::Conflict);
-    }
+    // delete_item asks for the etag before it asks Stalwart for anything.
+    required_etag(&a.etag)?;
+    let current = load_for_change(ctx, caller, None, &a.id, &a.etag).await?;
     let cal = ical::parse(&current.ical).ok_or(ToolError::Upstream)?;
     if cal.components.iter().any(ical::has_attendees) {
         return Err(ToolError::refused(
@@ -580,7 +574,10 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
             "this item is too large to return its text as an undo; delete it in a calendar app",
         ));
     }
-    dav.delete(&href, &normalised_etag(&current.etag)).await?;
+    ctx.dav()
+        .await?
+        .delete(&current.href, &normalised_etag(&current.etag))
+        .await?;
     tracing::info!(item = %a.id, "deleted");
     let (ical_text, warning) = super::item::raw_field(current.ical);
     let mut out = serde_json::json!({"deleted": a.id, "ical": ical_text});
@@ -608,7 +605,7 @@ mod tests {
     fn resource_names_are_keyed() {
         let secret = item_name_key("s3cret-value");
         let request = create_key(
-            "event",
+            Comp::Event,
             "/dav/cal/alice%40example.com/default/",
             None,
             &serde_json::json!({"summary": "Dentist", "start": "2027-05-05T09:00"}),

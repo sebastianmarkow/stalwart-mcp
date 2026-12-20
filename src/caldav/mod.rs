@@ -17,6 +17,40 @@ pub enum Comp {
     Task,
 }
 
+impl Comp {
+    /// The iCalendar component: `VEVENT` or `VTODO`.
+    pub fn ical_name(self) -> &'static str {
+        match self {
+            Comp::Event => "VEVENT",
+            Comp::Task => "VTODO",
+        }
+    }
+
+    /// `event` or `task`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Comp::Event => "event",
+            Comp::Task => "task",
+        }
+    }
+
+    /// `events` or `tasks`.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Comp::Event => "events",
+            Comp::Task => "tasks",
+        }
+    }
+
+    /// The other of the two.
+    pub fn other(self) -> Comp {
+        match self {
+            Comp::Event => Comp::Task,
+            Comp::Task => Comp::Event,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RawCollection {
     pub href: String,
@@ -239,10 +273,7 @@ impl CalDav {
         comp: Comp,
         filter: &str,
     ) -> Result<Query, ToolError> {
-        let name = match comp {
-            Comp::Event => "VEVENT",
-            Comp::Task => "VTODO",
-        };
+        let name = comp.ical_name();
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{filter}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
         );

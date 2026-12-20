@@ -115,13 +115,7 @@ pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, T
         let Ok(id) = ids::encode(dav.home(), &c.href) else {
             continue;
         };
-        let holds: Vec<&str> = readable(caller, &c)
-            .iter()
-            .map(|comp| match comp {
-                Comp::Event => "events",
-                Comp::Task => "tasks",
-            })
-            .collect();
+        let holds: Vec<&str> = readable(caller, &c).into_iter().map(Comp::plural).collect();
         out.push(json!({"id": id, "name": c.name, "color": c.color, "holds": holds}));
     }
     Ok(json!({"collections": out}))
