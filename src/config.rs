@@ -246,6 +246,8 @@ pub const MAX_SEND_LIMIT_PER_DAY: u32 = 1000;
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawMail {
+    /// Removed; accepted so that an old configuration still starts.
+    authserv_id: Option<toml::Value>,
     send_allowed_recipients: Option<Vec<String>>,
     send_limit_per_day: Option<u32>,
 }
@@ -277,6 +279,8 @@ impl Default for Limits {
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawLimits {
+    /// Removed; accepted so that an old configuration still starts.
+    calls_per_minute: Option<toml::Value>,
     writes_per_day: Option<u32>,
     deletes_per_day: Option<u32>,
     header_timeout_secs: Option<u64>,
@@ -380,6 +384,19 @@ impl Config {
                     "the app password file {} is readable by others (mode {:o}); chmod 600 it",
                     password_path.display(),
                     meta.permissions().mode() & 0o777
+                ));
+            }
+        }
+        for (key, set) in [
+            (
+                "limits.calls_per_minute",
+                raw.limits.calls_per_minute.is_some(),
+            ),
+            ("mail.authserv_id", raw.mail.authserv_id.is_some()),
+        ] {
+            if set {
+                warnings.push(format!(
+                    "no longer used: {key} (remove it from the configuration)"
                 ));
             }
         }
@@ -1024,6 +1041,38 @@ mod tests {
             let err = load(&toml).unwrap_err();
             assert!(err.to_string().contains("writes_per_day"), "{err}");
         }
+    }
+
+    /// Keys of earlier versions do not stop the server: they are ignored
+    /// and named in a warning.
+    #[test]
+    fn removed_keys_are_accepted_with_a_warning() {
+        let plain = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
+        let unused = |cfg: &Config| -> Vec<String> {
+            let named = |w: &&String| w.starts_with("no longer used");
+            cfg.warnings().iter().filter(named).cloned().collect()
+        };
+        assert!(unused(&plain).is_empty(), "{:?}", plain.warnings());
+        let toml = format!(
+            "limits = {{ calls_per_minute = 120, deletes_per_day = 7 }}\n\
+             mail.authserv_id = \"mx.example.com\"\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        let cfg = load(&toml).unwrap();
+        assert_eq!(cfg.limits.deletes_per_day, 7, "the rest still counts");
+        assert_eq!(
+            unused(&cfg),
+            [
+                "no longer used: limits.calls_per_minute (remove it from the configuration)",
+                "no longer used: mail.authserv_id (remove it from the configuration)"
+            ]
+        );
+        // Whatever they were set to.
+        let odd = format!(
+            "limits.calls_per_minute = 0\nmail.authserv_id = \"\"\n{}",
+            base("https://mail.example.com", "", &key("c"), "UTC")
+        );
+        assert_eq!(unused(&load(&odd).unwrap()).len(), 2);
     }
 
     #[test]

@@ -246,6 +246,9 @@ is what each key can do:
   old entry, restart.
 - **Rotating the app password:** create a new one, replace the file, restart,
   then delete the old one in Stalwart.
+- **Settings of earlier versions:** `limits.calls_per_minute` and
+  `mail.authserv_id` are no longer used. A configuration that still has
+  them starts, with a warning in the log; remove them.
 - **Failed logins get you banned:** Stalwart bans an address after 100 failed
   logins a day, for every client behind it, until an administrator lifts it.
   After Stalwart rejects the app password (wrong or expired), stalwart-mcp
