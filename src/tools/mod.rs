@@ -24,10 +24,10 @@ use crate::jmap::Jmap;
 /// clients, each connected on first use and retried after a failed
 /// discovery. Both stop calling Stalwart while `latch` is tripped.
 pub struct Ctx {
-    /// Deletions per client and UTC day: successful ones and those running.
-    deletes: DayCounts,
-    /// Writes per client and UTC day, counted the same way.
+    /// Writes and deletions per client and UTC day: successful ones and
+    /// those running (`Ctx::counted`).
     writes: DayCounts,
+    deletes: DayCounts,
     pub cfg: Arc<Config>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
@@ -66,6 +66,15 @@ pub enum Scope {
     Either(Level),
 }
 
+/// The two daily counts a key has: what it changes and what it removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Budget {
+    /// `limits.writes_per_day`.
+    Write,
+    /// `limits.deletes_per_day`.
+    Delete,
+}
+
 /// A count per client that starts again each UTC day.
 #[derive(Default)]
 struct DayCounts(std::sync::Mutex<std::collections::HashMap<String, (chrono::NaiveDate, u32)>>);
@@ -101,29 +110,48 @@ impl DayCounts {
 }
 
 impl Ctx {
-    /// Takes one of `client`'s deletions for today, if one is left. Taken
-    /// before the call runs, so calls at the same time cannot all pass a
-    /// check that none of them has counted for yet; a call that fails
-    /// gives it back with `refund_delete`.
-    pub fn reserve_delete(&self, client: &str) -> bool {
-        self.deletes
-            .reserve(client, self.cfg.limits.deletes_per_day)
-    }
-
-    /// Gives back a deletion taken with `reserve_delete`.
-    pub fn refund_delete(&self, client: &str) {
-        self.deletes.refund(client);
-    }
-
-    /// Takes one of `client`'s writes for today, if one is left; the
-    /// rules of `reserve_delete`.
-    pub fn reserve_write(&self, client: &str) -> bool {
-        self.writes.reserve(client, self.cfg.limits.writes_per_day)
-    }
-
-    /// Gives back a write taken with `reserve_write`.
-    pub fn refund_write(&self, client: &str) {
-        self.writes.refund(client);
+    /// Runs `call` as one of `client`'s writes or deletions of today, or
+    /// refuses it when none is left. The count is taken before the call
+    /// runs, so calls at the same time cannot all pass a check that none
+    /// of them has counted for yet. It is given back only when the error
+    /// says nothing changed: after a timeout or an upstream error Stalwart
+    /// may have carried the change out.
+    pub async fn counted<T>(
+        &self,
+        budget: Budget,
+        client: &str,
+        call: impl Future<Output = Result<T, ToolError>>,
+    ) -> Result<T, ToolError> {
+        let limits = &self.cfg.limits;
+        let (counts, limit, limit_reached) = match budget {
+            Budget::Write => (
+                &self.writes,
+                limits.writes_per_day,
+                ToolError::refused(
+                    "write_limit_reached",
+                    "this key reached its writes for today (limits.writes_per_day)",
+                ),
+            ),
+            Budget::Delete => (
+                &self.deletes,
+                limits.deletes_per_day,
+                ToolError::refused(
+                    "delete_limit_reached",
+                    "this key reached its deletions for today (limits.deletes_per_day); moves \
+                     to the trash and to Junk count",
+                ),
+            ),
+        };
+        if !counts.reserve(client, limit) {
+            return Err(limit_reached);
+        }
+        let out = call.await;
+        if let Err(e) = &out
+            && changed_nothing(e)
+        {
+            counts.refund(client);
+        }
+        out
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
@@ -313,8 +341,8 @@ impl Stored {
 }
 
 /// Whether an error says the call changed nothing at Stalwart. A count
-/// taken for the call (a write, a deletion) is given back for these, and for no
-/// other: after a timeout or an upstream error the change may have
+/// taken for the call (a write, a deletion) is given back for these, and
+/// for no other: after a timeout or an upstream error the change may have
 /// happened.
 pub fn changed_nothing(e: &ToolError) -> bool {
     matches!(

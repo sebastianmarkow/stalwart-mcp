@@ -7,7 +7,7 @@ use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
     fetch_email, has_keyword, list, off_the_runtime,
 };
-use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
+use super::{Budget, Caller, Ctx, Hints, ToolSpec, parse, schema};
 use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
@@ -577,24 +577,13 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
         patch.insert("mailboxIds".into(), json!({mailbox: true}));
     }
     // A move into the trash or into Junk counts as a deletion, however the
-    // mailbox was named: Stalwart may empty both by itself. The count is
-    // taken before the change and given back only when nothing changed.
-    let counted = destination.is_some_and(|(_, emptied)| emptied);
-    if counted && !ctx.reserve_delete(caller.name) {
-        return Err(ToolError::refused(
-            "delete_limit_reached",
-            "this key reached its deletions for today (limits.deletes_per_day); moves to \
-             the trash and to Junk count",
-        ));
+    // mailbox was named: Stalwart may empty both by itself.
+    let update = apply_update(jmap, id, patch);
+    if destination.is_some_and(|(_, emptied)| emptied) {
+        ctx.counted(Budget::Delete, caller.name, update).await
+    } else {
+        update.await
     }
-    let out = apply_update(jmap, id, patch).await;
-    if counted
-        && let Err(e) = &out
-        && super::changed_nothing(e)
-    {
-        ctx.refund_delete(caller.name);
-    }
-    out
 }
 
 /// Applies `patch` to the message `id` and returns its state afterwards.
