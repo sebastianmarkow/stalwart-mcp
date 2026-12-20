@@ -146,6 +146,18 @@ Drafts and sending
 - A stored draft with a Reply-To is `not_sendable`: `create_draft` writes
   none. Before, one that was shown whole was sent. Cost: such a draft is
   sent from a mail client.
+- After the review: `send_draft` reads the raw headers and takes only the
+  twelve kinds Stalwart writes for a draft of `create_draft` (From, To, Cc,
+  Bcc, Subject, Message-ID, In-Reply-To, References, Date, MIME-Version,
+  Content-Type, Content-Transfer-Encoding), each once. Stalwart adds none
+  of its own to a stored draft, so the set was not extended. In From, To,
+  Cc and Bcc none of `( ) : ; [ ] \` may stand outside a quoted name or an
+  address in angle brackets: that refuses groups and comments, and with
+  them a name written as a Q-encoded word with such a character raw, which
+  Stalwart does not write. Cost: a draft from a mail client that adds a
+  header of its own (User-Agent, say) is not sent by this server. The
+  values of Message-ID, In-Reply-To, References and Date are not looked
+  at.
 - The sender's display name is held to the name rule (64 characters,
   nothing hidden; before, 256). Cost: an identity with a longer name cannot
   send through this server.

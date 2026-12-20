@@ -292,8 +292,8 @@ impl Hints {
 }
 
 /// Why a key with the level `have` on one side may not do what needs
-/// `need` there, if it may not: `missing` without a level, `read_only_key`
-/// with one that is too low.
+/// `need` there, if it may not: `missing` without a level, `ReadOnlyKey`
+/// with one that is too low. Both are `not_permitted` to a client.
 fn side(have: Level, need: Level, missing: ToolError) -> Option<ToolError> {
     if have == Level::None {
         Some(missing)
@@ -409,6 +409,13 @@ impl Stored {
 /// taken for the call (a write, a deletion) is given back for these, and
 /// for no other: after a timeout or an upstream error the change may have
 /// happened.
+///
+/// Three upstream errors are raised before anything is changed and keep
+/// their count all the same, since one upstream error cannot be told from
+/// another here: an item Stalwart returns without an etag
+/// (`write::load_for_change`), an account without a sender identity
+/// (`mail_write::create_draft`), and a new item whose random name is taken
+/// (`write::store_new`). None of them happens with Stalwart as it is.
 pub fn changed_nothing(e: &ToolError) -> bool {
     matches!(
         e,
@@ -1086,7 +1093,7 @@ mod tests {
     }
 
     /// The error of the side that is closer: a side that can read makes a
-    /// write tool `read_only_key`; a key with neither side has no calendar.
+    /// write tool `ReadOnlyKey`; a key with neither side has no calendar.
     #[test]
     fn either_scope_names_the_closer_side() {
         let read = spec("er", Scope::Either(Read));
