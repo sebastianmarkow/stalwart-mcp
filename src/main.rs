@@ -33,7 +33,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         tasks: stalwart_mcp::config::Level,
         /// What the key may do with mail: none, read, write (read, drafts,
-        /// organise) or send (drafts only: read, delete, send). Default: none.
+        /// organise) or send (all of write, and sending drafts). Default:
+        /// none.
         #[arg(long, value_enum)]
         mail: Option<stalwart_mcp::config::MailAccess>,
     },

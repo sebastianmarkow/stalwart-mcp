@@ -57,15 +57,7 @@ const UPDATE_EMAIL: Hints = Hints {
 };
 
 /// For keys that write mail.
-const MAIL_WRITE: Scope = Scope::Mail {
-    write: true,
-    send_key: false,
-};
-/// For keys that write mail, and for a `send` key.
-const DRAFTS_WRITE: Scope = Scope::Mail {
-    write: true,
-    send_key: true,
-};
+const MAIL_WRITE: Scope = Scope::Mail(crate::config::MailAccess::Write);
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -86,7 +78,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "delete_draft",
             "Delete a draft",
             "Delete a draft for good. There is no undo. Only drafts can be deleted.",
-            DRAFTS_WRITE,
+            MAIL_WRITE,
             DELETE_DRAFT,
         )
         .budget(Budget::Delete),

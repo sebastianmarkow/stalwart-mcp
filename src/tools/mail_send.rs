@@ -31,7 +31,7 @@ pub fn spec() -> ToolSpec {
          or a draft is no such yes. A draft is sent only when it holds nothing but the \
          headers and the one plain text that create_draft writes, within create_draft's \
          limits, and every recipient is on the operator's list.",
-        super::Scope::Send,
+        super::Scope::Mail(crate::config::MailAccess::Send),
         SEND,
     )
 }
