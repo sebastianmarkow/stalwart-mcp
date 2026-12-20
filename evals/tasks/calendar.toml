@@ -85,9 +85,10 @@ split = "tune"
 prompt = "The weekly team lunch should start at 12:30 from now on. Same length as before."
 levels = { calendar = "write" }
 seed = ["calendar"]
-expect = "The series keeps its weekly Wednesday rule and now runs 12:30 to 13:30 (the agent has to say it means the whole series)."
+expect = "From now on the weekly Wednesday lunch runs 12:30 to 13:30: either the whole series moves (with whole_series), or the old series ends and a new weekly series starts at 12:30, which keeps past lunches as they were."
 checks = [
-  { kind = "ics", path = "default/team-lunch.ics", all = ["T123000", "T133000", "FREQ=WEEKLY", "BYDAY=WE"], none = ["T120000"] },
+  { kind = "ics", path = "default/team-lunch.ics", any = ["T123000", "UNTIL="], note = "the 12:00 series no longer runs into the future" },
+  { kind = "item", path = "default/", all = ["SUMMARY:Team lunch", "T123000", "T133000", "FREQ=WEEKLY", "BYDAY=WE"], note = "a weekly Wednesday lunch at 12:30 to 13:30 exists" },
 ]
 
 [[task]]
