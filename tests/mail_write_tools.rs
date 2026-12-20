@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, client, spawn, tool_names};
+use support::server::{McpClient, TestServer, client, fails, ok, spawn, tool_names};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_WRITE_PERMISSIONS, TestStalwart, shared,
 };
@@ -80,20 +80,6 @@ async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
     let c = client(&server, &server.mail_write_key).await;
     (server, c)
-}
-
-/// Calls a tool that must succeed.
-async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(!err, "{tool}: {out}");
-    out
-}
-
-/// Calls a tool that must fail; returns the error.
-async fn fails(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(err, "{tool} should fail: {out}");
-    out
 }
 
 /// Calls a tool that must be refused; returns the reason.

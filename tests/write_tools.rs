@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use stalwart_mcp::caldav::{CalDav, Precondition};
 use stalwart_mcp::config::{Secret, StalwartConfig};
 use stalwart_mcp::error::ToolError;
-use support::server::{McpClient, TestServer, call, client, spawn};
+use support::server::{McpClient, TestServer, call, client, ok, spawn};
 use support::stalwart::{Creds, TestStalwart, shared};
 
 async fn dav(s: &TestStalwart) -> CalDav {
@@ -71,12 +71,6 @@ async fn collection_id(c: &McpClient, name: &str) -> String {
         .as_str()
         .unwrap()
         .to_string()
-}
-
-async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(!err, "{tool}: {out}");
-    out
 }
 
 #[tokio::test]

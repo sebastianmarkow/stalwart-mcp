@@ -4,8 +4,8 @@
 
 mod support;
 
-use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, client, spawn};
+use serde_json::json;
+use support::server::{McpClient, TestServer, client, ok, spawn};
 use support::stalwart::{APP_PASSWORD_PERMISSIONS, MAIL_READ_PERMISSIONS, TestStalwart, shared};
 
 static PASSWORD: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
@@ -25,12 +25,6 @@ async fn connect() -> (&'static TestStalwart, TestServer, McpClient) {
     let server = spawn(s.http_base.as_str(), &s.user, password, "").await;
     let c = client(&server, &server.mail_key).await;
     (s, server, c)
-}
-
-async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(!err, "{tool}: {out}");
-    out
 }
 
 /// 3b h: a message with two HTML alternatives is read from the last, the

@@ -152,6 +152,20 @@ pub async fn call(c: &McpClient, name: &str, args: Value) -> (bool, Value) {
 
 /// Calls a tool; returns (is_error, the first text block as the client
 /// receives it).
+/// The result of a call that has to succeed.
+pub async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(!err, "{tool}: {out}");
+    out
+}
+
+/// The error of a call that has to fail.
+pub async fn fails(c: &McpClient, tool: &str, args: Value) -> Value {
+    let (err, out) = call(c, tool, args).await;
+    assert!(err, "{tool} should fail: {out}");
+    out
+}
+
 pub async fn call_text(c: &McpClient, name: &str, args: Value) -> (bool, String) {
     let params = CallToolRequestParams::new(name.to_string())
         .with_arguments(args.as_object().cloned().unwrap_or_default());

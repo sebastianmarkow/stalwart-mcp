@@ -6,7 +6,7 @@ mod support;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, call_text, captured_logs, client, spawn};
+use support::server::{McpClient, TestServer, call, call_text, captured_logs, client, ok, spawn};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -172,13 +172,6 @@ const MAIL_TOOLS: &[&str] = &["list_mailboxes", "search_emails", "get_email", "g
 fn sorted_keys(mut keys: Vec<&String>) -> Vec<&String> {
     keys.sort();
     keys
-}
-
-/// Calls a tool that must succeed.
-async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(!err, "{tool}: {out}");
-    out
 }
 
 /// Calls a tool that must fail; returns its error code.

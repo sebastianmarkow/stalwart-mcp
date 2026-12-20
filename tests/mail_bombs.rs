@@ -6,7 +6,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, client, spawn};
+use support::server::{McpClient, TestServer, client, ok, spawn};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -143,12 +143,6 @@ async fn connect() -> (TestServer, McpClient) {
     let server = spawn(s.http_base.as_str(), &s.user, &mail.password, "").await;
     let c = client(&server, &server.mail_key).await;
     (server, c)
-}
-
-async fn ok(c: &McpClient, tool: &str, args: Value) -> Value {
-    let (err, out) = call(c, tool, args).await;
-    assert!(!err, "{tool}: {out}");
-    out
 }
 
 fn entry<'a>(found: &'a Value, id: &str) -> &'a Value {
