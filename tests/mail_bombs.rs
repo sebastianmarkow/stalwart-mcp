@@ -518,3 +518,137 @@ async fn converting_a_large_message_does_not_stall_the_runtime() {
         "the runtime stood still for {stalled:?}; the conversion takes {conversion:?}"
     );
 }
+
+// ---- a message of many parts next to ordinary ones --------------------------
+
+/// A stand-in with two messages: `crowded`, of 500 small text parts, and
+/// `neighbour`, an HTML message whose visible text comes after 9,000 bytes
+/// of style sheet. Body values are cut at `maxBodyValueBytes`, as Stalwart
+/// cuts them.
+async fn crowded_stand_in() -> String {
+    let app = axum::Router::new()
+        .route(
+            "/jmap/session",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "capabilities": {},
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"},
+                    "apiUrl": "/jmap/"
+                }))
+            }),
+        )
+        .route(
+            "/jmap/",
+            axum::routing::post(|body: String| async move {
+                let request: Value = serde_json::from_str(&body).unwrap();
+                let mut responses = Vec::new();
+                for c in request["methodCalls"].as_array().unwrap() {
+                    let (name, args, id) = (c[0].as_str().unwrap(), &c[1], &c[2]);
+                    let asked: Vec<&str> = args["ids"]
+                        .as_array()
+                        .map(|l| l.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let wants_values = args["properties"]
+                        .as_array()
+                        .is_some_and(|p| p.iter().any(|x| x == "bodyValues"));
+                    let cut = args["maxBodyValueBytes"].as_u64().unwrap_or(0) as usize;
+                    let parts = |i: &str| -> Vec<(String, String)> {
+                        if i == "crowded" {
+                            (0..500).map(|n| (n.to_string(), "crowd".into())).collect()
+                        } else {
+                            let html = format!(
+                                "<style>{}</style><p>the neighbour's own words</p>",
+                                "a{}".repeat(3000)
+                            );
+                            vec![("1".into(), html)]
+                        }
+                    };
+                    let out = match name {
+                        "Mailbox/get" => json!({"list": [{"id": "mi", "role": "inbox"}]}),
+                        "Email/query" => json!({"ids": ["crowded", "neighbour"], "total": 2}),
+                        "Thread/get" => {
+                            json!({"list": [{"id": "t", "emailIds": ["crowded", "neighbour"]}]})
+                        }
+                        "Email/get" if wants_values => {
+                            let list: Vec<Value> = asked
+                                .iter()
+                                .map(|i| {
+                                    let values: serde_json::Map<String, Value> = parts(i)
+                                        .into_iter()
+                                        .map(|(part, text)| {
+                                            let kept = &text[..text.len().min(cut)];
+                                            let v = json!({"value": kept, "isTruncated": kept.len() < text.len()});
+                                            (part, v)
+                                        })
+                                        .collect();
+                                    json!({"id": i, "bodyValues": values})
+                                })
+                                .collect();
+                            json!({"list": list})
+                        }
+                        "Email/get" => {
+                            let list: Vec<Value> = asked
+                                .iter()
+                                .map(|i| {
+                                    let kind = if *i == "crowded" { "text/plain" } else { "text/html" };
+                                    let listed: Vec<Value> = parts(i)
+                                        .iter()
+                                        .map(|(part, _)| json!({"partId": part, "type": kind, "size": 9}))
+                                        .collect();
+                                    json!({
+                                        "id": i, "threadId": "t", "mailboxIds": {"mi": true},
+                                        "keywords": {}, "subject": format!("subject of {i}"),
+                                        "receivedAt": "2026-11-02T09:00:00Z",
+                                        "textBody": listed, "htmlBody": listed
+                                    })
+                                })
+                                .collect();
+                            json!({"list": list})
+                        }
+                        _ => json!({}),
+                    };
+                    responses.push(json!([name, out, id]));
+                }
+                axum::Json(json!({"methodResponses": responses}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A message of many parts on a page or in a thread is listed without its
+/// text, so it takes nothing from what is read of the others. By itself
+/// it is read.
+#[tokio::test]
+async fn a_message_of_many_parts_leaves_its_neighbours_whole() {
+    let url = crowded_stand_in().await;
+    let server = spawn(&url, "alice@example.com", "x", "").await;
+    let c = client(&server, &server.mail_key).await;
+
+    let found = ok(&c, "search_emails", json!({})).await;
+    let neighbour = entry(&found, "neighbour");
+    assert_eq!(neighbour["preview"], "the neighbour's own words");
+    assert!(neighbour.get("too_large").is_none(), "{neighbour}");
+    let crowded = entry(&found, "crowded");
+    assert_eq!(crowded["too_large"], true, "{crowded}");
+    assert_eq!(crowded["subject"], "subject of crowded");
+    assert_eq!(crowded["preview"], "");
+
+    let thread = ok(&c, "get_thread", json!({"id": "t"})).await;
+    let neighbour = entry(&thread, "neighbour");
+    assert_eq!(neighbour["body"], "the neighbour's own words");
+    assert_eq!(neighbour["body_truncated"], false);
+    assert_eq!(entry(&thread, "crowded")["too_large"], true);
+
+    // Read alone, the crowded message has its text (of the first parts).
+    let alone = ok(&c, "get_email", json!({"id": "crowded"})).await;
+    assert!(alone.get("too_large").is_none(), "{alone}");
+    assert!(
+        alone["body"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("crowd")),
+        "{alone}"
+    );
+}

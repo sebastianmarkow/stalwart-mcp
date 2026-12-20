@@ -111,7 +111,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  when truncated is true, ask for the next page with offset. The Junk mailbox is \
                  left out unless include_junk is true or mailbox_id names it; a message in \
                  Junk has in_junk: true and deserves extra distrust. A message too large to \
-                 be read has too_large: true and, at worst, nothing but its id. ",
+                 be read here (also: one of more than 20 text parts) has too_large: true \
+                 and, at worst, nothing but its id; get_email may still read it. ",
                 untrusted!()
             ),
             schema::<SearchArgs>(),
@@ -145,7 +146,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  its messages oldest first, each as get_email returns it but with the body cut \
                  to 4000 characters (use get_email for a full body). total counts the messages \
                  of the thread; at most the newest 50 are returned, and when truncated is true \
-                 the oldest were left out. ",
+                 the oldest were left out. A message with too_large: true was not read here \
+                 (too large, or more than 20 text parts); get_email may still read it. ",
                 untrusted!()
             ),
             schema::<GetThreadArgs>(),
@@ -671,8 +673,9 @@ const VALUE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const _: () =
     assert!(VALUE_BUDGET_BYTES * 6 + 4 * 1024 * 1024 <= crate::upstream::MAX_RESPONSE_BYTES);
 
-/// Text parts of one message whose values are asked for. A message with
-/// more is shown without its text and marked `too_large`.
+/// Text parts of a message read by itself whose values are asked for. A
+/// message with more is shown without its text and marked `too_large`.
+/// Read together with others, a message may have `mailtext::MAX_PARTS`.
 const PART_LIMIT: usize = 1000;
 
 /// How much of a fetched message could be read.
@@ -785,15 +788,25 @@ fn bytes_per_value(values: usize, wanted: u32) -> u32 {
 }
 
 /// Adds `bodyValues` to messages read with `structures`, each value cut so
-/// that all of them stay within `VALUE_BUDGET_BYTES`. A message with more
-/// than `PART_LIMIT` text parts, or whose text is too large to read even
-/// so, gets none and is marked too large.
+/// that all of them stay within `VALUE_BUDGET_BYTES`. A message with too
+/// many text parts, or whose text is too large to read even so, gets none
+/// and is marked as unread text.
+///
+/// Too many: more than `PART_LIMIT` for a message read by itself. Among
+/// others, more than the `mailtext::MAX_PARTS` that are shown of it
+/// anyway, so that one message cannot shrink the share of the rest: each
+/// value then gets at least the budget divided by 20 per message.
 async fn add_values(jmap: &Jmap, fetched: &mut [Fetched], wanted: u32) -> Result<(), ToolError> {
+    let part_limit = if fetched.len() > 1 {
+        mailtext::MAX_PARTS
+    } else {
+        PART_LIMIT
+    };
     let mut ids = Vec::new();
     let mut values = 0;
     for m in fetched.iter_mut().filter(|m| m.read == Read::Whole) {
         let parts = value_parts(&m.email);
-        if parts > PART_LIMIT {
+        if parts > part_limit {
             m.read = Read::TextUnread;
         } else if parts > 0 {
             values += parts;

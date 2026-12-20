@@ -292,7 +292,9 @@ without `Email/import` or `Email/set`.
      values together are at most 4 MiB (24 MiB at six bytes each): 4 MiB
      divided by the number of values, and never more than the tool wants.
   A message with more than 1,000 text parts is shown without text and with
-  `too_large: true`. Should an answer still be too large (headers alone can
+  `too_large: true`; on a page or in a thread (more than one message in the
+  call) the limit is 20 parts, the number that is converted of a message
+  anyway, and `get_email` still reads such a message. Should an answer still be too large (headers alone can
   be: very many parts, recipients or attachments), each message is asked
   for alone, and one that is too large by itself is marked `too_large:
   true`, at worst as an entry of nothing but its id
@@ -300,9 +302,11 @@ without `Email/import` or `Email/set`.
   draft whose text was not read whole (`too_large_to_review`) [T].
 - Converting a message to text runs on a thread for blocking work, not on
   a runtime thread, and one call converts at most the 4 MiB it asked for
-  [T]. The share is equal for every value of the call: a message of many
-  parts on a page or in a thread shortens what is read of the others (their
-  text is cut earlier, and marked as cut); `get_email` reads each in full.
+  [T]. The share is equal for every value of the call. With at most 20
+  parts per message, a value on a full page of 100 messages gets at least
+  about 2 KB and one in a thread of 50 about 4 KB, and that only when every
+  message has 20 parts: one message of many parts cannot shorten what is
+  read of its neighbours [T, against a stand-in].
   In a debug build 4 MiB of markup take about half a second [O].
 - Encoded-word headers (subject, display names) arrive decoded [T].
 - Attachments are listed in `attachments` with `name`, `type`, `size` and a

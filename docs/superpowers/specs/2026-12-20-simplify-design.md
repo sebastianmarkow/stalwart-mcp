@@ -70,11 +70,12 @@ missing: how much a key may overwrite in a day.
    smallest simplification that does is kept and ruled on in the ledger).
    The 4 MiB budget for body values stays, shared equally by the values of
    one call.
-   *Risk accepted:* a message of many text parts on a page or in a thread
-   shortens what is read of the others (cut earlier, and marked as cut);
-   nothing fails, and `get_email` reads each message in full. The bound on
-   converted text now rests on Stalwart honouring `maxBodyValueBytes`, with
-   the 32 MiB response cap behind it.
+   On a page or in a thread a message with more than 20 text parts (the
+   number converted of a message anyway) is listed without its text
+   (`too_large: true`), so one message cannot shorten what is read of its
+   neighbours; `get_email` reads it.
+   *Risk accepted:* the bound on converted text rests on Stalwart honouring
+   `maxBodyValueBytes`, with the 32 MiB response cap behind it.
 
 Writes and deletes are counted by one mechanism (`Ctx::counted`).
 
