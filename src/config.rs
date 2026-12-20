@@ -106,15 +106,6 @@ pub fn grants_nothing(calendar: Level, tasks: Level, mail: MailAccess) -> bool {
     calendar == Level::None && tasks == Level::None && mail == MailAccess::None
 }
 
-impl Access {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Access::Read => "read",
-            Access::Write => "write",
-        }
-    }
-}
-
 /// What a client's key may do with mail. The levels are not a ladder:
 /// `Write` includes `Read`, but `Send` is limited to drafts and includes
 /// neither (`tools::refusal` decides per tool).
@@ -246,14 +237,13 @@ pub const MAX_SEND_LIMIT_PER_DAY: u32 = 1000;
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawMail {
-    /// Removed; accepted so that an old configuration still starts.
-    authserv_id: Option<toml::Value>,
     send_allowed_recipients: Option<Vec<String>>,
     send_limit_per_day: Option<u32>,
 }
 
 /// Per-key limits and server timeouts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Calls that change data without deleting it (create_event,
     /// update_event, create_task, update_task, create_draft, update_email)
@@ -276,14 +266,41 @@ impl Default for Limits {
     }
 }
 
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct RawLimits {
-    /// Removed; accepted so that an old configuration still starts.
-    calls_per_minute: Option<toml::Value>,
-    writes_per_day: Option<u32>,
-    deletes_per_day: Option<u32>,
-    header_timeout_secs: Option<u64>,
+impl Limits {
+    fn checked(self) -> Result<Limits, ConfigError> {
+        if self.writes_per_day == 0 || self.writes_per_day > 100_000 {
+            return Err(invalid("limits.writes_per_day is 1 to 100000"));
+        }
+        if self.deletes_per_day > 100_000 {
+            return Err(invalid("limits.deletes_per_day is 0 to 100000"));
+        }
+        if self.header_timeout_secs == 0 || self.header_timeout_secs > 300 {
+            return Err(invalid("limits.header_timeout_secs is 1 to 300"));
+        }
+        Ok(self)
+    }
+}
+
+/// Settings of earlier versions, as (table, key). They are taken out of a
+/// configuration before it is read, so that an old one still starts, and
+/// each one found is reported.
+const REMOVED_SETTINGS: [(&str, &str); 2] =
+    [("limits", "calls_per_minute"), ("mail", "authserv_id")];
+
+/// Takes the removed settings out of `config`; a warning for each found.
+fn strip_removed(config: &mut toml::Table) -> Vec<String> {
+    REMOVED_SETTINGS
+        .iter()
+        .filter(|(table, key)| {
+            config
+                .get_mut(*table)
+                .and_then(toml::Value::as_table_mut)
+                .is_some_and(|t| t.remove(*key).is_some())
+        })
+        .map(|(table, key)| {
+            format!("no longer used: {table}.{key} (remove it from the configuration)")
+        })
+        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -298,7 +315,7 @@ struct RawConfig {
     default_event_collection: Option<String>,
     default_task_collection: Option<String>,
     #[serde(default)]
-    limits: RawLimits,
+    limits: Limits,
     #[serde(default)]
     mail: RawMail,
     stalwart: RawStalwart,
@@ -356,8 +373,10 @@ impl Config {
                 source,
             })
         };
-        let raw: RawConfig =
-            toml::from_str(&read(path)?).map_err(|e| invalid(e.message().to_string()))?;
+        let unreadable = |e: toml::de::Error| invalid(e.message().to_string());
+        let mut table: toml::Table = toml::from_str(&read(path)?).map_err(unreadable)?;
+        let removed = strip_removed(&mut table);
+        let raw: RawConfig = table.try_into().map_err(unreadable)?;
 
         let url = raw.stalwart.url;
         match url.scheme() {
@@ -387,19 +406,7 @@ impl Config {
                 ));
             }
         }
-        for (key, set) in [
-            (
-                "limits.calls_per_minute",
-                raw.limits.calls_per_minute.is_some(),
-            ),
-            ("mail.authserv_id", raw.mail.authserv_id.is_some()),
-        ] {
-            if set {
-                warnings.push(format!(
-                    "no longer used: {key} (remove it from the configuration)"
-                ));
-            }
-        }
+        warnings.extend(removed);
         let password_expires = raw
             .stalwart
             .password_expires
@@ -410,27 +417,7 @@ impl Config {
                 })
             })
             .transpose()?;
-        let defaults = Limits::default();
-        let limits = Limits {
-            writes_per_day: raw.limits.writes_per_day.unwrap_or(defaults.writes_per_day),
-            deletes_per_day: raw
-                .limits
-                .deletes_per_day
-                .unwrap_or(defaults.deletes_per_day),
-            header_timeout_secs: raw
-                .limits
-                .header_timeout_secs
-                .unwrap_or(defaults.header_timeout_secs),
-        };
-        if limits.writes_per_day == 0 || limits.writes_per_day > 100_000 {
-            return Err(invalid("limits.writes_per_day is 1 to 100000"));
-        }
-        if limits.deletes_per_day > 100_000 {
-            return Err(invalid("limits.deletes_per_day is 0 to 100000"));
-        }
-        if limits.header_timeout_secs == 0 || limits.header_timeout_secs > 300 {
-            return Err(invalid("limits.header_timeout_secs is 1 to 300"));
-        }
+        let limits = raw.limits.checked()?;
         let password = read(&password_path)?
             .trim_end_matches(['\r', '\n'])
             .to_string();
@@ -444,85 +431,12 @@ impl Config {
                 raw.default_timezone
             ))
         })?;
-
-        if raw.keys.is_empty() {
-            return Err(invalid("at least one [[keys]] entry is required"));
-        }
-        let mut keys: Vec<KeyConfig> = Vec::with_capacity(raw.keys.len());
-        for k in raw.keys {
-            if k.name.is_empty() {
-                return Err(invalid("key name must not be empty"));
-            }
-            if keys.iter().any(|existing| existing.name == k.name) {
-                return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
-            }
-            let sha256 = parse_hash(&k.name, &k.sha256)?;
-            let (calendar, tasks) = resolve_levels(k.access, k.calendar, k.tasks);
-            if grants_nothing(calendar, tasks, k.mail) {
-                return Err(invalid(format!(
-                    "key \"{}\" grants nothing: set access, calendar, tasks or mail",
-                    k.name
-                )));
-            }
-            keys.push(KeyConfig {
-                name: k.name,
-                sha256,
-                calendar,
-                tasks,
-                mail: k.mail,
-            });
-        }
-
+        let keys = keys(raw.keys)?;
         let listen = raw
             .listen
             .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080)));
-        let port = listen.port();
-        let mut allowed_hosts: Vec<String> = vec![
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "[::1]".into(),
-            format!("localhost:{port}"),
-            format!("127.0.0.1:{port}"),
-            format!("[::1]:{port}"),
-            listen.ip().to_string(),
-            listen.to_string(),
-        ];
-        allowed_hosts.extend(raw.allowed_hosts);
-        allowed_hosts.sort();
-        allowed_hosts.dedup();
-
-        let send_allowed_recipients = raw
-            .mail
-            .send_allowed_recipients
-            .map(|entries| {
-                if entries.is_empty() {
-                    return Err(invalid(
-                        "mail.send_allowed_recipients is empty: list who may be sent to, or \
-                         leave it out to keep sending off",
-                    ));
-                }
-                entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, entry)| {
-                        AllowedRecipient::parse(entry).ok_or_else(|| {
-                            invalid(format!(
-                                "mail.send_allowed_recipients entry {} is not an address, \
-                                 \"*@domain\" or \"*\"",
-                                i + 1
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        let send_limit_per_day = raw
-            .mail
-            .send_limit_per_day
-            .unwrap_or(DEFAULT_SEND_LIMIT_PER_DAY);
-        if !(1..=MAX_SEND_LIMIT_PER_DAY).contains(&send_limit_per_day) {
-            return Err(invalid("mail.send_limit_per_day is 1 to 1000"));
-        }
+        let allowed_hosts = allowed_hosts(listen, raw.allowed_hosts);
+        let mail = mail(raw.mail)?;
 
         Ok(Config {
             listen,
@@ -538,14 +452,101 @@ impl Config {
             default_event_collection: raw.default_event_collection,
             default_task_collection: raw.default_task_collection,
             limits,
-            mail: MailConfig {
-                send_allowed_recipients,
-                send_limit_per_day,
-            },
+            mail,
             password_expires,
             warnings,
         })
     }
+}
+
+/// The keys as configured: named, each name once, and none that grants
+/// nothing.
+fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
+    if raw.is_empty() {
+        return Err(invalid("at least one [[keys]] entry is required"));
+    }
+    let mut keys: Vec<KeyConfig> = Vec::with_capacity(raw.len());
+    for k in raw {
+        if k.name.is_empty() {
+            return Err(invalid("key name must not be empty"));
+        }
+        if keys.iter().any(|existing| existing.name == k.name) {
+            return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
+        }
+        let sha256 = parse_hash(&k.name, &k.sha256)?;
+        let (calendar, tasks) = resolve_levels(k.access, k.calendar, k.tasks);
+        if grants_nothing(calendar, tasks, k.mail) {
+            return Err(invalid(format!(
+                "key \"{}\" grants nothing: set access, calendar, tasks or mail",
+                k.name
+            )));
+        }
+        keys.push(KeyConfig {
+            name: k.name,
+            sha256,
+            calendar,
+            tasks,
+            mail: k.mail,
+        });
+    }
+    Ok(keys)
+}
+
+/// The `Host` values accepted: loopback names, the listen address, and the
+/// configured ones.
+fn allowed_hosts(listen: SocketAddr, configured: Vec<String>) -> Vec<String> {
+    let port = listen.port();
+    let mut hosts: Vec<String> = vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "[::1]".into(),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        format!("[::1]:{port}"),
+        listen.ip().to_string(),
+        listen.to_string(),
+    ];
+    hosts.extend(configured);
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// The mail settings as configured. The messages name an entry by its
+/// position, never by what it holds.
+fn mail(raw: RawMail) -> Result<MailConfig, ConfigError> {
+    let send_allowed_recipients = raw
+        .send_allowed_recipients
+        .map(|entries| {
+            if entries.is_empty() {
+                return Err(invalid(
+                    "mail.send_allowed_recipients is empty: list who may be sent to, or \
+                     leave it out to keep sending off",
+                ));
+            }
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    AllowedRecipient::parse(entry).ok_or_else(|| {
+                        invalid(format!(
+                            "mail.send_allowed_recipients entry {} is not an address, \
+                             \"*@domain\" or \"*\"",
+                            i + 1
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let send_limit_per_day = raw.send_limit_per_day.unwrap_or(DEFAULT_SEND_LIMIT_PER_DAY);
+    if !(1..=MAX_SEND_LIMIT_PER_DAY).contains(&send_limit_per_day) {
+        return Err(invalid("mail.send_limit_per_day is 1 to 1000"));
+    }
+    Ok(MailConfig {
+        send_allowed_recipients,
+        send_limit_per_day,
+    })
 }
 
 impl Config {
