@@ -1,4 +1,7 @@
 //! Unicode data tables. Generated; see each table for its source.
+//!
+//! Derived from the Unicode Character Database. Copyright © 1991-2026
+//! Unicode, Inc. Used under the Unicode License v3; see LICENSE-UNICODE.
 
 /// Code points of the general categories Mn and Me (nonspacing and
 /// enclosing marks), as ranges in ascending order. Generated from

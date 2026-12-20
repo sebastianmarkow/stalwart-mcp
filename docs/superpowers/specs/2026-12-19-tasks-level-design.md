@@ -6,8 +6,8 @@ this work"); the details below are the maintainer's calls.
 ## Intent
 
 A key's calendar level today covers events and tasks together (`access =
-"read"|"write"`). The user runs GTD and wants agents that manage task lists
-without touching the calendar, or the other way round. Tasks are mostly
+"read"|"write"`). A user may want agents that manage task lists without
+touching the calendar, or the other way round. Tasks are mostly
 self-written; calendars carry other people's invitations, so a tasks-only key
 also reads far less untrusted text.
 

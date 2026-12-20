@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "MCP server for calendars and tasks on a Stalwart server"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 
 [dependencies]
