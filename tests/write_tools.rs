@@ -26,6 +26,27 @@ fn ics(uid: &str, summary: &str) -> String {
     )
 }
 
+/// A create never overwrites: a put with `If-None-Match` on a name that is
+/// taken is a conflict, whether the new text has the stored UID or another,
+/// and what is stored stays.
+#[tokio::test]
+async fn put_on_a_taken_name_conflicts_and_overwrites_nothing() {
+    let s = shared().await;
+    let d = dav(s).await;
+    let href = format!("{}default/put-taken.ics", d.home());
+    d.put(&href, &ics("put-taken", "first"), Precondition::IfNoneMatch)
+        .await
+        .unwrap();
+    for (uid, summary) in [("put-taken", "second"), ("put-taken-2", "third")] {
+        let again = d
+            .put(&href, &ics(uid, summary), Precondition::IfNoneMatch)
+            .await;
+        assert_eq!(again, Err(ToolError::Conflict), "{uid}");
+        let stored = d.get(&href).await.unwrap().ical;
+        assert!(stored.contains("SUMMARY:first"), "{uid}: {stored}");
+    }
+}
+
 #[tokio::test]
 async fn put_with_stale_etag_conflicts() {
     let s = shared().await;
