@@ -162,13 +162,8 @@ async fn stalwart() -> (&'static TestStalwart, &'static Mail) {
 /// A stalwart-mcp on the combined app password, and a client with the key
 /// that may read mail.
 async fn connect() -> (TestServer, McpClient) {
-    connect_with("").await
-}
-
-/// As `connect`, with extra configuration.
-async fn connect_with(extra_toml: &str) -> (TestServer, McpClient) {
     let (s, mail) = stalwart().await;
-    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, extra_toml).await;
+    let server = spawn(s.http_base.as_str(), &s.user, &mail.password, "").await;
     let c = client(&server, &server.mail_key).await;
     (server, c)
 }

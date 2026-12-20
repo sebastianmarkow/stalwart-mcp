@@ -68,6 +68,15 @@ missing: how much a key may overwrite in a day.
    per-value limiting go, as far as the tests in `tests/mail_bombs.rs` allow
    (they stay unchanged; if the simple plan cannot keep them green, the
    smallest simplification that does is kept and ruled on in the ledger).
+   The 4 MiB budget for body values stays, shared equally by the values of
+   one call.
+   *Risk accepted:* a message of many text parts on a page or in a thread
+   shortens what is read of the others (cut earlier, and marked as cut);
+   nothing fails, and `get_email` reads each message in full. The bound on
+   converted text now rests on Stalwart honouring `maxBodyValueBytes`, with
+   the 32 MiB response cap behind it.
+
+Writes and deletes are counted by one mechanism (`Ctx::counted`).
 
 ## Kept, and why
 
