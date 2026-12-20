@@ -149,6 +149,11 @@ Drafts and sending
 - The sender's display name is held to the name rule (64 characters,
   nothing hidden; before, 256). Cost: an identity with a longer name cannot
   send through this server.
+- `create_draft` holds the identity's name and address to the same rule
+  and refuses with `not_sendable`, naming the identity as the cause (after
+  the review). A reason of its own would be one more to know; the meaning
+  is the same: a draft from it could not be sent. Cost: an agent may read
+  the reason as one of `send_draft` only.
 - A draft with recipients only in cc or bcc is `not_sendable`, as
   `create_draft` refuses it. Before, it was sent.
 - `get_email` returns 30,000 characters of body, exactly the most a draft

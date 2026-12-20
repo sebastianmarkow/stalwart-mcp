@@ -197,6 +197,49 @@ impl<'a> DraftText<'a> {
     }
 }
 
+/// Checks one sender or recipient of the list `field`: its address and
+/// its name.
+fn check_entry(field: &str, (email, name): Entry<'_>) -> Result<(), String> {
+    // No quoted local parts: with them an address could take twice its
+    // length in a result, and 50 would not always fit.
+    if !is_address(email) || email.contains(['"', '\\']) {
+        return Err(format!(
+            "{field}: an address needs exactly one @, no white space, quotes or \
+             backslashes, and at most 254 characters"
+        ));
+    }
+    if let Some(name) = name
+        && (name.chars().count() > MAX_NAME_CHARS || unprintable(name))
+    {
+        return Err(format!(
+            "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
+             characters, line breaks or invisible characters"
+        ));
+    }
+    Ok(())
+}
+
+/// The `From` of a new draft: the account's identity, held to the rule for
+/// every name and address of a draft. The name is the account's, not the
+/// caller's, so one that breaks the rule is refused here, where it can be
+/// said what to change: send_draft would refuse every draft written from
+/// it.
+fn sender(identity: &Identity) -> Result<Value, ToolError> {
+    let name = Some(identity.name.as_str()).filter(|n| !n.trim().is_empty());
+    check_entry("from", (&identity.email, name)).map_err(|rule| {
+        tracing::warn!("the account's sender identity breaks a rule for drafts");
+        ToolError::refused(
+            "not_sendable",
+            format!(
+                "the account's sender identity breaks a rule for drafts ({rule}), so a draft \
+                 from it could not be sent and none was written. Change the identity in \
+                 Stalwart"
+            ),
+        )
+    })?;
+    Ok(json!({"name": name, "email": identity.email}))
+}
+
 /// Checks a draft against the rules: the number of recipients, each
 /// address and name, the bounds of subject and body, and no character a
 /// reviewer would not see. The error names the field and the rule, never
@@ -219,23 +262,8 @@ pub(super) fn check_text(draft: &DraftText<'_>) -> Result<(), String> {
         ));
     }
     for (field, list) in &draft.lists {
-        for (email, name) in list {
-            // No quoted local parts: with them an address could take
-            // twice its length in a result, and 50 would not always fit.
-            if !is_address(email) || email.contains(['"', '\\']) {
-                return Err(format!(
-                    "{field}: an address needs exactly one @, no white space, quotes or \
-                     backslashes, and at most 254 characters"
-                ));
-            }
-            if let Some(name) = name
-                && (name.chars().count() > MAX_NAME_CHARS || unprintable(name))
-            {
-                return Err(format!(
-                    "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
-                     characters, line breaks or invisible characters"
-                ));
-            }
+        for entry in list {
+            check_entry(field, *entry)?;
         }
     }
     if let Some(subject) = draft.subject
@@ -398,18 +426,17 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let jmap = ctx.jmap().await?;
     let boxes = Mailboxes::of(ctx).await?;
     let drafts = mailbox_with_role(&boxes, "drafts")?;
-    let Identity {
-        name, email: from, ..
-    } = identities(jmap).await?.into_iter().next().ok_or_else(|| {
+    let identity = identities(jmap).await?.into_iter().next().ok_or_else(|| {
         tracing::warn!("the account has no sender identity");
         ToolError::Upstream
     })?;
+    let from = sender(&identity)?;
 
     let mut email = json!({
-        "messageId": [new_message_id(&from)],
+        "messageId": [new_message_id(&identity.email)],
         "mailboxIds": {drafts: true},
         "keywords": {"$draft": true, "$seen": true},
-        "from": [{"name": Some(name).filter(|n| !n.trim().is_empty()), "email": from}],
+        "from": [from],
         "to": jmap_addresses(Some(&a.to)),
         "textBody": [{"partId": "body", "type": "text/plain"}],
         "bodyValues": {"body": {"value": a.body}}
@@ -823,6 +850,53 @@ mod tests {
         };
         assert!(message.starts_with("subject"), "{message}");
         assert!(!message.contains("s3cret"), "{message}");
+    }
+
+    fn identity(name: &str) -> Identity {
+        Identity {
+            id: "i1".into(),
+            name: name.into(),
+            email: "alice@example.com".into(),
+        }
+    }
+
+    /// M3: the sender's name comes from the account's identity, not from
+    /// the caller. One that breaks the name rule would make every draft
+    /// one that send_draft refuses, so no draft is written from it, and
+    /// the refusal says where the name is to be changed.
+    #[test]
+    fn an_identity_that_breaks_the_name_rule_writes_no_draft() {
+        assert_eq!(
+            sender(&identity("Alice Example")),
+            Ok(json!({"name": "Alice Example", "email": "alice@example.com"}))
+        );
+        assert_eq!(
+            sender(&identity(&"n".repeat(64))).map(|from| from["email"].clone()),
+            Ok(json!("alice@example.com"))
+        );
+        // No name is no name, as for a recipient.
+        assert_eq!(
+            sender(&identity(" ")).map(|from| from["name"].clone()),
+            Ok(Value::Null)
+        );
+        for name in [
+            "n".repeat(65),
+            "Alice\u{200B}".into(),
+            "Alice\r\nBcc: x".into(),
+        ] {
+            match sender(&identity(&name)) {
+                Err(ToolError::Refused { reason, hint }) => {
+                    assert_eq!(reason, "not_sendable");
+                    assert!(hint.contains("sender identity"), "{hint}");
+                    assert!(hint.contains("64 characters"), "{hint}");
+                    assert!(!hint.contains("Alice"), "{hint}");
+                }
+                other => panic!("{name:?}: {other:?}"),
+            }
+        }
+        let mut quoted = identity("Alice");
+        quoted.email = "\"alice\"@example.com".into();
+        assert!(matches!(sender(&quoted), Err(ToolError::Refused { .. })));
     }
 
     #[test]
