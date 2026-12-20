@@ -38,16 +38,6 @@ password_file = "stalwart-app-password"
 # The app password's expiry date; the server warns 14 days ahead.
 # password_expires = "2027-06-30"
 
-# Mail tools report what Stalwart found when it received a message (SPF, DKIM,
-# DMARC) only when authserv_id is set, and only from Authentication-Results
-# headers that carry this name; headers with any other name arrive with the
-# mail and can be forged. Set it to the name your Stalwart writes into that
-# header (look at a message received from outside). Without it, nothing is
-# reported. Set it only on a server with no other accounts and no imported
-# mail: a local account, or an import, can place a message with such a
-# header of its own making ("Where a message comes from" in
-# docs/stalwart-notes.md).
-#
 # send_draft sends nothing until send_allowed_recipients is set: exact
 # addresses, "*@domain" (that domain, not its subdomains), or "*" for anyone,
 # which has to be written out. Every recipient of a draft (to, cc and bcc)
@@ -55,7 +45,6 @@ password_file = "stalwart-app-password"
 # by all keys together (default 20, 1 to 1000); the count starts again when
 # the server restarts.
 # [mail]
-# authserv_id = "mail.example.com"
 # send_allowed_recipients = ["*@example.com", "friend@example.org"]
 # send_limit_per_day = 20
 

@@ -300,9 +300,6 @@ without `Email/import` or `Email/set`.
   a runtime thread, and one call converts at most the 4 MiB above, whatever
   Stalwart returns [T]. In a debug build 4 MiB of markup take about half a
   second [O].
-- `header:Authentication-Results:asRaw:all` returns every such header of a
-  message as stored, topmost first, still folded; an imported message keeps
-  the headers it came with [T].
 - Encoded-word headers (subject, display names) arrive decoded [T].
 - Attachments are listed in `attachments` with `name`, `type`, `size` and a
   `blobId`; stalwart-mcp passes on the first three [T].
@@ -390,48 +387,18 @@ what the agent reads, and such text cannot be written into a draft.
 
 ### Where a message comes from
 
-`get_email` and `get_thread` give each message `provenance`: `trusted` is
-always false; `mailbox_role`; and `sender_authentication`.
+`get_email` and `get_thread` give each message `provenance`: `source`,
+`trusted` (always false) and `mailbox_role`.
 
-- **Opt-in** [T]: without `mail.authserv_id` it is null. There is no
-  default: the host of `stalwart.url` is a name an attacker can find out.
-- The values come only from the **topmost** `Authentication-Results` header,
-  and only when its authserv-id is the configured one [T]. Every other such
-  header arrived with the message and can be forged (RFC 8601).
-- **Null for a message without any `Received` header** [T]: it did not come
-  in over SMTP from outside.
-- **It can still be forged, and stalwart-mcp cannot close that** [R]: an
-  account on the same server submitted a message (port 465, authenticated)
-  carrying an `Authentication-Results` header with the server's authserv-id;
-  Stalwart added neither its own header nor a `Received` one, and the
-  forged results were shown. The `Received` rule above stops only the
-  forger who forgets that line: with a `Received` line of their own the
-  message is believed (re-probed). `Email/import`, IMAP `APPEND` and
-  migrated archives keep whatever headers a message has, too. **So set
-  `mail.authserv_id` only on a server with no other accounts and no
-  imported mail.** A trusted Sieve script that removes
-  `Authentication-Results` on authenticated sessions (`deleteheader`) closes
-  the local-submission path; stalwart-mcp does not install one.
-- What is reported [T]:
-  - `dmarc`: `result` and `from_domain` (`header.from`). Only a DMARC pass
-    says the From domain is authentic. Stated twice in one header, it is
-    not believed.
-  - `spf`: the statement with `smtp.mailfrom`, with its `domain`. Stalwart
-    writes `spf=… smtp.helo=…` before `spf=… smtp.mailfrom=…`, and quotes
-    a sender with unusual characters (`smtp.mailfrom="a=b@…"`) [R]; the HELO
-    statement is used only when there is no envelope sender (`identity`
-    says which). An SPF pass is for that domain, which an attacker chooses.
-  - `dkim`: up to ten signatures, each `result` with the signing `domain`
-    (`header.d`). A pass for a domain other than the From domain says
-    nothing about the From address.
-- **Not verified here:** what Stalwart writes on delivery from outside. The
-  test container opens no SMTP listener; the parser is tested on headers in
-  the form the review recorded. Whether text from the SMTP dialogue (the
-  HELO name) can put a second statement into Stalwart's own header is not
-  tested; a second `dmarc` or `smtp.mailfrom` statement makes that method
-  null. Mail delivered locally after a JMAP submission got no
-  `Authentication-Results` header [O].
-- No result says anything about whether the content is safe to act on.
+What a message's `Authentication-Results` headers say (SPF, DKIM, DMARC) is
+not reported. Reading them was removed: an account on the same server can
+submit a message with such a header and a `Received` line of its own making,
+Stalwart adds neither to local submissions, and imported mail keeps whatever
+headers it came with [R]. The report was only sound on a server with one
+account and no imported mail, and an agent that is shown "DMARC pass" may
+trust the content more than it should. An imported message keeps the headers
+it came with [T]; mail delivered locally after a JMAP submission gets no
+`Authentication-Results` header [O].
 
 ### App passwords for writing and sending
 
@@ -607,7 +574,6 @@ feature (licence plus setting) and is `null` by default; a deleted item answers
 | Mail-read app password (email design) | Go: five permissions read mail and nothing else; blob endpoints are not gated. |
 | HTML bodies (email design) | Raw HTML from Stalwart; converted here; link targets lost; elements hidden inline removed, other hidden text not detected. |
 | Mail password on IMAP/POP3/SMTP | Not tested (HTTP only in the test container). |
-| `Authentication-Results` on delivery | Not tested (fixtures are imported). |
 | Search directly after import (email design) | Not immediate: indexed in the background. |
 | Write app password cannot send (email write design) | Go: `EmailSubmission/set` is `forbidden` for it. |
 | Bcc removed on delivery (email write design) | Yes, from every delivered copy; no `has_bcc` fallback needed. |

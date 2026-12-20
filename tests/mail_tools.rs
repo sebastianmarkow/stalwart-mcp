@@ -734,8 +734,7 @@ async fn plain_message_in_full() {
         "provenance": {
             "source": "email",
             "trusted": false,
-            "mailbox_role": "inbox",
-            "sender_authentication": null
+            "mailbox_role": "inbox"
         },
         "id": mail.emails["plain"].id,
         "thread_id": mail.emails["plain"].thread_id,
@@ -1241,38 +1240,27 @@ async fn hidden_instruction_in_mail_is_not_returned() {
 
 // ---- provenance -------------------------------------------------------------------
 
-/// The fixtures' `Authentication-Results` name this server as theirs.
-const AUTHSERV: &str = "mail.authserv_id = \"mx.example.com\"";
-
+/// What a message's headers say about who sent it is not passed on: a
+/// message with `Authentication-Results` headers has the same three
+/// provenance fields as any other.
 #[tokio::test]
-async fn sender_authentication_comes_from_our_server_only() {
+async fn provenance_is_source_trust_and_mailbox_role() {
     let (_, mail) = stalwart().await;
-    let (_s, c) = connect_with(AUTHSERV).await;
-    // The topmost header is ours; the one below that claims our name with
-    // other results, and the foreign one, are ignored.
+    let (_s, c) = connect().await;
     let checked = email(&c, "authenticated").await;
     assert_eq!(
         checked["provenance"],
-        json!({
-            "source": "email",
-            "trusted": false,
-            "mailbox_role": "junk",
-            "sender_authentication": {
-                "dmarc": {"result": "fail", "from_domain": "example.net"},
-                "spf": {"result": "pass", "domain": "example.net", "identity": "mailfrom"},
-                "dkim": [{"result": "pass", "domain": "example.net"}]
-            }
-        })
+        json!({"source": "email", "trusted": false, "mailbox_role": "junk"})
     );
-    // A header from another server says "pass" three times: not reported.
+    assert!(!checked.to_string().contains("dmarc"), "{checked}");
     let forged = email(&c, "junk-injection").await;
-    assert_eq!(forged["provenance"]["sender_authentication"], Value::Null);
     assert_eq!(forged["provenance"]["mailbox_role"], "junk");
     assert!(!forged.to_string().contains("attacker"), "{forged}");
-    // No header at all.
     let plain = email(&c, "plain").await;
-    assert_eq!(plain["provenance"]["sender_authentication"], Value::Null);
-    assert_eq!(plain["provenance"]["mailbox_role"], "inbox");
+    assert_eq!(
+        plain["provenance"],
+        json!({"source": "email", "trusted": false, "mailbox_role": "inbox"})
+    );
     // In a thread each message has its own.
     let thread = ok(
         &c,
@@ -1281,14 +1269,4 @@ async fn sender_authentication_comes_from_our_server_only() {
     )
     .await;
     assert_eq!(thread["emails"][0]["provenance"], checked["provenance"]);
-}
-
-/// Sec2 3: without `mail.authserv_id` nothing is reported (more in
-/// `tests/mail_provenance.rs`).
-#[tokio::test]
-async fn sender_authentication_is_off_unless_configured() {
-    let (_s, c) = connect().await;
-    let out = email(&c, "authenticated").await;
-    assert_eq!(out["provenance"]["sender_authentication"], Value::Null);
-    assert_eq!(out["provenance"]["trusted"], false);
 }

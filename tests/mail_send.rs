@@ -470,11 +470,7 @@ async fn recipient_outside_the_allowlist_is_refused_and_nothing_is_sent() {
 #[tokio::test]
 async fn without_an_allowlist_nothing_is_sent() {
     let (s, mail) = stalwart().await;
-    for extra in [
-        "",
-        "mail.send_limit_per_day = 5",
-        "mail.authserv_id = \"mx.example.com\"",
-    ] {
+    for extra in ["", "mail.send_limit_per_day = 5"] {
         let (_server, writer, sender) = connect(extra).await;
         let subject = format!("Send: not configured {}", extra.len());
         let id = draft_to_bob(&writer, &subject).await;

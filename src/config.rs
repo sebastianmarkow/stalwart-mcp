@@ -178,11 +178,6 @@ pub struct Config {
 /// Settings of the mail tools.
 #[derive(Debug, Clone)]
 pub struct MailConfig {
-    /// The name Stalwart puts into the `Authentication-Results` headers it
-    /// adds (its authserv-id, RFC 8601). Only headers with this name are
-    /// believed. `None`: not configured, and the mail tools report no
-    /// sender authentication at all.
-    pub authserv_id: Option<String>,
     /// Who `send_draft` may send to. `None`: not configured, nothing is
     /// sent.
     pub send_allowed_recipients: Option<Vec<AllowedRecipient>>,
@@ -251,7 +246,6 @@ pub const MAX_SEND_LIMIT_PER_DAY: u32 = 1000;
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawMail {
-    authserv_id: Option<String>,
     send_allowed_recipients: Option<Vec<String>>,
     send_limit_per_day: Option<u32>,
 }
@@ -480,25 +474,6 @@ impl Config {
         allowed_hosts.sort();
         allowed_hosts.dedup();
 
-        let authserv_id = match raw.mail.authserv_id {
-            Some(id) => {
-                let usable = !id.is_empty()
-                    && id.chars().all(|c| {
-                        c.is_ascii_graphic() && !matches!(c, ';' | '(' | ')' | '"' | '\\')
-                    });
-                if !usable {
-                    return Err(invalid(
-                        "mail.authserv_id must be a host name as Stalwart writes it into \
-                         Authentication-Results headers",
-                    ));
-                }
-                Some(id)
-            }
-            // No guess: a default (the host of the URL, say) is a name an
-            // attacker can find out and write into a header of their own.
-            None => None,
-        };
-
         let send_allowed_recipients = raw
             .mail
             .send_allowed_recipients
@@ -547,7 +522,6 @@ impl Config {
             default_task_collection: raw.default_task_collection,
             limits,
             mail: MailConfig {
-                authserv_id,
                 send_allowed_recipients,
                 send_limit_per_day,
             },
@@ -723,37 +697,8 @@ mod tests {
         assert!(cfg.allowed_hosts.iter().any(|a| a == "mcp.example.com"));
         assert!(cfg.allowed_hosts.iter().any(|a| a == "localhost"));
     }
-    /// Sec2 3: no default. A guessed name could be met by a forged header.
     #[test]
-    fn authserv_id_has_no_default() {
-        let cfg = load(&base(
-            "https://mail.example.com:8443/x",
-            "",
-            &key("c"),
-            "UTC",
-        ))
-        .unwrap();
-        assert_eq!(cfg.mail.authserv_id, None);
-    }
-
-    #[test]
-    fn authserv_id_can_be_set() {
-        let toml = format!(
-            "mail.authserv_id = \"MX.example.com\"\n{}",
-            base("https://mail.example.com", "", &key("c"), "UTC")
-        );
-        assert_eq!(
-            load(&toml).unwrap().mail.authserv_id.as_deref(),
-            Some("MX.example.com")
-        );
-        for bad in ["", "two words", "a;b", "a\\nb"] {
-            let toml = format!(
-                "mail.authserv_id = \"{bad}\"\n{}",
-                base("https://mail.example.com", "", &key("c"), "UTC")
-            );
-            let err = load(&toml).unwrap_err();
-            assert!(err.to_string().contains("authserv_id"), "{bad:?}: {err}");
-        }
+    fn unknown_mail_settings_are_rejected() {
         let unknown = format!(
             "mail.surprise = 1\n{}",
             base("https://mail.example.com", "", &key("c"), "UTC")
@@ -927,7 +872,7 @@ mod tests {
         assert_eq!(cfg.mail.send_allowed_recipients, None);
         assert_eq!(cfg.mail.send_limit_per_day, 20);
         // The [mail] table alone configures no recipients either.
-        let cfg = with_mail("authserv_id = \"mx.example.com\"").unwrap();
+        let cfg = with_mail("send_limit_per_day = 5").unwrap();
         assert_eq!(cfg.mail.send_allowed_recipients, None);
     }
 
