@@ -26,6 +26,8 @@ pub(super) const SUBJECT_CHARS: usize = 1000;
 pub(super) const THREAD_MAX: usize = 50;
 /// Characters of each body in a thread.
 pub(super) const THREAD_BODY_CHARS: usize = 4000;
+/// Characters of the preview in the short form of a search entry.
+pub(super) const SHORT_PREVIEW_CHARS: usize = 100;
 /// Characters of a preview in a search entry.
 pub(super) const PREVIEW_CHARS: usize = 256;
 /// Characters of body text a preview is made from (before white space is
@@ -94,14 +96,14 @@ pub(super) fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
     if m.read == Read::IdOnly {
         return json!({"id": e["id"], "too_large": true});
     }
-    let entry = |addresses_max, strings, subject, preview, mailboxes| {
+    let entry = |caps: Caps, preview| {
         let mut entry = json!({
             "id": e["id"],
             "thread_id": e["threadId"],
-            "mailbox_ids": mailbox_ids(e, mailboxes),
-            "from": addresses(&e["from"], addresses_max, strings),
-            "to": addresses(&e["to"], addresses_max, strings),
-            "subject": capped(&e["subject"], subject),
+            "mailbox_ids": mailbox_ids(e, caps.mailboxes),
+            "from": addresses(&e["from"], caps.lists, caps.strings),
+            "to": addresses(&e["to"], caps.lists, caps.strings),
+            "subject": capped(&e["subject"], caps.subject),
             "received_at": e["receivedAt"],
             "preview": preview_of(e, preview),
             "unread": !has_keyword(e, "$seen"),
@@ -117,17 +119,15 @@ pub(super) fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
         }
         entry
     };
-    let full = entry(
-        SEARCH_TO_MAX,
-        HEADER_CHARS,
-        SUBJECT_CHARS,
-        PREVIEW_CHARS,
-        100,
-    );
+    let normal = Caps {
+        lists: SEARCH_TO_MAX,
+        ..LEVELS[0]
+    };
+    let full = entry(normal, PREVIEW_CHARS);
     if json_chars(&full) <= SEARCH_ENTRY_CHARS {
         full
     } else {
-        entry(1, 50, 100, 100, 3)
+        entry(LEVELS[LEVELS.len() - 1], SHORT_PREVIEW_CHARS)
     }
 }
 

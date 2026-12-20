@@ -86,20 +86,14 @@ impl Mailboxes {
     /// keyword and sits in a mailbox with the role `drafts`. Both, so that
     /// neither a message filed into Drafts nor a stray keyword makes one.
     pub(in crate::tools) fn is_draft(&self, email: &Value) -> bool {
-        has_keyword(email, "$draft")
-            && self.roles.iter().any(|(id, role)| {
-                role.as_deref() == Some("drafts") && email["mailboxIds"][id.as_str()] == true
-            })
+        has_keyword(email, "$draft") && self.in_role(email, "drafts")
     }
 
     /// Whether an `Email/get` object could pass for a draft: it has the
     /// `$draft` keyword or sits in a mailbox with the role `drafts`. The
     /// tools that organise mail leave such messages alone.
     pub(in crate::tools) fn draft_like(&self, email: &Value) -> bool {
-        has_keyword(email, "$draft")
-            || self.roles.iter().any(|(id, role)| {
-                role.as_deref() == Some("drafts") && email["mailboxIds"][id.as_str()] == true
-            })
+        has_keyword(email, "$draft") || self.in_role(email, "drafts")
     }
 
     /// Ids of the mailboxes with the role `junk`.
@@ -113,14 +107,19 @@ impl Mailboxes {
 
     /// Whether an `Email/get` object is in a Junk mailbox.
     pub(super) fn in_junk(&self, email: &Value) -> bool {
-        self.junk_ids()
+        self.in_role(email, "junk")
+    }
+
+    /// Whether an `Email/get` object sits in a mailbox with this role.
+    fn in_role(&self, email: &Value, role: &str) -> bool {
+        self.roles
             .iter()
-            .any(|id| email["mailboxIds"][id.as_str()] == true)
+            .any(|(id, r)| r.as_deref() == Some(role) && email["mailboxIds"][id.as_str()] == true)
     }
 }
 
 /// The ids of the mailboxes a message is in, at most `max`.
-pub(super) fn mailbox_ids(email: &Value, max: usize) -> Vec<&String> {
+pub(in crate::tools) fn mailbox_ids(email: &Value, max: usize) -> Vec<&String> {
     email["mailboxIds"]
         .as_object()
         .map(|m| {

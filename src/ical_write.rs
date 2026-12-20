@@ -19,28 +19,26 @@ const MAX_ALARM_MINUTES: u32 = 28 * 24 * 60;
 
 fn checked_duration(m: Option<u32>) -> Result<Option<u32>, ToolError> {
     match m {
-        Some(m) if m == 0 || m > MAX_DURATION_MINUTES => {
-            Err(invalid("duration_minutes is 1 to 527040 (366 days)"))
-        }
+        Some(m) if m == 0 || m > MAX_DURATION_MINUTES => Err(ToolError::invalid(
+            "duration_minutes is 1 to 527040 (366 days)",
+        )),
         other => Ok(other),
     }
 }
 
 fn checked_alarms(a: &Option<Vec<u32>>) -> Result<(), ToolError> {
     match a {
-        Some(v) if v.len() > MAX_ALARMS || v.iter().any(|m| *m > MAX_ALARM_MINUTES) => Err(
-            invalid("at most 10 alarms, each up to 40320 minutes (28 days) before the start"),
-        ),
+        Some(v) if v.len() > MAX_ALARMS || v.iter().any(|m| *m > MAX_ALARM_MINUTES) => {
+            Err(ToolError::invalid(
+                "at most 10 alarms, each up to 40320 minutes (28 days) before the start",
+            ))
+        }
         _ => Ok(()),
     }
 }
 
 /// Length of a timed event given only a start.
 const DEFAULT_EVENT_MINUTES: i64 = 60;
-
-fn invalid(msg: impl Into<String>) -> ToolError {
-    ToolError::InvalidArgument(msg.into())
-}
 
 /// A start, end or due value: a date (all-day) or a local time in the item's
 /// zone.
@@ -56,7 +54,7 @@ fn parse_when(s: &str, tz: chrono_tz::Tz) -> Result<When, ToolError> {
     use chrono::Datelike;
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         if !(1..=9999).contains(&d.year()) {
-            return Err(invalid("years 1 to 9999 only"));
+            return Err(ToolError::invalid("years 1 to 9999 only"));
         }
         return Ok(When::Date(d));
     }
@@ -95,15 +93,14 @@ fn escape(text: &str) -> String {
 
 fn new_uid() -> String {
     let bytes: [u8; 16] = rand::random();
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{hex}@stalwart-mcp")
+    format!("{}@stalwart-mcp", crate::keys::hex(&bytes))
 }
 
 /// Checks a recurrence rule by letting `calcard` parse it; returns it as
 /// `calcard` writes it.
 fn checked_rrule(rule: &str) -> Result<String, ToolError> {
     let bad = || {
-        invalid(format!(
+        ToolError::invalid(format!(
             "{rule:?} is not a valid RRULE (e.g. FREQ=WEEKLY;BYDAY=MO)"
         ))
     };
@@ -146,7 +143,7 @@ fn required_summary(summary: &Option<String>) -> Result<&str, ToolError> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid("summary is required"))
+        .ok_or_else(|| ToolError::invalid("summary is required"))
 }
 
 /// Fields of an event. In a patch an absent (or null) field is left alone;
@@ -223,7 +220,7 @@ pub fn new_event(
         input
             .start
             .as_deref()
-            .ok_or_else(|| invalid("start is required"))?,
+            .ok_or_else(|| ToolError::invalid("start is required"))?,
         tz,
     )?;
     let end = event_end(start, input.end.as_deref(), input.duration_minutes, tz)?;
@@ -262,12 +259,12 @@ fn event_end(
     tz: chrono_tz::Tz,
 ) -> Result<When, ToolError> {
     if end.is_some() && duration_minutes.is_some() {
-        return Err(invalid("give end or duration_minutes, not both"));
+        return Err(ToolError::invalid("give end or duration_minutes, not both"));
     }
     let end = match (start, end, duration_minutes) {
         (When::Date(d), None, None) => When::Date(d + TimeDelta::days(1)),
         (When::Date(_), None, Some(_)) => {
-            return Err(invalid(
+            return Err(ToolError::invalid(
                 "duration_minutes is for timed events; give an end date",
             ));
         }
@@ -278,10 +275,10 @@ fn event_end(
     match (start, end) {
         (When::Date(s), When::Date(e)) if e > s => Ok(end),
         (When::Local(s), When::Local(e)) if e > s => Ok(end),
-        (When::Date(_), When::Local(_)) | (When::Local(_), When::Date(_)) => Err(invalid(
-            "start and end must both be dates (all-day) or both date-times",
-        )),
-        _ => Err(invalid("end must be after start")),
+        (When::Date(_), When::Local(_)) | (When::Local(_), When::Date(_)) => Err(
+            ToolError::invalid("start and end must both be dates (all-day) or both date-times"),
+        ),
+        _ => Err(ToolError::invalid("end must be after start")),
     }
 }
 
@@ -342,7 +339,7 @@ fn checked_priority(p: u8) -> Result<u8, ToolError> {
     if (1..=9).contains(&p) {
         Ok(p)
     } else {
-        Err(invalid("priority is 1 (highest) to 9 (lowest)"))
+        Err(ToolError::invalid("priority is 1 (highest) to 9 (lowest)"))
     }
 }
 
@@ -350,7 +347,7 @@ fn checked_percent(p: u8) -> Result<u8, ToolError> {
     if p <= 100 {
         Ok(p)
     } else {
-        Err(invalid("percent_complete is 0 to 100"))
+        Err(ToolError::invalid("percent_complete is 0 to 100"))
     }
 }
 
@@ -653,7 +650,7 @@ fn master(cal: &ICalendar, kind: ICalendarComponentType) -> Result<usize, ToolEr
         .position(|c| c.component_type == kind && !c.is_recurrence_override())
     {
         Some(i) => Ok(i),
-        None if cal.components.iter().any(is_item) => Err(invalid(match kind {
+        None if cal.components.iter().any(is_item) => Err(ToolError::invalid(match kind {
             ICalendarComponentType::VEvent => "this id is a task; use update_task",
             _ => "this id is an event; use update_event",
         })),
@@ -699,7 +696,7 @@ fn stored_zone(
     prop: ICalendarProperty,
 ) -> Option<chrono_tz::Tz> {
     match ical::anchor(comp, prop)? {
-        ical::Anchor::Zoned(t) if t == "UTC" => Some(chrono_tz::UTC),
+        ical::Anchor::Utc => Some(chrono_tz::UTC),
         ical::Anchor::Zoned(t) => {
             t.parse()
                 .ok()
@@ -715,7 +712,7 @@ fn stored_zone(
 /// True when the stored property is written in exactly `tz` (same TZID).
 fn written_in(comp: &ICalendarComponent, prop: ICalendarProperty, tz: chrono_tz::Tz) -> bool {
     match ical::anchor(comp, prop) {
-        Some(ical::Anchor::Zoned(t)) if t == "UTC" => tz == chrono_tz::UTC,
+        Some(ical::Anchor::Utc) => tz == chrono_tz::UTC,
         Some(ical::Anchor::Zoned(t)) => t == tz.name(),
         _ => false,
     }
@@ -830,7 +827,9 @@ pub fn patch_event(
         && !written_in(comp, ICalendarProperty::Dtstart, tz)
     {
         let zone = stored_zone(&cal, comp, ICalendarProperty::Dtstart).ok_or_else(|| {
-            invalid("this event's start has no known time zone; give start and end together")
+            ToolError::invalid(
+                "this event's start has no known time zone; give start and end together",
+            )
         })?;
         let instant = crate::time::resolve_local(calcard::common::timezone::Tz::from(zone), local)
             .ok_or(ToolError::Upstream)?;
@@ -850,12 +849,14 @@ pub fn patch_event(
         _ => None,
     };
     let new_end = match (&patch.end, patch.duration_minutes, new_start) {
-        (Some(_), Some(_), _) => return Err(invalid("give end or duration_minutes, not both")),
+        (Some(_), Some(_), _) => {
+            return Err(ToolError::invalid("give end or duration_minutes, not both"));
+        }
         (Some(e), None, _) => Some(parse_when(e, tz)?),
         (None, Some(mins), _) => match new_start.unwrap_or(old_start) {
             When::Local(t) => Some(When::Local(t + TimeDelta::minutes(i64::from(mins)))),
             When::Date(_) => {
-                return Err(invalid(
+                return Err(ToolError::invalid(
                     "duration_minutes is for timed events; give an end date",
                 ));
             }
@@ -881,9 +882,9 @@ pub fn patch_event(
         };
         match ordered {
             Some(d) if d > TimeDelta::zero() => {}
-            Some(_) => return Err(invalid("end must be after start")),
+            Some(_) => return Err(ToolError::invalid("end must be after start")),
             None => {
-                return Err(invalid(
+                return Err(ToolError::invalid(
                     "start and end must both be dates (all-day) or both date-times",
                 ));
             }

@@ -5,11 +5,11 @@
 use serde_json::{Value, json};
 
 use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email, off_the_runtime};
-use super::mail_write::{MAX_RECIPIENTS, identities};
-use super::{Caller, Ctx, Hints, ToolSpec, parse, schema};
+use super::mail_write::{Identity, MAX_RECIPIENTS, identities};
+use super::{Caller, Ctx, Hints, ToolSpec, parse};
 use crate::config::MailAccess;
 use crate::error::ToolError;
-use crate::jmap::{loggable_type, method_results, valid_id};
+use crate::jmap::{loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address};
 
 /// Sent mail cannot be taken back, and sending twice sends twice.
@@ -21,10 +21,11 @@ const SEND: Hints = Hints {
 };
 
 pub fn spec() -> ToolSpec {
-    ToolSpec {
-        name: "send_draft",
-        title: "Send a draft",
-        description: concat!(
+    // Sends have a cap of their own (`mail.send_limit_per_day`).
+    ToolSpec::new::<SendDraftArgs>(
+        "send_draft",
+        "Send a draft",
+        concat!(
             "Send an existing draft, by its id, to its recipients (to, cc and bcc). This \
              cannot be undone. Before calling it, show the user the draft (get_email: \
              recipients, subject, body) and get an explicit yes for sending exactly that; a \
@@ -42,14 +43,10 @@ pub fn spec() -> ToolSpec {
              the id, the submission_id, the number of recipients and moved_to_sent. ",
             untrusted!()
         ),
-        input_schema: schema::<SendDraftArgs>(),
-        scope: super::Scope::Mail,
-        mail: MailAccess::Send,
-        send_key: true,
-        hints: SEND,
-        // Sends have a cap of their own (`mail.send_limit_per_day`).
-        budget: None,
-    }
+        super::Scope::Mail,
+        SEND,
+    )
+    .mail(MailAccess::Send, true)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -181,16 +178,12 @@ fn shown_in_full(email: &Value, shown: &serde_json::Map<String, Value>) -> bool 
     })
 }
 
-fn refused(reason: &'static str, hint: impl Into<String>) -> ToolError {
-    ToolError::refused(reason, hint)
-}
-
 pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: SendDraftArgs = parse(args)?;
     let id = valid_id(&a.id)?;
     // Fail closed: without a configured allowlist nothing is even looked at.
     let Some(allowed) = &ctx.cfg.mail.send_allowed_recipients else {
-        return Err(refused(
+        return Err(ToolError::refused(
             "send_not_configured",
             "sending is not set up on this server: its operator has to list the allowed \
              recipients (mail.send_allowed_recipients)",
@@ -206,20 +199,20 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     let fetched = fetch_email(ctx, id).await?;
     let email = &fetched.email;
     if !boxes.is_draft(email) {
-        return Err(refused(
+        return Err(ToolError::refused(
             "not_a_draft",
             "only drafts can be sent; this message is none (or was sent already)",
         ));
     }
     if sends.stuck.contains(id) {
-        return Err(refused(
+        return Err(ToolError::refused(
             "already_sent",
             "this draft was sent already; it only could not be moved out of Drafts",
         ));
     }
 
     if !is_one_plain_text(email) {
-        return Err(refused(
+        return Err(ToolError::refused(
             "not_plain_text",
             "only a draft that is one plain text, without an HTML version and without \
              attachments, can be sent: of anything else the recipient would get parts that \
@@ -227,7 +220,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         ));
     }
     if has_hidden_characters(email) {
-        return Err(refused(
+        return Err(ToolError::refused(
             "hidden_characters",
             "the draft holds characters a reader cannot see (get_email leaves them out), so \
              it cannot be reviewed as it would be sent; write it again without them",
@@ -236,10 +229,13 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
 
     let recipients = Recipients::of(email);
     if recipients.total == 0 {
-        return Err(refused("no_recipients", "the draft has no recipients"));
+        return Err(ToolError::refused(
+            "no_recipients",
+            "the draft has no recipients",
+        ));
     }
     if recipients.total > MAX_RECIPIENTS {
-        return Err(refused(
+        return Err(ToolError::refused(
             "too_many_recipients",
             format!("a message is sent to at most {MAX_RECIPIENTS} recipients"),
         ));
@@ -257,7 +253,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             count = not_allowed,
             "send refused"
         );
-        return Err(refused(
+        return Err(ToolError::refused(
             "recipient_not_allowed",
             format!(
                 "{not_allowed} of the draft's {} recipients are not on this server's list of \
@@ -278,7 +274,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         .await?
     };
     if !reviewable {
-        return Err(refused(
+        return Err(ToolError::refused(
             "too_large_to_review",
             "get_email cannot show this draft in full (its text, its subject or its \
              recipients are cut), so it cannot be reviewed before sending; write a shorter \
@@ -296,11 +292,16 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         Some(from) => identities(jmap)
             .await?
             .into_iter()
-            .find(|(_, _, address)| address.eq_ignore_ascii_case(from)),
+            .find(|identity| identity.email.eq_ignore_ascii_case(from)),
         None => None,
     };
-    let Some((identity_id, _, mail_from)) = identity else {
-        return Err(refused(
+    let Some(Identity {
+        id: identity_id,
+        email: mail_from,
+        ..
+    }) = identity
+    else {
+        return Err(ToolError::refused(
             "unknown_sender",
             "the draft's From is not exactly one address of this account",
         ));
@@ -323,7 +324,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             count = sends.count,
             "send refused"
         );
-        return Err(refused(
+        return Err(ToolError::refused(
             "send_limit_reached",
             format!("this server sent its {limit} messages for today (mail.send_limit_per_day)"),
         ));
@@ -384,9 +385,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         }
     };
     let Some(submission_id) = submission["created"]["s"]["id"].as_str() else {
-        let kind = submission["notCreated"]["s"]["type"]
-            .as_str()
-            .unwrap_or_default();
+        let kind = set_error(submission, "notCreated", "s");
         if submission["notCreated"]["s"].is_object() {
             sends.count -= 1;
             tracing::warn!(
@@ -394,7 +393,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
                 error_type = loggable_type(kind),
                 "Stalwart rejected the submission"
             );
-            return Err(refused(
+            return Err(ToolError::refused(
                 "submission_rejected",
                 format!(
                     "Stalwart did not accept the message for sending ({})",

@@ -50,7 +50,9 @@ pub enum Anchor {
     AllDay,
     /// Local time without zone.
     Floating,
-    /// With `TZID` (as written) or UTC (`"UTC"`).
+    /// In UTC.
+    Utc,
+    /// With `TZID` (as written).
     Zoned(String),
     /// With a `TZID` that neither names a known zone nor is recognised from
     /// its `VTIMEZONE`: only the local wall time is known.
@@ -62,24 +64,31 @@ pub fn anchor(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Anch
     let ICalendarValue::PartialDateTime(pdt) = entry.values.first()? else {
         return None;
     };
-    if pdt.hour.is_none() {
-        return Some(Anchor::AllDay);
-    }
     let tzid = entry.params.iter().find_map(|p| match (&p.name, &p.value) {
-        (ICalendarParameterName::Tzid, ICalendarParameterValue::Text(t)) => Some(t.clone()),
+        (ICalendarParameterName::Tzid, ICalendarParameterValue::Text(t)) => Some(t.as_str()),
         _ => None,
     });
-    Some(match tzid {
-        Some(t) => Anchor::Zoned(t),
-        None if pdt.tz_hour.is_some() => Anchor::Zoned("UTC".into()),
-        None => Anchor::Floating,
-    })
+    Some(Anchor::of(tzid, pdt))
+}
+
+impl Anchor {
+    /// How a date-time value is anchored, given the `TZID` it is written
+    /// with, if any.
+    pub fn of(tzid: Option<&str>, value: &calcard::common::PartialDateTime) -> Anchor {
+        match tzid {
+            _ if value.hour.is_none() => Anchor::AllDay,
+            Some("UTC") => Anchor::Utc,
+            Some(t) => Anchor::Zoned(t.to_string()),
+            None if value.tz_hour.is_some() => Anchor::Utc,
+            None => Anchor::Floating,
+        }
+    }
 }
 
 /// Marks a `TZID` that the calendar's resolver cannot map to a zone.
 fn classify(anchor: Anchor, resolver: &calcard::icalendar::timezone::TzResolver<&str>) -> Anchor {
     match anchor {
-        Anchor::Zoned(t) if t != "UTC" && resolver.resolve(&t).is_none() => Anchor::Unresolved(t),
+        Anchor::Zoned(t) if resolver.resolve(&t).is_none() => Anchor::Unresolved(t),
         other => other,
     }
 }
@@ -90,13 +99,16 @@ pub fn format_time(t: &DateTime<Tz>, anchor: &Anchor) -> String {
     match anchor {
         Anchor::AllDay => t.date_naive().format("%Y-%m-%d").to_string(),
         Anchor::Floating => t.naive_local().format("%Y-%m-%dT%H:%M:%S").to_string(),
-        Anchor::Zoned(_) => t.fixed_offset().to_rfc3339_opts(SecondsFormat::Secs, true),
+        Anchor::Utc | Anchor::Zoned(_) => {
+            t.fixed_offset().to_rfc3339_opts(SecondsFormat::Secs, true)
+        }
         Anchor::Unresolved(_) => t.naive_local().format("%Y-%m-%dT%H:%M:%S").to_string(),
     }
 }
 
 pub fn time_zone_name(anchor: &Anchor) -> Option<String> {
     match anchor {
+        Anchor::Utc => Some("UTC".to_string()),
         Anchor::Zoned(t) | Anchor::Unresolved(t) => Some(t.clone()),
         _ => None,
     }
@@ -201,7 +213,6 @@ pub fn event_occurrences_capped<'a>(
         // A generated occurrence in a DST gap or fold comes back floating.
         if start.timezone().is_floating()
             && let Anchor::Zoned(t) = &anchor
-            && t != "UTC"
             && let Some(fixed) = crate::time::resolve_local(
                 resolver.resolve_or_default(Some(t)),
                 start.naive_local(),
@@ -224,7 +235,7 @@ pub fn event_occurrences_capped<'a>(
         // Present the instant in the event's own zone (calcard may hand back
         // generated occurrences in the default zone).
         let own_zone = match &anchor {
-            Anchor::Zoned(t) if t == "UTC" => Some(Tz::UTC),
+            Anchor::Utc => Some(Tz::UTC),
             Anchor::Zoned(t) => resolver.resolve(t),
             _ => None,
         };
@@ -287,7 +298,7 @@ fn recurrence_id(
         dt.to_date_time_with_tz(Tz::from(tz))?
     } else {
         let tzid = match &anchor {
-            Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
+            Anchor::Zoned(t) => Some(t.as_str()),
             _ => None,
         };
         crate::time::resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?
@@ -321,7 +332,7 @@ pub fn prop_time(
             dt.to_date_time_with_tz(Tz::from(tz))?
         } else {
             let tzid = match &anchor {
-                Anchor::Zoned(t) if t != "UTC" => Some(t.as_str()),
+                Anchor::Zoned(t) => Some(t.as_str()),
                 _ => None,
             };
             crate::time::resolve_local(resolver.resolve_or_default(tzid), dt.date_time)?

@@ -3,7 +3,7 @@
 use serde_json::Value;
 use sha2::Digest;
 
-use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse, schema};
+use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse};
 use crate::caldav::{Comp, Precondition, RawCollection};
 use crate::config::Level;
 use crate::error::ToolError;
@@ -148,27 +148,24 @@ struct CreateTaskArgs {
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: "delete_item",
-            title: "Delete an event or task",
-            description: "Delete an event (a recurring one with all its occurrences) or a task. \
+        ToolSpec::new::<DeleteArgs>(
+            "delete_item",
+            "Delete an event or task",
+            "Delete an event (a recurring one with all its occurrences) or a task. \
                 This is permanent: Stalwart keeps no copy, so the result returns the deleted \
                 iCalendar text as the only way to restore it. Pass the etag from your read; a \
                 conflict means it changed since. Refused for items with attendees \
                 (has_attendees), for recurring items without whole_series: true \
                 (recurring_series), and for items too large to return \
                 (too_large_to_return). Counts toward the key's deletions per day.",
-            input_schema: schema::<DeleteArgs>(),
-            scope: Scope::Either(Level::Write),
-            mail: crate::config::MailAccess::None,
-            send_key: false,
-            hints: CHANGE,
-            budget: Some(super::Budget::Delete),
-        },
-        ToolSpec {
-            name: "update_event",
-            title: "Change an event",
-            description: "Change fields of an event; omitted or null fields stay as they are, and \
+            Scope::Either(Level::Write),
+            CHANGE,
+        )
+        .budget(super::Budget::Delete),
+        ToolSpec::new::<UpdateEventArgs>(
+            "update_event",
+            "Change an event",
+            "Change fields of an event; omitted or null fields stay as they are, and \
                 clear lists fields to remove. Pass the etag from the read your change is based \
                 on; if the event changed since, the result is a conflict and you should read it \
                 again. Refused (with a reason) for events with attendees (has_attendees), for \
@@ -178,57 +175,45 @@ pub fn specs() -> Vec<ToolSpec> {
                 and for alarm changes when an existing alarm is not a simple reminder. \
                 Everything else stored in the event is kept as it is. Counts toward the key's \
                 writes per day.",
-            input_schema: schema::<UpdateEventArgs>(),
-            scope: Scope::Calendar(Level::Write),
-            mail: crate::config::MailAccess::None,
-            send_key: false,
-            hints: CHANGE,
-            budget: Some(super::Budget::Write),
-        },
-        ToolSpec {
-            name: "update_task",
-            title: "Change a task",
-            description: "Change fields of a task, e.g. status completed to tick it off. Omitted \
+            Scope::Calendar(Level::Write),
+            CHANGE,
+        )
+        .budget(super::Budget::Write),
+        ToolSpec::new::<UpdateTaskArgs>(
+            "update_task",
+            "Change a task",
+            "Change fields of a task, e.g. status completed to tick it off. Omitted \
                 or null fields stay as they are; clear lists fields to remove. Pass the etag from \
                 your read; a conflict means it changed since. Refused for tasks with attendees \
                 and for completing a recurring task (recurring_task). Counts toward the key's \
                 writes per day.",
-            input_schema: schema::<UpdateTaskArgs>(),
-            scope: Scope::Tasks(Level::Write),
-            mail: crate::config::MailAccess::None,
-            send_key: false,
-            hints: CHANGE,
-            budget: Some(super::Budget::Write),
-        },
-        ToolSpec {
-            name: "create_event",
-            title: "Create an event",
-            description: "Create a calendar event. Times are stored in a named time zone so \
+            Scope::Tasks(Level::Write),
+            CHANGE,
+        )
+        .budget(super::Budget::Write),
+        ToolSpec::new::<CreateEventArgs>(
+            "create_event",
+            "Create an event",
+            "Create a calendar event. Times are stored in a named time zone so \
                 recurring events keep their local time across daylight-saving changes. New \
                 events never have attendees. Returns the event as get_item does, plus \
                 collection_name and existing (true when an identical create had already \
                 happened, e.g. on a retry). Counts toward the key's writes per day.",
-            input_schema: schema::<CreateEventArgs>(),
-            scope: Scope::Calendar(Level::Write),
-            mail: crate::config::MailAccess::None,
-            send_key: false,
-            hints: CREATE,
-            budget: Some(super::Budget::Write),
-        },
-        ToolSpec {
-            name: "create_task",
-            title: "Create a task",
-            description: "Create a task (to-do). Use this for reminders to do something; tasks \
+            Scope::Calendar(Level::Write),
+            CREATE,
+        )
+        .budget(super::Budget::Write),
+        ToolSpec::new::<CreateTaskArgs>(
+            "create_task",
+            "Create a task",
+            "Create a task (to-do). Use this for reminders to do something; tasks \
                 have no alarm. Returns the task as get_item does, plus collection_name and \
                 existing (true when an identical create had already happened). Counts toward \
                 the key's writes per day.",
-            input_schema: schema::<CreateTaskArgs>(),
-            scope: Scope::Tasks(Level::Write),
-            mail: crate::config::MailAccess::None,
-            send_key: false,
-            hints: CREATE,
-            budget: Some(super::Budget::Write),
-        },
+            Scope::Tasks(Level::Write),
+            CREATE,
+        )
+        .budget(super::Budget::Write),
     ]
 }
 
@@ -272,7 +257,7 @@ async fn target(
                     all.iter()
                         .find(|c| c.name.as_deref() == Some(d) || id_of(c) == d)
                         .ok_or_else(|| {
-                            ToolError::InvalidArgument(format!(
+                            ToolError::invalid(format!(
                                 "the configured default collection {d:?} does not exist"
                             ))
                         })?,
@@ -292,7 +277,7 @@ async fn target(
                                     )
                                 })
                                 .collect();
-                            return Err(ToolError::InvalidArgument(format!(
+                            return Err(ToolError::invalid(format!(
                                 "several collections hold {}: {}; pass collection_id",
                                 comp_name(comp),
                                 list.join(", ")
@@ -312,7 +297,7 @@ async fn target(
         } else {
             "this collection".to_string()
         };
-        return Err(ToolError::InvalidArgument(format!(
+        return Err(ToolError::invalid(format!(
             "{which} does not hold {}",
             comp_name(comp)
         )));
@@ -336,8 +321,7 @@ pub(crate) fn item_name_key(app_password: &str) -> [u8; 32] {
 /// confirm a guessed event or task.
 fn resource_name(secret: &[u8; 32], request: &str) -> String {
     let mac = crate::keys::hmac_sha256(secret, request.as_bytes());
-    let hex: String = mac[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{hex}.ics")
+    format!("{}.ics", crate::keys::hex(&mac[..16]))
 }
 
 async fn store_new(
@@ -450,8 +434,8 @@ async fn change(
         return Err(ToolError::InvalidId);
     }
     if etag.trim().is_empty() {
-        return Err(ToolError::InvalidArgument(
-            "etag is required: pass the etag from your read".into(),
+        return Err(ToolError::invalid(
+            "etag is required: pass the etag from your read",
         ));
     }
     let current = dav.get(&href).await?;
@@ -542,8 +526,8 @@ pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
     if a.etag.trim().is_empty() {
-        return Err(ToolError::InvalidArgument(
-            "etag is required: pass the etag from your read".into(),
+        return Err(ToolError::invalid(
+            "etag is required: pass the etag from your read",
         ));
     }
     let dav = ctx.dav().await?;
@@ -635,10 +619,7 @@ mod tests {
             name,
             resource_name(&item_name_key("another-value"), &request)
         );
-        let unkeyed: String = sha2::Sha256::digest(request.as_bytes())[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let unkeyed = crate::keys::hex(&sha2::Sha256::digest(request.as_bytes())[..16]);
         assert_ne!(name, format!("{unkeyed}.ics"));
         assert_eq!(name.len(), 32 + ".ics".len());
         assert!(

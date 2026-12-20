@@ -212,7 +212,7 @@ pub struct ToolSpec {
     pub name: &'static str,
     pub title: &'static str,
     pub description: &'static str,
-    pub input_schema: Map<String, Value>,
+    pub input_schema: Arc<Map<String, Value>>,
     /// The level of the key the tool needs.
     pub scope: Scope,
     /// Mail level the tool belongs to; `None` for tools that touch no mail.
@@ -224,6 +224,48 @@ pub struct ToolSpec {
     /// The daily count of the key a call takes from, if any
     /// (`Ctx::counted`).
     pub budget: Option<Budget>,
+}
+
+impl ToolSpec {
+    /// A tool that takes arguments `A`, touches no mail and takes from no
+    /// daily count.
+    pub(crate) fn new<A: schemars::JsonSchema>(
+        name: &'static str,
+        title: &'static str,
+        description: &'static str,
+        scope: Scope,
+        hints: Hints,
+    ) -> ToolSpec {
+        ToolSpec {
+            name,
+            title,
+            description,
+            input_schema: Arc::new(schema::<A>()),
+            scope,
+            mail: MailAccess::None,
+            send_key: false,
+            hints,
+            budget: None,
+        }
+    }
+
+    /// A mail tool of this level; `send_key` when a key with the mail
+    /// level `send` may use it too.
+    pub(crate) fn mail(self, mail: MailAccess, send_key: bool) -> ToolSpec {
+        ToolSpec {
+            mail,
+            send_key,
+            ..self
+        }
+    }
+
+    /// A tool whose calls take from this daily count.
+    pub(crate) fn budget(self, budget: Budget) -> ToolSpec {
+        ToolSpec {
+            budget: Some(budget),
+            ..self
+        }
+    }
 }
 
 /// MCP tool annotations: what a call does to the user's data.
@@ -384,20 +426,7 @@ pub fn changed_nothing(e: &ToolError) -> bool {
     )
 }
 
-/// The tools a key with these levels may see and call.
-pub fn visible(
-    specs: Vec<ToolSpec>,
-    calendar: Level,
-    tasks: Level,
-    mail: MailAccess,
-) -> Vec<ToolSpec> {
-    specs
-        .into_iter()
-        .filter(|s| refusal(s, calendar, tasks, mail).is_none())
-        .collect()
-}
-
-pub(crate) fn schema<T: schemars::JsonSchema>() -> Map<String, Value> {
+fn schema<T: schemars::JsonSchema>() -> Map<String, Value> {
     match serde_json::to_value(schemars::schema_for!(T)) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
@@ -440,19 +469,23 @@ pub(crate) fn fit(items: Vec<Value>, limit: usize) -> (Vec<Value>, bool) {
     (kept, truncated)
 }
 
-pub fn specs() -> Vec<ToolSpec> {
-    vec![
-        collections::spec(),
-        events::spec(),
-        tasks::spec(),
-        item::spec(),
-    ]
-    .into_iter()
-    .chain(write::specs())
-    .chain(mail::specs())
-    .chain(mail_write::specs())
-    .chain(std::iter::once(mail_send::spec()))
-    .collect()
+/// Every tool, built once.
+pub fn specs() -> &'static [ToolSpec] {
+    static SPECS: std::sync::LazyLock<Vec<ToolSpec>> = std::sync::LazyLock::new(|| {
+        vec![
+            collections::spec(),
+            events::spec(),
+            tasks::spec(),
+            item::spec(),
+        ]
+        .into_iter()
+        .chain(write::specs())
+        .chain(mail::specs())
+        .chain(mail_write::specs())
+        .chain(std::iter::once(mail_send::spec()))
+        .collect()
+    });
+    &SPECS
 }
 
 pub async fn call(
@@ -479,9 +512,7 @@ pub async fn call(
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
         "update_email" => mail_write::update_email(ctx, caller, args).await,
         "send_draft" => mail_send::send_draft(ctx, caller, args).await,
-        other => Err(ToolError::InvalidArgument(format!(
-            "unknown tool {other:?}"
-        ))),
+        other => Err(ToolError::invalid(format!("unknown tool {other:?}"))),
     }
 }
 
@@ -497,7 +528,7 @@ mod tests {
             name,
             title: "",
             description: "",
-            input_schema: Map::new(),
+            input_schema: Arc::new(Map::new()),
             scope,
             mail: MailAccess::None,
             send_key: false,
@@ -627,8 +658,21 @@ mod tests {
         }
     }
 
-    fn names(v: Vec<ToolSpec>) -> Vec<&'static str> {
-        v.into_iter().map(|s| s.name).collect()
+    /// The tools a key with these levels may see and call.
+    fn visible<S: std::borrow::Borrow<ToolSpec>>(
+        specs: impl IntoIterator<Item = S>,
+        calendar: Level,
+        tasks: Level,
+        mail: MailAccess,
+    ) -> Vec<S> {
+        specs
+            .into_iter()
+            .filter(|s| refusal(s.borrow(), calendar, tasks, mail).is_none())
+            .collect()
+    }
+
+    fn names<S: std::borrow::Borrow<ToolSpec>>(v: Vec<S>) -> Vec<&'static str> {
+        v.into_iter().map(|s| s.borrow().name).collect()
     }
 
     fn mixed() -> Vec<ToolSpec> {
@@ -644,7 +688,7 @@ mod tests {
     fn only_errors_that_changed_nothing_give_a_count_back() {
         for nothing in [
             ToolError::refused("x", "y"),
-            ToolError::InvalidArgument("x".into()),
+            ToolError::invalid("x"),
             ToolError::InvalidId,
             ToolError::NotFound,
             ToolError::Conflict,
@@ -879,7 +923,7 @@ mod tests {
     fn every_tool_declares_its_side() {
         let scope_of = |name: &str| {
             specs()
-                .into_iter()
+                .iter()
                 .find(|s| s.name == name)
                 .unwrap_or_else(|| panic!("{name}"))
                 .scope

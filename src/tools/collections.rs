@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{Caller, Ctx, ToolSpec, parse, schema};
+use super::{Caller, Ctx, ToolSpec, parse};
 use crate::caldav::{Comp, RawCollection};
 use crate::config::Level;
 use crate::error::ToolError;
@@ -11,19 +11,15 @@ use crate::ids;
 struct Args {}
 
 pub fn spec() -> ToolSpec {
-    ToolSpec {
-        name: "list_collections",
-        title: "List calendars and task lists",
-        description: "List the account's calendars and task lists. Each has an id (pass it as \
+    ToolSpec::new::<Args>(
+        "list_collections",
+        "List calendars and task lists",
+        "List the account's calendars and task lists. Each has an id (pass it as \
             collection_ids to the list tools), a name, a colour, and what it holds: \"events\", \
             \"tasks\" or both.",
-        input_schema: schema::<Args>(),
-        scope: super::Scope::Either(crate::config::Level::Read),
-        mail: crate::config::MailAccess::None,
-        send_key: false,
-        hints: super::Hints::READ,
-        budget: None,
-    }
+        super::Scope::Either(crate::config::Level::Read),
+        super::Hints::READ,
+    )
 }
 
 /// What of a collection `caller` may read: events with a calendar level,
@@ -44,6 +40,61 @@ pub(crate) fn readable(caller: Caller<'_>, c: &RawCollection) -> Vec<Comp> {
 pub(crate) fn shown(caller: Caller<'_>, c: &RawCollection) -> bool {
     let both = caller.calendar >= Level::Read && caller.tasks >= Level::Read;
     both || !readable(caller, c).is_empty()
+}
+
+/// Collections to search: the chosen ones, or every one holding `comp`.
+/// A chosen collection the caller's key is not shown in list_collections
+/// is not there for it.
+pub(super) async fn selected_collections(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    ids_arg: Option<Vec<String>>,
+    comp: Comp,
+) -> Result<Vec<(String, RawCollection)>, ToolError> {
+    let dav = ctx.dav().await?;
+    let all = dav.collections().await?;
+    let mut out = Vec::new();
+    match ids_arg {
+        Some(wanted) => {
+            for id in wanted {
+                let href = ids::decode(dav.home(), &id)?;
+                if !href.ends_with('/') {
+                    return Err(ToolError::InvalidId);
+                }
+                let c = all
+                    .iter()
+                    .find(|c| c.href == href && shown(caller, c))
+                    .ok_or(ToolError::NotFound)?;
+                out.push((id, c.clone()));
+            }
+        }
+        None => {
+            for c in all.into_iter().filter(|c| c.components.contains(&comp)) {
+                if let Ok(id) = ids::encode(dav.home(), &c.href) {
+                    out.push((id, c));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Entries a list call returns when it names no limit, and at most.
+const DEFAULT_LIMIT: u32 = 100;
+const MAX_LIMIT: u32 = 500;
+
+pub(super) fn limit(arg: Option<u32>) -> usize {
+    arg.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
+}
+
+/// Whether one of `fields` holds `needle` (in lower case); every entry
+/// does when there is none.
+pub(super) fn mentions(needle: Option<&str>, fields: [&Option<String>; 2]) -> bool {
+    needle.is_none_or(|n| {
+        fields
+            .iter()
+            .any(|f| f.as_ref().is_some_and(|t| t.to_lowercase().contains(n)))
+    })
 }
 
 pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {

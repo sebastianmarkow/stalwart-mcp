@@ -9,7 +9,7 @@ mod mailboxes;
 mod render;
 
 pub(super) use self::{fetch::*, mailboxes::*, render::*};
-use super::{Ctx, Hints, ToolSpec, fit, parse, schema};
+use super::{Ctx, Hints, ToolSpec, fit, parse};
 use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::jmap::valid_id;
@@ -39,29 +39,20 @@ const MAIL_READ: Hints = Hints {
     ..Hints::READ
 };
 
-fn spec(
+fn spec<A: schemars::JsonSchema>(
     name: &'static str,
     title: &'static str,
     description: &'static str,
-    input_schema: serde_json::Map<String, Value>,
 ) -> ToolSpec {
-    ToolSpec {
-        name,
-        title,
-        description,
-        input_schema,
-        scope: super::Scope::Mail,
-        mail: MailAccess::Read,
-        send_key: matches!(name, "search_emails" | "get_email"),
-        hints: MAIL_READ,
-        budget: None,
-    }
+    let send_key = matches!(name, "search_emails" | "get_email");
+    ToolSpec::new::<A>(name, title, description, super::Scope::Mail, MAIL_READ)
+        .mail(MailAccess::Read, send_key)
 }
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         list_mailboxes_spec(),
-        spec(
+        spec::<SearchArgs>(
             "search_emails",
             "Search mail",
             concat!(
@@ -79,9 +70,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  and, at worst, nothing but its id; get_email may still read it. ",
                 untrusted!()
             ),
-            schema::<SearchArgs>(),
         ),
-        spec(
+        spec::<GetEmailArgs>(
             "get_email",
             "Read a message",
             concat!(
@@ -100,9 +90,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  (very many parts) has too_large: true and an empty body. ",
                 untrusted!()
             ),
-            schema::<GetEmailArgs>(),
         ),
-        spec(
+        spec::<GetThreadArgs>(
             "get_thread",
             "Read a conversation",
             concat!(
@@ -114,13 +103,12 @@ pub fn specs() -> Vec<ToolSpec> {
                  (too large, or more than 20 text parts); get_email may still read it. ",
                 untrusted!()
             ),
-            schema::<GetThreadArgs>(),
         ),
     ]
 }
 
 fn list_mailboxes_spec() -> ToolSpec {
-    spec(
+    spec::<NoArgs>(
         "list_mailboxes",
         "List mailboxes",
         concat!(
@@ -132,7 +120,6 @@ fn list_mailboxes_spec() -> ToolSpec {
              from other people too (shared mailboxes, filter rules). ",
             untrusted!()
         ),
-        schema::<NoArgs>(),
     )
 }
 
@@ -229,9 +216,7 @@ pub(crate) fn email_filter(
     if let (Some(a), Some(b)) = (after, before)
         && b <= a
     {
-        return Err(ToolError::InvalidArgument(
-            "before must be later than after".into(),
-        ));
+        return Err(ToolError::invalid("before must be later than after"));
     }
     let utc = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     if let Some(a) = after {
@@ -258,7 +243,7 @@ pub(crate) fn email_filter(
 fn page(args: &SearchArgs) -> Result<(u32, u32), ToolError> {
     let limit = args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
-        return Err(ToolError::InvalidArgument(format!(
+        return Err(ToolError::invalid(format!(
             "limit must be between 1 and {MAX_SEARCH_LIMIT}"
         )));
     }
@@ -360,7 +345,7 @@ struct GetEmailArgs {
 fn body_limit(arg: Option<u32>) -> Result<usize, ToolError> {
     let limit = arg.unwrap_or(DEFAULT_BODY_CHARS);
     if limit > MAX_BODY_CHARS {
-        return Err(ToolError::InvalidArgument(format!(
+        return Err(ToolError::invalid(format!(
             "max_body_chars must be at most {MAX_BODY_CHARS}"
         )));
     }

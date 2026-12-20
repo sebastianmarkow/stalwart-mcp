@@ -329,9 +329,9 @@ impl CalDav {
                 Some(e) => Ok(e),
                 None => Ok(self.get(href).await?.etag),
             },
-            StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => Err(
-                ToolError::InvalidArgument("Stalwart rejected the calendar data".into()),
-            ),
+            StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                Err(ToolError::invalid("Stalwart rejected the calendar data"))
+            }
             other => {
                 tracing::warn!(status = %other, "unexpected PUT status from Stalwart");
                 Err(ToolError::Upstream)
@@ -484,7 +484,7 @@ impl CalDav {
                 }
                 StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED if kind == Kind::Write => {
                     match xml::error_condition(&text) {
-                        Some(condition) => Err(ToolError::InvalidArgument(format!(
+                        Some(condition) => Err(ToolError::invalid(format!(
                             "Stalwart rejected the item ({condition})"
                         ))),
                         None if status == StatusCode::PRECONDITION_FAILED => {
@@ -504,9 +504,9 @@ impl CalDav {
                     Err(ToolError::UpstreamAuth)
                 }
                 StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(ToolError::NotFound),
-                StatusCode::INSUFFICIENT_STORAGE if kind == Kind::Write => Err(
-                    ToolError::InvalidArgument("the account is over its storage quota".into()),
-                ),
+                StatusCode::INSUFFICIENT_STORAGE if kind == Kind::Write => {
+                    Err(ToolError::invalid("the account is over its storage quota"))
+                }
                 _ if is_concurrency_limit(status, &text)
                     || status == StatusCode::SERVICE_UNAVAILABLE =>
                 {

@@ -93,6 +93,10 @@ impl ToolError {
         v
     }
 
+    pub fn invalid(message: impl Into<String>) -> ToolError {
+        ToolError::InvalidArgument(message.into())
+    }
+
     pub fn refused(reason: &'static str, hint: impl Into<String>) -> ToolError {
         ToolError::Refused {
             reason,

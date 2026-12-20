@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 
 use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
-    fetch_email, has_keyword, list, off_the_runtime,
+    fetch_email, has_keyword, list, mailbox_ids, off_the_runtime,
 };
-use super::{Budget, Caller, Ctx, Hints, ToolSpec, parse, schema};
+use super::{Budget, Caller, Ctx, Hints, ToolSpec, parse};
 use crate::config::MailAccess;
 use crate::error::ToolError;
-use crate::jmap::{Jmap, loggable_type, method_results, valid_id};
+use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address, strip_invisible};
 
 /// Recipients of one message: `to`, `cc` and `bcc` together.
@@ -58,10 +58,7 @@ const UPDATE_EMAIL: Hints = Hints {
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: "create_draft",
-            title: "Write a draft",
-            description: concat!(
+        ToolSpec::new::<CreateDraftArgs>("create_draft", "Write a draft", concat!(
                 "Write a new message, or a reply, as a draft in the account's Drafts mailbox. \
                  Nothing is sent: a draft leaves the account only when the user sends it (or \
                  send_draft does, with a key that may). The body is plain text; the sender is \
@@ -74,34 +71,16 @@ pub fn specs() -> Vec<ToolSpec> {
                  so after an error look in Drafts (search_emails) before calling again. Returns \
                  the draft as get_email does. Counts toward the key's writes per day. ",
                 untrusted!()
-            ),
-            input_schema: schema::<CreateDraftArgs>(),
-            scope: super::Scope::Mail,
-            mail: MailAccess::Write,
-            send_key: false,
-            hints: CREATE_DRAFT,
-            budget: Some(Budget::Write),
-        },
-        ToolSpec {
-            name: "delete_draft",
-            title: "Delete a draft",
-            description: concat!(
+            ), super::Scope::Mail, CREATE_DRAFT).mail(MailAccess::Write, false)
+.budget(Budget::Write),
+        ToolSpec::new::<IdArgs>("delete_draft", "Delete a draft", concat!(
                 "Delete a draft for good, by its id. Only drafts can be deleted: any other \
                  message is refused (not_a_draft). There is no undo. Counts toward the key's \
                  deletions per day. ",
                 untrusted!()
-            ),
-            input_schema: schema::<IdArgs>(),
-            scope: super::Scope::Mail,
-            mail: MailAccess::Write,
-            send_key: true,
-            hints: DELETE_DRAFT,
-            budget: Some(Budget::Delete),
-        },
-        ToolSpec {
-            name: "update_email",
-            title: "Organise a message",
-            description: concat!(
+            ), super::Scope::Mail, DELETE_DRAFT).mail(MailAccess::Write, true)
+.budget(Budget::Delete),
+        ToolSpec::new::<UpdateEmailArgs>("update_email", "Organise a message", concat!(
                 "Change a message's state by its id: mark it read or unread (unread), flag or \
                  unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id \
                  from list_mailboxes) or to the trash (move_to_trash). A move takes the \
@@ -113,16 +92,10 @@ pub fn specs() -> Vec<ToolSpec> {
                  nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
                  message's id, mailbox_ids, unread and flagged after the change. ",
                 untrusted!()
-            ),
-            input_schema: schema::<UpdateEmailArgs>(),
-            scope: super::Scope::Mail,
-            mail: MailAccess::Write,
-            send_key: false,
+            ), super::Scope::Mail, UPDATE_EMAIL).mail(MailAccess::Write, false)
             // A move into the trash or into Junk takes a deletion as well
             // (`update_email`).
-            hints: UPDATE_EMAIL,
-            budget: Some(Budget::Write),
-        },
+.budget(Budget::Write),
     ]
 }
 
@@ -176,10 +149,6 @@ struct UpdateEmailArgs {
     move_to_trash: Option<bool>,
 }
 
-fn invalid(message: impl Into<String>) -> ToolError {
-    ToolError::InvalidArgument(message.into())
-}
-
 /// Whether a one-line field holds what it may not: control characters
 /// (line breaks among them) or characters no reader sees.
 fn unprintable(text: &str) -> bool {
@@ -195,11 +164,11 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
         ("bcc", a.bcc.as_ref()),
     ];
     if a.to.is_empty() {
-        return Err(invalid("to needs at least one recipient"));
+        return Err(ToolError::invalid("to needs at least one recipient"));
     }
     let count: usize = lists.iter().map(|(_, l)| l.map_or(0, Vec::len)).sum();
     if count > MAX_RECIPIENTS {
-        return Err(invalid(format!(
+        return Err(ToolError::invalid(format!(
             "to, cc and bcc together hold at most {MAX_RECIPIENTS} recipients"
         )));
     }
@@ -208,7 +177,7 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
             // No quoted local parts: with them an address could take
             // twice its length in a result, and 50 would not always fit.
             if !is_address(&r.email) || r.email.contains(['"', '\\']) {
-                return Err(invalid(format!(
+                return Err(ToolError::invalid(format!(
                     "{field}: an address needs exactly one @, no white space, quotes or \
                      backslashes, and at most 254 characters"
                 )));
@@ -216,7 +185,7 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
             if let Some(name) = &r.name
                 && (name.chars().count() > MAX_NAME_CHARS || unprintable(name))
             {
-                return Err(invalid(format!(
+                return Err(ToolError::invalid(format!(
                     "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
                      characters, line breaks or invisible characters"
                 )));
@@ -226,13 +195,13 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
     if let Some(subject) = &a.subject
         && (subject.chars().count() > MAX_SUBJECT_CHARS || unprintable(subject))
     {
-        return Err(invalid(format!(
+        return Err(ToolError::invalid(format!(
             "subject has at most {MAX_SUBJECT_CHARS} characters and no control characters, \
              line breaks or invisible characters"
         )));
     }
     if a.body.chars().count() > MAX_DRAFT_BODY_CHARS {
-        return Err(invalid(format!(
+        return Err(ToolError::invalid(format!(
             "body has at most {MAX_DRAFT_BODY_CHARS} characters"
         )));
     }
@@ -241,7 +210,7 @@ fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
     // what cannot be reviewed is not written.
     let body_control = |c: char| c.is_control() && c != '\n' && c != '\t';
     if a.body.chars().any(body_control) || has_invisible(&a.body) {
-        return Err(invalid(
+        return Err(ToolError::invalid(
             "body may hold no control characters but line feeds and tabs (end lines with a \
              line feed only) and no invisible characters (zero-width characters, \
              bidirectional controls, tag characters, variation selectors and joiners other \
@@ -271,9 +240,8 @@ fn jmap_addresses(list: Option<&Vec<Recipient>>) -> Value {
 /// nothing about the draft to those who receive it.
 fn new_message_id(from: &str) -> String {
     let random: [u8; 16] = rand::random();
-    let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let domain = from.rsplit('@').next().unwrap_or_default();
-    format!("{hex}@{domain}")
+    format!("{}@{domain}", crate::keys::hex(&random))
 }
 
 /// The message ids of a JMAP header value (`messageId`, `references`) that
@@ -340,9 +308,16 @@ fn reply_subject(original: Option<&str>) -> String {
     subject.chars().take(MAX_SUBJECT_CHARS).collect()
 }
 
-/// The identity new mail is written from: the account's first one with a
-/// usable address. `(id, name, address)`.
-pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<(String, String, String)>, ToolError> {
+/// A sender identity of the account.
+pub(super) struct Identity {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) email: String,
+}
+
+/// The account's identities with a usable address. New mail is written
+/// from the first.
+pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<Identity>, ToolError> {
     let responses = jmap
         .call(vec![(
             "Identity/get",
@@ -352,10 +327,11 @@ pub(super) async fn identities(jmap: &Jmap) -> Result<Vec<(String, String, Strin
     Ok(list(&responses[0], "list")?
         .iter()
         .filter_map(|i| {
-            let id = valid_id(i["id"].as_str()?).ok()?;
-            let email = i["email"].as_str().filter(|e| is_address(e))?;
-            let name = i["name"].as_str().unwrap_or_default();
-            Some((id.to_string(), name.to_string(), email.to_string()))
+            Some(Identity {
+                id: valid_id(i["id"].as_str()?).ok()?.to_string(),
+                name: i["name"].as_str().unwrap_or_default().to_string(),
+                email: i["email"].as_str().filter(|e| is_address(e))?.to_string(),
+            })
         })
         .collect())
 }
@@ -375,7 +351,9 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let jmap = ctx.jmap().await?;
     let boxes = Mailboxes::of(ctx).await?;
     let drafts = mailbox_with_role(&boxes, "drafts")?;
-    let (_, name, from) =
+    let Identity {
+        name, email: from, ..
+    } =
         identities(jmap).await?.into_iter().next().ok_or_else(|| {
             ToolError::refused("no_identity", "the account has no sender identity")
         })?;
@@ -423,15 +401,13 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .call(vec![("Email/set", json!({"create": {"d": email}}))])
         .await?;
     let Some(id) = responses[0]["created"]["d"]["id"].as_str() else {
-        let kind = responses[0]["notCreated"]["d"]["type"]
-            .as_str()
-            .unwrap_or_default();
+        let kind = set_error(&responses[0], "notCreated", "d");
         tracing::warn!(
             error_type = loggable_type(kind),
             "Stalwart did not store the draft"
         );
         return Err(if kind == "invalidProperties" {
-            invalid("Stalwart did not accept the draft as written")
+            ToolError::invalid("Stalwart did not accept the draft as written")
         } else {
             ToolError::Upstream
         });
@@ -488,9 +464,7 @@ pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
             .as_array()
             .is_some_and(|d| d.iter().any(|d| d == id));
         if !destroyed {
-            let kind = responses[0]["notDestroyed"][id]["type"]
-                .as_str()
-                .unwrap_or_default();
+            let kind = set_error(&responses[0], "notDestroyed", id);
             return Err(if kind == "notFound" {
                 ToolError::NotFound
             } else {
@@ -512,12 +486,12 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     let to_trash = a.move_to_trash == Some(true);
     let to_mailbox = a.move_to_mailbox_id.as_deref().map(valid_id).transpose()?;
     if to_trash && to_mailbox.is_some() {
-        return Err(invalid(
+        return Err(ToolError::invalid(
             "give move_to_mailbox_id or move_to_trash, not both",
         ));
     }
     if a.unread.is_none() && a.flagged.is_none() && !to_trash && to_mailbox.is_none() {
-        return Err(invalid(
+        return Err(ToolError::invalid(
             "nothing to change: give unread, flagged, move_to_mailbox_id or move_to_trash",
         ));
     }
@@ -607,9 +581,7 @@ async fn apply_update(
         ])
         .await?;
     if responses[0]["updated"].get(id).is_none() {
-        let kind = responses[0]["notUpdated"][id]["type"]
-            .as_str()
-            .unwrap_or_default();
+        let kind = set_error(&responses[0], "notUpdated", id);
         return Err(if kind == "notFound" {
             ToolError::NotFound
         } else {
@@ -623,18 +595,9 @@ async fn apply_update(
     let after = list(&responses[1], "list")?
         .first()
         .ok_or(ToolError::NotFound)?;
-    let mailbox_ids: Vec<&String> = after["mailboxIds"]
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .filter(|(_, v)| **v == true)
-                .map(|(k, _)| k)
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(json!({
         "id": id,
-        "mailbox_ids": mailbox_ids,
+        "mailbox_ids": mailbox_ids(after, usize::MAX),
         "unread": !has_keyword(after, "$seen"),
         "flagged": has_keyword(after, "$flagged"),
     }))

@@ -10,7 +10,7 @@ use crate::error::ToolError;
 /// RFC 3339 with an offset.
 pub fn parse_bound(s: &str, tz: chrono_tz::Tz) -> Result<DateTime<Utc>, ToolError> {
     let bad = || {
-        ToolError::InvalidArgument(format!(
+        ToolError::invalid(format!(
             "{s:?} is not a date (YYYY-MM-DD) or date-time (YYYY-MM-DDTHH:MM[:SS], optionally with an offset)"
         ))
     };
@@ -45,7 +45,7 @@ pub fn parse_tz(name: Option<&str>, default: chrono_tz::Tz) -> Result<chrono_tz:
         None => Ok(default),
         Some(n) => n
             .parse()
-            .map_err(|_| ToolError::InvalidArgument(format!("{n:?} is not an IANA time zone"))),
+            .map_err(|_| ToolError::invalid(format!("{n:?} is not an IANA time zone"))),
     }
 }
 

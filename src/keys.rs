@@ -11,8 +11,13 @@ pub fn generate() -> (String, String) {
         "{PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     );
-    let hex = hash(&key).iter().map(|b| format!("{b:02x}")).collect();
-    (key, hex)
+    let digest = hex(&hash(&key));
+    (key, digest)
+}
+
+/// Bytes as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// SHA-256 of a presented key.
@@ -46,10 +51,6 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
 
     /// RFC 4231, test cases 1, 2 and 6 (a key longer than a block).
     #[test]
@@ -86,8 +87,7 @@ mod tests {
     #[test]
     fn hash_matches_sha256_hex() {
         let (key, hex) = generate();
-        let expected: String = hash(&key).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, expected);
+        assert_eq!(hex, super::hex(&hash(&key)));
         // SHA-256("abc")
         assert_eq!(hash("abc")[..4], [0xba, 0x78, 0x16, 0xbf],);
     }

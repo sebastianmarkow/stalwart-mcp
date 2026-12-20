@@ -77,15 +77,16 @@ impl ServerHandler for McpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         let (calendar, tasks, mail) = levels(client(&context).as_ref());
-        let tools: Vec<Tool> = tools::visible(tools::specs(), calendar, tasks, mail)
-            .into_iter()
+        let tools: Vec<Tool> = tools::specs()
+            .iter()
+            .filter(|t| tools::refusal(t, calendar, tasks, mail).is_none())
             .map(|t| {
                 let mut hints = ToolAnnotations::new();
                 hints.read_only_hint = Some(t.hints.read_only);
                 hints.destructive_hint = Some(t.hints.destructive);
                 hints.idempotent_hint = Some(t.hints.idempotent);
                 hints.open_world_hint = Some(t.hints.open_world);
-                let mut tool = Tool::new(t.name, t.description, Arc::new(t.input_schema));
+                let mut tool = Tool::new(t.name, t.description, t.input_schema.clone());
                 tool.title = Some(t.title.to_string());
                 tool.annotations = Some(hints);
                 tool
@@ -103,8 +104,7 @@ impl ServerHandler for McpHandler {
         let (calendar, tasks, mail) = levels(known.as_ref());
         let name = known.map_or(String::new(), |c| c.name);
         // A known tool the key may not use is refused without running it.
-        let specs = tools::specs();
-        let spec = specs.iter().find(|t| t.name == request.name);
+        let spec = tools::specs().iter().find(|t| t.name == request.name);
         let refused = spec.and_then(|t| tools::refusal(t, calendar, tasks, mail));
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.

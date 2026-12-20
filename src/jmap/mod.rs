@@ -307,6 +307,12 @@ pub(crate) fn method_results(resp: &Value, count: usize) -> Result<Vec<Value>, T
     Ok(out)
 }
 
+/// The type of the error a `/set` response gives for `id` under `key`
+/// (`notCreated`, `notUpdated` or `notDestroyed`); empty when it gives none.
+pub(crate) fn set_error<'a>(response: &'a Value, key: &str, id: &str) -> &'a str {
+    response[key][id]["type"].as_str().unwrap_or_default()
+}
+
 /// An error type as it may be logged: a short name of letters, or a
 /// placeholder when the server sent anything else.
 pub(crate) fn loggable_type(kind: &str) -> &str {
