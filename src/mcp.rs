@@ -64,6 +64,21 @@ fn text_result(text: String, is_error: bool) -> CallToolResponse {
     }
 }
 
+/// Whether this specification version has `input_required` results: one of
+/// the versions rmcp knows, from 2026-07-28 on. A version the library does
+/// not know (a string from a newer specification, or none at all) does not
+/// count: the server cannot tell what its results look like.
+fn has_input_required(version: &ProtocolVersion) -> bool {
+    let known = ProtocolVersion::KNOWN_VERSIONS;
+    let first = known
+        .iter()
+        .position(|v| *v == ProtocolVersion::V_2026_07_28);
+    known
+        .iter()
+        .position(|v| v == version)
+        .is_some_and(|at| first.is_some_and(|first| at >= first))
+}
+
 /// What a call says about confirmation by the person at the client.
 ///
 /// It can be asked only when the call itself is of the specification
@@ -78,7 +93,7 @@ fn round(request: &CallToolRequestParams, context: &RequestContext<RoleServer>) 
     let has_input_required = context
         .meta
         .protocol_version()
-        .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        .is_some_and(|v| has_input_required(&v));
     let shows_forms = context
         .meta
         .client_capabilities()
@@ -255,4 +270,26 @@ pub fn service_with(ctx: Ctx) -> StreamableHttpService<McpHandler, LocalSessionM
         Arc::new(LocalSessionManager::default()),
         config,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(v: &str) -> ProtocolVersion {
+        serde_json::from_value(serde_json::json!(v)).unwrap()
+    }
+
+    #[test]
+    fn input_required_needs_a_known_version_from_2026_07_28() {
+        assert!(has_input_required(&version("2026-07-28")));
+        for v in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            assert!(!has_input_required(&version(v)), "{v}");
+        }
+        // Later strings than any version rmcp knows, and strings that are no
+        // version, sort above 2026-07-28 and still do not count.
+        for v in ["2099-01-01", "2026-07-29", "zzz", "latest", ""] {
+            assert!(!has_input_required(&version(v)), "{v:?}");
+        }
+    }
 }
