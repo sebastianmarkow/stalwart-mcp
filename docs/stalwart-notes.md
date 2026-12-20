@@ -564,7 +564,10 @@ limit gets `400` `application/problem+json` with
 [T]. A slot is held while a request body uploads [R]. stalwart-mcp sends at
 most 2 requests at once, holds no slot while backing off, and retries a refused
 one (50 ms doubling to 1.6 s, with jitter). Separately, 1000 authenticated HTTP
-requests per minute per account are allowed; more get 429 [R].
+requests per minute per account are allowed; more get 429 [R]. stalwart-mcp
+does not limit its calls per minute: a tool call is several requests, so a
+count of calls would not hold that limit, and a 429 is not a failed login and
+leads to no ban. It counts writes and deletes per key and day instead.
 
 ## Recurring events
 

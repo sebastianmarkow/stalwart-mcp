@@ -25,7 +25,9 @@ use crate::jmap::Jmap;
 /// discovery. Both stop calling Stalwart while `latch` is tripped.
 pub struct Ctx {
     /// Deletions per client and UTC day: successful ones and those running.
-    deletes: std::sync::Mutex<std::collections::HashMap<String, (chrono::NaiveDate, u32)>>,
+    deletes: DayCounts,
+    /// Writes per client and UTC day, counted the same way.
+    writes: DayCounts,
     pub cfg: Arc<Config>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
@@ -69,36 +71,64 @@ pub enum Scope {
     Either(Level),
 }
 
-impl Ctx {
-    /// Takes one of `client`'s deletions for today, if one is left. Taken
-    /// before the call runs, so calls at the same time cannot all pass a
-    /// check that none of them has counted for yet; a call that fails
-    /// gives it back with `refund_delete`.
-    pub fn reserve_delete(&self, client: &str) -> bool {
+/// A count per client that starts again each UTC day.
+#[derive(Default)]
+struct DayCounts(std::sync::Mutex<std::collections::HashMap<String, (chrono::NaiveDate, u32)>>);
+
+impl DayCounts {
+    /// Counts one for `client` today, unless that would pass `limit`.
+    fn reserve(&self, client: &str, limit: u32) -> bool {
         let today = chrono::Utc::now().date_naive();
-        let Ok(mut counts) = self.deletes.lock() else {
+        let Ok(mut counts) = self.0.lock() else {
             return false;
         };
         let entry = counts.entry(client.to_string()).or_insert((today, 0));
         if entry.0 != today {
             *entry = (today, 0);
         }
-        if entry.1 >= self.cfg.limits.deletes_per_day {
+        if entry.1 >= limit {
             return false;
         }
         entry.1 += 1;
         true
     }
 
-    /// Gives back a deletion taken with `reserve_delete`.
-    pub fn refund_delete(&self, client: &str) {
+    /// Takes back one counted with `reserve` today.
+    fn refund(&self, client: &str) {
         let today = chrono::Utc::now().date_naive();
-        if let Ok(mut counts) = self.deletes.lock()
+        if let Ok(mut counts) = self.0.lock()
             && let Some(entry) = counts.get_mut(client)
             && entry.0 == today
         {
             entry.1 = entry.1.saturating_sub(1);
         }
+    }
+}
+
+impl Ctx {
+    /// Takes one of `client`'s deletions for today, if one is left. Taken
+    /// before the call runs, so calls at the same time cannot all pass a
+    /// check that none of them has counted for yet; a call that fails
+    /// gives it back with `refund_delete`.
+    pub fn reserve_delete(&self, client: &str) -> bool {
+        self.deletes
+            .reserve(client, self.cfg.limits.deletes_per_day)
+    }
+
+    /// Gives back a deletion taken with `reserve_delete`.
+    pub fn refund_delete(&self, client: &str) {
+        self.deletes.refund(client);
+    }
+
+    /// Takes one of `client`'s writes for today, if one is left; the
+    /// rules of `reserve_delete`.
+    pub fn reserve_write(&self, client: &str) -> bool {
+        self.writes.reserve(client, self.cfg.limits.writes_per_day)
+    }
+
+    /// Gives back a write taken with `reserve_write`.
+    pub fn refund_write(&self, client: &str) {
+        self.writes.refund(client);
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
@@ -107,6 +137,7 @@ impl Ctx {
             item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
             deletes: Default::default(),
+            writes: Default::default(),
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
@@ -289,7 +320,7 @@ impl Stored {
 }
 
 /// Whether an error says the call changed nothing at Stalwart. A count
-/// taken for the call (a deletion) is given back for these, and for no
+/// taken for the call (a write, a deletion) is given back for these, and for no
 /// other: after a timeout or an upstream error the change may have
 /// happened.
 pub fn changed_nothing(e: &ToolError) -> bool {

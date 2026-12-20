@@ -1123,3 +1123,88 @@ async fn task_notes_are_written_read_and_cleared() {
     .await;
     assert_eq!(cleared["description"], Value::Null);
 }
+
+// ---- the daily write budget -------------------------------------------------
+
+fn task(summary: &str, chores: &str) -> Value {
+    json!({"collection_id": chores, "summary": summary})
+}
+
+/// Reads are free; writes are counted per key and refused over the budget.
+#[tokio::test]
+async fn writes_per_day_are_capped_per_key_and_reads_are_not_counted() {
+    let (srv, c) = connect_with("limits = { writes_per_day = 2 }").await;
+    let chores = collection_id(&c, "Chores").await;
+    for _ in 0..5 {
+        ok(&c, "list_tasks", json!({"collection_ids": [chores]})).await;
+    }
+    let first = ok(&c, "create_task", task("Budget one", &chores)).await;
+    ok(
+        &c,
+        "update_task",
+        json!({"id": first["id"], "etag": first["etag"], "summary": "Budget one, edited"}),
+    )
+    .await;
+    let (err, out) = call(&c, "create_task", task("Budget three", &chores)).await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "refused", "{out}");
+    assert_eq!(out["reason"], "write_limit_reached", "{out}");
+    let listed = ok(&c, "list_tasks", json!({"collection_ids": [chores]})).await;
+    assert!(
+        !listed.to_string().contains("Budget three"),
+        "the refused write wrote nothing"
+    );
+    // Reading still works, and another key has a budget of its own.
+    ok(&c, "get_item", json!({"id": first["id"]})).await;
+    let other = client(&srv, &srv.tasks_key).await;
+    ok(
+        &other,
+        "create_task",
+        task("Budget of another key", &chores),
+    )
+    .await;
+}
+
+/// The budget holds when the calls come at once.
+#[tokio::test]
+async fn concurrent_writes_stay_within_the_daily_budget() {
+    let (_srv, c) = connect_with("limits = { writes_per_day = 3 }").await;
+    let chores = collection_id(&c, "Chores").await;
+    let calls: Vec<Value> = (0..8)
+        .map(|n| task(&format!("Budget under load {n}"), &chores))
+        .collect();
+    let results =
+        futures::future::join_all(calls.into_iter().map(|args| call(&c, "create_task", args)))
+            .await;
+    let written = results.iter().filter(|(err, _)| !err).count();
+    assert_eq!(written, 3, "{results:?}");
+    for (_, out) in results.iter().filter(|(err, _)| *err) {
+        assert_eq!(out["reason"], "write_limit_reached", "{out}");
+    }
+}
+
+/// A write that changed nothing (bad input, a stale etag) gives its place
+/// back.
+#[tokio::test]
+async fn a_refused_write_gives_its_place_back() {
+    let (_srv, c) = connect_with("limits = { writes_per_day = 2 }").await;
+    let chores = collection_id(&c, "Chores").await;
+    let made = ok(&c, "create_task", task("Budget given back", &chores)).await;
+    for _ in 0..3 {
+        let (err, out) = call(&c, "create_task", json!({"collection_id": chores})).await;
+        assert!(err);
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+        let (err, out) = call(
+            &c,
+            "update_task",
+            json!({"id": made["id"], "etag": "\"stale\"", "summary": "No"}),
+        )
+        .await;
+        assert!(err);
+        assert_eq!(out["error"], "conflict", "{out}");
+    }
+    ok(&c, "create_task", task("Budget still there", &chores)).await;
+    let (err, out) = call(&c, "create_task", task("Budget used up", &chores)).await;
+    assert!(err);
+    assert_eq!(out["reason"], "write_limit_reached", "{out}");
+}

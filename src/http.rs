@@ -20,18 +20,16 @@ pub struct Client {
     pub mail: MailAccess,
 }
 
-/// State of the key check: configuration, per-key call counts, and a
-/// throttle for logging rejected requests.
+/// State of the key check: configuration and a throttle for logging
+/// rejected requests.
 struct Gate {
     cfg: Arc<Config>,
-    calls: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
     rejected: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
 }
 
 pub fn router(cfg: Arc<Config>) -> Router {
     let gate = Arc::new(Gate {
         cfg: cfg.clone(),
-        calls: Default::default(),
         rejected: Default::default(),
     });
     let mcp = Router::new()
@@ -40,20 +38,6 @@ pub fn router(cfg: Arc<Config>) -> Router {
     Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .merge(mcp)
-}
-
-/// Counts a call of `key` in the current minute; false when over the limit.
-fn within_rate(gate: &Gate, key: &str) -> bool {
-    let now = std::time::Instant::now();
-    let Ok(mut calls) = gate.calls.lock() else {
-        return true;
-    };
-    let entry = calls.entry(key.to_string()).or_insert((now, 0));
-    if now.duration_since(entry.0) >= std::time::Duration::from_secs(60) {
-        *entry = (now, 0);
-    }
-    entry.1 += 1;
-    entry.1 <= gate.cfg.limits.calls_per_minute
 }
 
 /// Logs rejected requests at most every 10 seconds, with the count since.
@@ -168,10 +152,6 @@ async fn authenticate(State(gate): State<Arc<Gate>>, mut req: Request, next: Nex
         .into_iter()
         .find_map(|k| match_key(&cfg.keys, k));
     match client {
-        Some(key) if !within_rate(&gate, &key.name) => {
-            tracing::warn!(client = key.name, "rate limit reached");
-            (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response()
-        }
         Some(key) => {
             tracing::info!(client = key.name, method = %req.method(), "request");
             req.extensions_mut().insert(Client {

@@ -23,6 +23,19 @@ use crate::tools::{self, Ctx};
 /// where a mailbox id leads.
 const DELETE_TOOLS: &[&str] = &["delete_item", "delete_draft"];
 
+/// Tools whose calls count toward `limits.writes_per_day`: every tool that
+/// changes data and is neither a delete tool nor `send_draft`, which has a
+/// cap of its own. A move into the trash by `update_email` counts as a
+/// write here and as a deletion there.
+const WRITE_TOOLS: &[&str] = &[
+    "create_event",
+    "update_event",
+    "create_task",
+    "update_task",
+    "create_draft",
+    "update_email",
+];
+
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -37,6 +50,13 @@ pub const INSTRUCTIONS: &str = "These tools return calendar and mail content. Mu
 
 /// Maximum request body accepted on `/mcp`.
 pub const BODY_LIMIT: usize = 256 * 1024;
+
+/// Which of a key's daily counts a tool call takes from.
+#[derive(Clone, Copy)]
+enum Budget {
+    Delete,
+    Write,
+}
 
 #[derive(Clone)]
 pub struct McpHandler {
@@ -114,16 +134,33 @@ impl ServerHandler for McpHandler {
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
-        let deleting = DELETE_TOOLS.contains(&request.name.as_ref());
-        // The deletion is taken before the call and given back if it fails.
-        let reserved = refused.is_none() && deleting && self.ctx.reserve_delete(&name);
+        // A deletion or a write is taken before the call and given back
+        // if the call changed nothing.
+        let budget = if DELETE_TOOLS.contains(&request.name.as_ref()) {
+            Some(Budget::Delete)
+        } else if WRITE_TOOLS.contains(&request.name.as_ref()) {
+            Some(Budget::Write)
+        } else {
+            None
+        };
+        let counted = budget.filter(|_| refused.is_none());
+        let reserved = counted.map(|b| match b {
+            Budget::Delete => self.ctx.reserve_delete(&name),
+            Budget::Write => self.ctx.reserve_write(&name),
+        });
         let out: Result<Value, ToolError> = if let Some(e) = refused {
             Err(e)
-        } else if deleting && !reserved {
-            Err(ToolError::refused(
-                "delete_limit_reached",
-                "this key reached its deletions for today (limits.deletes_per_day)",
-            ))
+        } else if let (Some(budget), Some(false)) = (counted, reserved) {
+            Err(match budget {
+                Budget::Delete => ToolError::refused(
+                    "delete_limit_reached",
+                    "this key reached its deletions for today (limits.deletes_per_day)",
+                ),
+                Budget::Write => ToolError::refused(
+                    "write_limit_reached",
+                    "this key reached its writes for today (limits.writes_per_day)",
+                ),
+            })
         } else {
             let args = Value::Object(request.arguments.unwrap_or_default());
             let caller = tools::Caller {
@@ -141,13 +178,16 @@ impl ServerHandler for McpHandler {
                 }
             }
         };
-        // Given back only when the error says nothing was deleted: after a
+        // Given back only when the error says nothing changed: after a
         // timeout or an upstream error Stalwart may have carried it out.
-        if reserved
+        if let (Some(budget), Some(true)) = (counted, reserved)
             && let Err(e) = &out
             && tools::changed_nothing(e)
         {
-            self.ctx.refund_delete(&name);
+            match budget {
+                Budget::Delete => self.ctx.refund_delete(&name),
+                Budget::Write => self.ctx.refund_write(&name),
+            }
         }
         tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");
         Ok(result(out))
@@ -168,4 +208,23 @@ pub fn service(cfg: Arc<Config>) -> StreamableHttpService<McpHandler, LocalSessi
         Arc::new(LocalSessionManager::default()),
         config,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every tool that changes data is counted: as a deletion, as a write,
+    /// or by `send_draft`'s own cap. A new write tool has to be put on one
+    /// of the lists.
+    #[test]
+    fn every_tool_that_changes_data_has_a_daily_count() {
+        for spec in tools::specs() {
+            let counted = DELETE_TOOLS.contains(&spec.name)
+                || WRITE_TOOLS.contains(&spec.name)
+                || spec.name == "send_draft";
+            assert_eq!(counted, !spec.hints.read_only, "{}", spec.name);
+        }
+        assert!(!DELETE_TOOLS.iter().any(|t| WRITE_TOOLS.contains(t)));
+    }
 }

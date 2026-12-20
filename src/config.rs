@@ -259,8 +259,10 @@ struct RawMail {
 /// Per-key limits and server timeouts.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Tool requests per key per minute.
-    pub calls_per_minute: u32,
+    /// Calls that change data without deleting it (create_event,
+    /// update_event, create_task, update_task, create_draft, update_email)
+    /// per key per UTC day.
+    pub writes_per_day: u32,
     /// Deletions (delete_item, delete_draft, update_email into the trash
     /// or Junk) per key per UTC day.
     pub deletes_per_day: u32,
@@ -271,7 +273,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            calls_per_minute: 120,
+            writes_per_day: 300,
             deletes_per_day: 50,
             header_timeout_secs: 10,
         }
@@ -281,7 +283,7 @@ impl Default for Limits {
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawLimits {
-    calls_per_minute: Option<u32>,
+    writes_per_day: Option<u32>,
     deletes_per_day: Option<u32>,
     header_timeout_secs: Option<u64>,
 }
@@ -399,10 +401,7 @@ impl Config {
             .transpose()?;
         let defaults = Limits::default();
         let limits = Limits {
-            calls_per_minute: raw
-                .limits
-                .calls_per_minute
-                .unwrap_or(defaults.calls_per_minute),
+            writes_per_day: raw.limits.writes_per_day.unwrap_or(defaults.writes_per_day),
             deletes_per_day: raw
                 .limits
                 .deletes_per_day
@@ -412,8 +411,8 @@ impl Config {
                 .header_timeout_secs
                 .unwrap_or(defaults.header_timeout_secs),
         };
-        if limits.calls_per_minute == 0 || limits.calls_per_minute > 100_000 {
-            return Err(invalid("limits.calls_per_minute is 1 to 100000"));
+        if limits.writes_per_day == 0 || limits.writes_per_day > 100_000 {
+            return Err(invalid("limits.writes_per_day is 1 to 100000"));
         }
         if limits.deletes_per_day > 100_000 {
             return Err(invalid("limits.deletes_per_day is 0 to 100000"));
@@ -1056,27 +1055,30 @@ mod tests {
     fn limits_have_defaults_and_can_be_set() {
         let cfg = load(&base("https://mail.example.com", "", &key("c"), "UTC")).unwrap();
         assert_eq!(
-            (cfg.limits.calls_per_minute, cfg.limits.deletes_per_day),
-            (120, 50)
+            (cfg.limits.writes_per_day, cfg.limits.deletes_per_day),
+            (300, 50)
         );
         let toml = format!(
-            "limits = {{ calls_per_minute = 5, deletes_per_day = 2, header_timeout_secs = 3 }}\n{}",
+            "limits = {{ writes_per_day = 5, deletes_per_day = 2, header_timeout_secs = 3 }}\n{}",
             base("https://mail.example.com", "", &key("c"), "UTC")
         );
         let cfg = load(&toml).unwrap();
         assert_eq!(
             (
-                cfg.limits.calls_per_minute,
+                cfg.limits.writes_per_day,
                 cfg.limits.deletes_per_day,
                 cfg.limits.header_timeout_secs
             ),
             (5, 2, 3)
         );
-        let zero = format!(
-            "limits = {{ calls_per_minute = 0 }}\n{}",
-            base("https://mail.example.com", "", &key("c"), "UTC")
-        );
-        assert!(load(&zero).is_err());
+        for bad in [0u32, 100_001] {
+            let toml = format!(
+                "limits = {{ writes_per_day = {bad} }}\n{}",
+                base("https://mail.example.com", "", &key("c"), "UTC")
+            );
+            let err = load(&toml).unwrap_err();
+            assert!(err.to_string().contains("writes_per_day"), "{err}");
+        }
     }
 
     #[test]

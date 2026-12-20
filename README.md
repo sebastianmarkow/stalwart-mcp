@@ -91,9 +91,11 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   `delete_draft` destroys nothing but drafts, and `update_email` neither
   changes drafts nor moves anything into Drafts.
 - **Logs** never contain keys, passwords, or mail content.
-- **Limits per key:** by default a key may make 120 calls a minute (more get
-  HTTP 429) and 50 deletes and moves into Trash or Junk a day (more are refused with
-  `delete_limit_reached`); set `limits` in the config.
+- **Limits per key:** by default a key may make 300 writes a day (creating
+  and changing events, tasks, drafts and mail; more are refused with
+  `write_limit_reached`) and 50 deletes and moves into Trash or Junk a day
+  (more are refused with `delete_limit_reached`); set `limits` in the
+  config. Reads are not counted.
 - **Size:** results stay under about 100,000 characters. claude.ai accepts
   about 150,000 per tool result; Claude Code saves results over 50,000
   characters to a file that Claude reads when it needs them.
@@ -195,8 +197,8 @@ mcp.example.com {
 }
 ```
 
-Limiting failed key attempts and filtering by IP address belong in the proxy;
-the server itself limits calls and deletes per key. `GET /healthz` answers
+Limiting requests and failed key attempts and filtering by IP address belong
+in the proxy; the server itself limits writes and deletes per key and day. `GET /healthz` answers
 `ok` without a key.
 
 ### 5. Connect claude.ai
@@ -275,6 +277,13 @@ is what each key can do:
   `move_to_trash` or by mailbox id. Stalwart may empty both by itself, so a
   move there is treated as a deletion. Other moves are not counted. A call
   whose outcome is unknown (a timeout, an upstream error) stays counted.
+- **Writes are counted** per key and day (`limits.writes_per_day`):
+  `create_event`, `update_event`, `create_task`, `update_task`,
+  `create_draft` and `update_email`. An update replaces what was stored and
+  Stalwart keeps no copy, so the count bounds how much a key can overwrite
+  in a day. A call that changed nothing (bad input, a stale etag, a
+  refusal) is not counted; one whose outcome is unknown stays counted. The
+  counts are kept in memory: they start again when the server restarts.
 - **Invitations are read-only.** Items with attendees are never changed or
   deleted by the tools.
 - **Recurring events:** a single occurrence cannot be edited or skipped; the

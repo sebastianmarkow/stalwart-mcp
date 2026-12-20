@@ -1286,3 +1286,31 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
     )
     .await;
 }
+
+/// Drafts and changes to mail count toward the key's writes of the day;
+/// deleting has its own count.
+#[tokio::test]
+async fn drafts_and_updates_count_toward_the_daily_writes() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { writes_per_day = 2 }").await;
+    let draft = ok(
+        &c,
+        "create_draft",
+        json!({"to": bob(), "subject": "Write budget one", "body": "x"}),
+    )
+    .await;
+    let id = inbox_message(s).await;
+    ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    for (tool, args) in [
+        (
+            "create_draft",
+            json!({"to": bob(), "subject": "Write budget two", "body": "x"}),
+        ),
+        ("update_email", json!({"id": id, "flagged": false})),
+    ] {
+        let out = fails(&c, tool, args).await;
+        assert_eq!(out["reason"], "write_limit_reached", "{tool}: {out}");
+    }
+    ok(&c, "search_emails", json!({})).await;
+    ok(&c, "delete_draft", json!({"id": draft["id"]})).await;
+}
