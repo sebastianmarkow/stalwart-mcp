@@ -84,3 +84,26 @@ change is a commit with the before/after numbers in its message.
 ## Non-goals
 
 OAuth; attendees and invitations; HTML or attachments in drafts; MCP Apps.
+
+## 5. Usage log for improving the server
+
+Evaluations show behaviour on chosen tasks; the log shows real use. Owner
+decision (2026-12-20): one structured line per tool call, content-free.
+
+- Fields: `client` (key name), `tool`, `outcome` (`ok`, or the error code
+  plus the refusal `reason`), `duration_ms`, `result_bytes`, `truncated`
+  (bool), `items` (the number of entries a list or search returned, when it
+  has one), `params` (the names of the arguments given, sorted; never their
+  values), `confirmation` for send_draft (`asked`, `confirmed`, `declined`,
+  `not_available`).
+- Never logged: argument values, ids of mail, addresses, subjects, bodies,
+  summaries, keys, passwords, requestState.
+- Output: the existing text format by default; `log_format = "json"` in the
+  config switches every log line to JSON (one object per line), for `jq`.
+- The server is stateless and no conversation id reaches it, so call
+  sequences can only be read per key and by time; this is stated, not
+  worked around.
+- Tests: the line carries every field for a successful call, a refusal with
+  its reason and an invalid argument; a call whose arguments hold marker
+  values (an address, a subject, a body) leaves none of them in the
+  captured log, in both formats.
