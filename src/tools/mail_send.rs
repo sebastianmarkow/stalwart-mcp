@@ -203,7 +203,8 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     let boxes = Mailboxes::of(ctx).await?;
 
     // The whole message, as get_email reads it for the reviewer.
-    let email = &fetch_email(ctx, id).await?;
+    let fetched = fetch_email(ctx, id).await?;
+    let email = &fetched.email;
     if !boxes.is_draft(email) {
         return Err(refused(
             "not_a_draft",
@@ -269,10 +270,10 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     // What goes out is what could be reviewed: everything get_email
     // shows of this draft at its largest, nothing cut.
     let reviewable = {
-        let (email, boxes) = (email.clone(), boxes.clone());
+        let (fetched, boxes) = (fetched.clone(), boxes.clone());
         off_the_runtime(move || {
-            let shown = email_result(&email, MAX_BODY_CHARS as usize, &boxes);
-            shown_in_full(&email, &shown)
+            let shown = email_result(&fetched, MAX_BODY_CHARS as usize, &boxes);
+            shown_in_full(&fetched.email, &shown)
         })
         .await?
     };

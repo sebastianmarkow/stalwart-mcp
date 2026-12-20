@@ -474,8 +474,9 @@ fn preview_of(e: &Value, max_chars: usize) -> String {
 /// One entry of a search result from an `Email/get` object. An entry that
 /// would take more than `SEARCH_ENTRY_CHARS` (forged headers) is shown in
 /// a short form, so a page never comes back empty for one oversized match.
-fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
-    if is_placeholder(e) {
+fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
+    let e = &m.email;
+    if m.read == Read::IdOnly {
         return json!({"id": e["id"], "too_large": true});
     }
     let entry = |addresses_max, strings, subject, preview, mailboxes| {
@@ -496,7 +497,7 @@ fn search_entry(e: &Value, boxes: &Mailboxes) -> Value {
         if boxes.in_junk(e) {
             entry["in_junk"] = json!(true);
         }
-        if too_large(e) {
+        if m.read == Read::TextUnread {
             entry["too_large"] = json!(true);
         }
         entry
@@ -585,11 +586,11 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
     if drafts_only_key {
         // The search and the reading are two requests: what was a draft
         // when found may have been sent since, and is then no draft to show.
-        fetched.retain(|e| boxes.is_draft(e));
+        fetched.retain(|m| boxes.is_draft(&m.email));
     }
     add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
     let emails: Vec<Value> =
-        off_the_runtime(move || fetched.iter().map(|e| search_entry(e, &boxes)).collect()).await?;
+        off_the_runtime(move || fetched.iter().map(|m| search_entry(m, &boxes)).collect()).await?;
     let total = responses[0]["total"].as_u64().ok_or(ToolError::Upstream)?;
     let (emails, cut) = fit(emails, limit as usize);
     let truncated = cut || u64::from(offset) + (emails.len() as u64) < total;
@@ -674,19 +675,23 @@ const _: () =
 /// more is shown without its text and marked `too_large`.
 const PART_LIMIT: usize = 1000;
 
-/// Marks an `Email/get` object, in here only, as one whose text (or all of
-/// it, see `is_placeholder`) could not be read for its size.
-const TOO_LARGE: &str = "tooLarge";
-
-/// Whether the message's text could not be read for its size.
-pub(super) fn too_large(e: &Value) -> bool {
-    e[TOO_LARGE] == true
+/// How much of a fetched message could be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Read {
+    /// Its headers and its text.
+    Whole,
+    /// Its headers; the text was too large to read.
+    TextUnread,
+    /// Nothing but its id: even the headers were too large to read.
+    IdOnly,
 }
 
-/// Whether nothing but the id is known of the message: even its headers
-/// made Stalwart's answer larger than this server reads.
-fn is_placeholder(e: &Value) -> bool {
-    too_large(e) && e["threadId"].is_null()
+/// A message as fetched: the `Email/get` object and how much of it that
+/// is. Both kinds of unread message are shown with `too_large: true`.
+#[derive(Clone, Debug)]
+pub(super) struct Fetched {
+    pub(super) email: Value,
+    pub(super) read: Read,
 }
 
 fn id_strings(ids: &[Value]) -> Vec<String> {
@@ -735,19 +740,28 @@ async fn email_get(
 
 /// The messages `ids` with `properties`, without body values, in the order
 /// of `ids`. A message whose headers alone are too large to read comes
-/// back as a placeholder.
+/// back as its id only.
 async fn structures(
     jmap: &Jmap,
     ids: &[String],
     properties: &[&str],
     body_properties: &[&str],
-) -> Result<Vec<Value>, ToolError> {
+) -> Result<Vec<Fetched>, ToolError> {
     let args = json!({"properties": properties, "bodyProperties": body_properties});
     let mut found = email_get(jmap, ids, &args).await?;
     Ok(ids
         .iter()
         .filter_map(|id| Some((id, found.remove(id)?)))
-        .map(|(id, e)| e.unwrap_or_else(|| json!({"id": id, TOO_LARGE: true})))
+        .map(|(id, email)| match email {
+            Some(email) => Fetched {
+                email,
+                read: Read::Whole,
+            },
+            None => Fetched {
+                email: json!({"id": id}),
+                read: Read::IdOnly,
+            },
+        })
         .collect())
 }
 
@@ -774,16 +788,16 @@ fn bytes_per_value(values: usize, wanted: u32) -> u32 {
 /// that all of them stay within `VALUE_BUDGET_BYTES`. A message with more
 /// than `PART_LIMIT` text parts, or whose text is too large to read even
 /// so, gets none and is marked too large.
-async fn add_values(jmap: &Jmap, emails: &mut [Value], wanted: u32) -> Result<(), ToolError> {
+async fn add_values(jmap: &Jmap, fetched: &mut [Fetched], wanted: u32) -> Result<(), ToolError> {
     let mut ids = Vec::new();
     let mut values = 0;
-    for e in emails.iter_mut().filter(|e| !is_placeholder(e)) {
-        let parts = value_parts(e);
+    for m in fetched.iter_mut().filter(|m| m.read == Read::Whole) {
+        let parts = value_parts(&m.email);
         if parts > PART_LIMIT {
-            e[TOO_LARGE] = json!(true);
+            m.read = Read::TextUnread;
         } else if parts > 0 {
             values += parts;
-            ids.extend(e["id"].as_str().map(str::to_string));
+            ids.extend(m.email["id"].as_str().map(str::to_string));
         }
     }
     let args = json!({
@@ -793,10 +807,10 @@ async fn add_values(jmap: &Jmap, emails: &mut [Value], wanted: u32) -> Result<()
         "maxBodyValueBytes": bytes_per_value(values, wanted)
     });
     let mut found = email_get(jmap, &ids, &args).await?;
-    for e in emails {
-        match e["id"].as_str().and_then(|id| found.remove(id)) {
-            Some(Some(read)) => e["bodyValues"] = read["bodyValues"].clone(),
-            Some(None) => e[TOO_LARGE] = json!(true),
+    for m in fetched {
+        match m.email["id"].as_str().and_then(|id| found.remove(id)) {
+            Some(Some(read)) => m.email["bodyValues"] = read["bodyValues"].clone(),
+            Some(None) => m.read = Read::TextUnread,
             None => {}
         }
     }
@@ -804,7 +818,7 @@ async fn add_values(jmap: &Jmap, emails: &mut [Value], wanted: u32) -> Result<()
 }
 
 /// Whole messages by id, with body values of at most `wanted` bytes each.
-async fn messages(jmap: &Jmap, ids: &[String], wanted: u32) -> Result<Vec<Value>, ToolError> {
+async fn messages(jmap: &Jmap, ids: &[String], wanted: u32) -> Result<Vec<Fetched>, ToolError> {
     let mut emails = structures(
         jmap,
         ids,
@@ -1031,13 +1045,14 @@ fn email_headers(
 /// `level`. The body, cut to `max_body_chars` characters, then gets the
 /// room that is left, so oversized headers cannot empty it.
 fn email_within(
-    e: &Value,
+    m: &Fetched,
     max_body_chars: usize,
     budget: usize,
     level: usize,
     boxes: &Mailboxes,
 ) -> Value {
-    if is_placeholder(e) {
+    let e = &m.email;
+    if m.read == Read::IdOnly {
         return json!({
             "id": e["id"],
             "too_large": true,
@@ -1080,7 +1095,7 @@ fn email_within(
     if boxes.in_junk(e) {
         out.insert("in_junk".into(), json!(true));
     }
-    if too_large(e) {
+    if m.read == Read::TextUnread {
         // Its text was not read: nothing of it is shown, and it says so.
         out.insert("too_large".into(), json!(true));
         body.truncated = true;
@@ -1102,9 +1117,9 @@ fn email_within(
 pub(super) const ALWAYS_SHOWN_BODY_CHARS: usize =
     ((RESULT_BUDGET_CHARS - BUDGET_RESERVE) / 10 * 7 - 100) / 2;
 
-fn email_within_budget(e: &Value, max_body_chars: usize, boxes: &Mailboxes) -> Value {
+fn email_within_budget(m: &Fetched, max_body_chars: usize, boxes: &Mailboxes) -> Value {
     email_within(
-        e,
+        m,
         max_body_chars,
         RESULT_BUDGET_CHARS - BUDGET_RESERVE,
         0,
@@ -1125,8 +1140,8 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
     })
 }
 
-/// The whole message `id` as `Email/get` returns it.
-pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Value, ToolError> {
+/// The message `id` as `Email/get` returns it, as far as it can be read.
+pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Fetched, ToolError> {
     let jmap = ctx.jmap().await?;
     messages(jmap, &[id.to_string()], MAX_BODY_VALUE_BYTES)
         .await?
@@ -1137,7 +1152,7 @@ pub(super) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Value, ToolError>
 
 /// A fetched message as get_email returns it.
 pub(super) fn email_result(
-    email: &Value,
+    email: &Fetched,
     max_body_chars: usize,
     boxes: &Mailboxes,
 ) -> serde_json::Map<String, Value> {
@@ -1155,7 +1170,7 @@ pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Valu
     let max_body_chars = body_limit(args.max_body_chars)?;
     let email = fetch_email(ctx, id).await?;
     let boxes = Mailboxes::of(ctx).await?;
-    if level == MailAccess::Send && !boxes.is_draft(&email) {
+    if level == MailAccess::Send && !boxes.is_draft(&email.email) {
         return Err(ToolError::refused(
             "not_a_draft",
             "this key reads drafts only; this message is none",
@@ -1182,17 +1197,22 @@ fn newest_ids(email_ids: &[Value]) -> &[Value] {
 /// `total` messages: oldest first, bodies cut, each message within its own
 /// budget (so no single one can take the whole result); when they do not
 /// fit the result budget together, the oldest are left out.
-fn thread_json(id: &str, total: usize, fetched: &[Value], boxes: &Mailboxes) -> Value {
-    let mut newest_first: Vec<&Value> = fetched.iter().collect();
+fn thread_json(id: &str, total: usize, fetched: &[Fetched], boxes: &Mailboxes) -> Value {
+    let mut newest_first: Vec<&Fetched> = fetched.iter().collect();
     newest_first.sort_by(|a, b| {
-        let received = |e: &Value| e["receivedAt"].as_str().unwrap_or_default().to_string();
+        let received = |m: &Fetched| {
+            m.email["receivedAt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
         received(b).cmp(&received(a))
     });
     let rendered: Vec<Value> = newest_first
         .into_iter()
-        .map(|e| {
+        .map(|m| {
             email_within(
-                e,
+                m,
                 THREAD_BODY_CHARS,
                 THREAD_MESSAGE_CHARS,
                 THREAD_LEVEL,
@@ -1228,7 +1248,7 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     // message's thread, under the id asked for). Only a thread_id is one.
     if fetched
         .iter()
-        .any(|e| !is_placeholder(e) && e["threadId"] != id)
+        .any(|m| m.read != Read::IdOnly && m.email["threadId"] != id)
     {
         return Err(ToolError::NotFound);
     }
@@ -1252,16 +1272,25 @@ mod tests {
         super::email_filter(args, tz, &[])
     }
 
+    /// An `Email/get` object as a message that was read whole.
+    fn whole(e: &Value) -> Fetched {
+        Fetched {
+            email: e.clone(),
+            read: Read::Whole,
+        }
+    }
+
     fn search_entry(e: &Value) -> Value {
-        super::search_entry(e, &Mailboxes::default())
+        super::search_entry(&whole(e), &Mailboxes::default())
     }
 
     fn email_within_budget(e: &Value, max_body_chars: usize) -> Value {
-        super::email_within_budget(e, max_body_chars, &Mailboxes::default())
+        super::email_within_budget(&whole(e), max_body_chars, &Mailboxes::default())
     }
 
     fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
-        super::thread_json(id, total, fetched, &Mailboxes::default())
+        let fetched: Vec<Fetched> = fetched.iter().map(whole).collect();
+        super::thread_json(id, total, &fetched, &Mailboxes::default())
     }
 
     /// Sec2 9: an account with very many mailboxes (shared folders, filter
@@ -1372,7 +1401,7 @@ mod tests {
             ("j".to_string(), Some("junk".to_string())),
             ("u".to_string(), None),
         ]);
-        let render = |e: &Value| email_within(e, 10, usize::MAX, 0, &boxes);
+        let render = |e: &Value| email_within(&whole(e), 10, usize::MAX, 0, &boxes);
         let mut e = jmap_email("x");
         assert_eq!(
             render(&e)["provenance"],
@@ -1398,19 +1427,26 @@ mod tests {
         ]);
         assert_eq!(boxes.junk_ids(), ["j"]);
         let mut e = jmap_email("x");
-        assert!(super::search_entry(&e, &boxes).get("in_junk").is_none());
         assert!(
-            email_within(&e, 10, usize::MAX, 0, &boxes)
+            super::search_entry(&whole(&e), &boxes)
+                .get("in_junk")
+                .is_none()
+        );
+        assert!(
+            email_within(&whole(&e), 10, usize::MAX, 0, &boxes)
                 .get("in_junk")
                 .is_none()
         );
         e["mailboxIds"] = json!({"u": true, "j": true});
-        assert_eq!(super::search_entry(&e, &boxes)["in_junk"], true);
-        assert_eq!(email_within(&e, 10, usize::MAX, 0, &boxes)["in_junk"], true);
+        assert_eq!(super::search_entry(&whole(&e), &boxes)["in_junk"], true);
+        assert_eq!(
+            email_within(&whole(&e), 10, usize::MAX, 0, &boxes)["in_junk"],
+            true
+        );
         // Also in the short form of an oversized entry.
         let mut big = with_worst_case_headers(e);
         big["mailboxIds"]["j"] = json!(true);
-        assert_eq!(super::search_entry(&big, &boxes)["in_junk"], true);
+        assert_eq!(super::search_entry(&whole(&big), &boxes)["in_junk"], true);
     }
 
     #[test]
@@ -1478,7 +1514,13 @@ mod tests {
 
     /// A message rendered without a budget to hold.
     fn email_json(e: &Value, max_body_chars: usize) -> Value {
-        email_within(e, max_body_chars, usize::MAX, 0, &Mailboxes::default())
+        email_within(
+            &whole(e),
+            max_body_chars,
+            usize::MAX,
+            0,
+            &Mailboxes::default(),
+        )
     }
 
     /// An `Email/get` object as Stalwart returns it for `get_email`.
@@ -1929,25 +1971,32 @@ mod tests {
 
     #[test]
     fn messages_that_could_not_be_read_are_marked() {
+        let boxes = Mailboxes::default();
         // Nothing but the id is known.
-        let placeholder = json!({"id": "big", TOO_LARGE: true});
+        let id_only = Fetched {
+            email: json!({"id": "big"}),
+            read: Read::IdOnly,
+        };
         assert_eq!(
-            search_entry(&placeholder),
+            super::search_entry(&id_only, &boxes),
             json!({"id": "big", "too_large": true})
         );
-        let shown = email_within_budget(&placeholder, 100);
+        let shown = super::email_within_budget(&id_only, 100, &boxes);
         assert_eq!(shown["id"], "big");
         assert_eq!(shown["too_large"], true);
         assert_eq!(shown["body_truncated"], true);
         // The headers are known, the text was not read.
         let mut e = jmap_email("x");
-        e[TOO_LARGE] = json!(true);
         e["bodyValues"] = json!({});
-        let entry = search_entry(&e);
+        let text_unread = Fetched {
+            email: e,
+            read: Read::TextUnread,
+        };
+        let entry = super::search_entry(&text_unread, &boxes);
         assert_eq!(entry["too_large"], true);
         assert_eq!(entry["subject"], "Hello");
         assert_eq!(entry["preview"], "");
-        let shown = email_within_budget(&e, 100);
+        let shown = super::email_within_budget(&text_unread, 100, &boxes);
         assert_eq!(shown["too_large"], true);
         assert_eq!(shown["body"], "");
         assert_eq!(shown["body_truncated"], true);
