@@ -18,6 +18,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin stalwart-mcp
 COPY --from=build /src/target/release/stalwart-mcp /usr/local/bin/stalwart-mcp
+COPY LICENSE LICENSE-UNICODE /usr/share/doc/stalwart-mcp/
 USER 10001
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/stalwart-mcp"]
