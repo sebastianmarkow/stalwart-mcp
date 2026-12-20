@@ -288,21 +288,22 @@ without `Email/import` or `Email/set`.
   [R]. So the tools read in two steps:
   1. the messages without body values (`bodyProperties`: `partId`, `type`,
      `name`, `size`), which says how many text parts each has;
-  2. the values, with `maxBodyValueBytes` scaled so that all requests of one
-     call ask for at most 4 MiB (24 MiB at six bytes each): half for the
-     ordinary messages together, half for up to four messages with more
-     than 20 text parts, each asked for by itself.
-  A message with more than 1,000 text parts, or a fifth one of many parts,
-  is shown without text and with `too_large: true`. Should an answer still
-  be too large (headers alone can be: very many parts, recipients or
-  attachments), the messages are asked for in smaller groups, and one that
-  is too large by itself becomes an entry of its id and `too_large: true`
+  2. the values, in one request, with `maxBodyValueBytes` set so that all
+     values together are at most 4 MiB (24 MiB at six bytes each): 4 MiB
+     divided by the number of values, and never more than the tool wants.
+  A message with more than 1,000 text parts is shown without text and with
+  `too_large: true`. Should an answer still be too large (headers alone can
+  be: very many parts, recipients or attachments), each message is asked
+  for alone, and one that is too large by itself is marked `too_large:
+  true`, at worst as an entry of nothing but its id
   [T, against a stand-in]. The same holds for drafts; `send_draft` refuses a
   draft whose text was not read whole (`too_large_to_review`) [T].
 - Converting a message to text runs on a thread for blocking work, not on
-  a runtime thread, and one call converts at most the 4 MiB above, whatever
-  Stalwart returns [T]. In a debug build 4 MiB of markup take about half a
-  second [O].
+  a runtime thread, and one call converts at most the 4 MiB it asked for
+  [T]. The share is equal for every value of the call: a message of many
+  parts on a page or in a thread shortens what is read of the others (their
+  text is cut earlier, and marked as cut); `get_email` reads each in full.
+  In a debug build 4 MiB of markup take about half a second [O].
 - Encoded-word headers (subject, display names) arrive decoded [T].
 - Attachments are listed in `attachments` with `name`, `type`, `size` and a
   `blobId`; stalwart-mcp passes on the first three [T].
