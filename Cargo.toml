@@ -3,8 +3,9 @@ name = "stalwart-mcp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "MCP server for calendars and tasks on a Stalwart server"
+description = "MCP server for calendars, tasks and mail on a Stalwart server"
 license = "MIT"
+repository = "https://github.com/sebastianmarkow/stalwart-mcp"
 publish = false
 
 [dependencies]
