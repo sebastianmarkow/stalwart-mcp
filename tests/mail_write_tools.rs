@@ -138,7 +138,7 @@ async fn keys_below_write_neither_list_nor_call_the_write_tools() {
         ] {
             assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
             let out = fails(&c, tool, args).await;
-            assert_eq!(out["error"], "mail_not_enabled", "{tool}");
+            assert_eq!(out["error"], "not_permitted", "{tool}");
         }
     }
 }
@@ -187,7 +187,7 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
     );
     assert_eq!(out["body"], "First line\nsecond line with a\ttab and Grüße");
     assert_eq!(out["mailbox_ids"], json!([mail.drafts]));
-    assert_eq!(out["provenance"]["mailbox_role"], "drafts");
+    assert_eq!(out["mailbox_role"], "drafts");
     assert_eq!(out["unread"], false);
     // And in Stalwart: the drafts mailbox only, `$draft` and `$seen`.
     let id = out["id"].as_str().expect("id");
@@ -249,7 +249,6 @@ async fn reply_gets_reply_headers_and_subject() {
     )
     .await;
     assert_eq!(out["subject"], "Re: Airship schedule", "not Re: Re:");
-    assert_eq!(out["in_reply_to"], json!(["reply-2@example.net"]));
     let stored = s
         .email(out["id"].as_str().unwrap(), &["references", "inReplyTo"])
         .await;
@@ -273,7 +272,8 @@ async fn reply_gets_reply_headers_and_subject() {
     )
     .await;
     assert_eq!(first["subject"], "Re: Airship schedule");
-    assert_eq!(first["in_reply_to"], json!(["plain-1@example.net"]));
+    let stored = s.email(first["id"].as_str().unwrap(), &["inReplyTo"]).await;
+    assert_eq!(stored["inReplyTo"], json!(["plain-1@example.net"]));
     let own = ok(
         &c,
         "create_draft",
@@ -299,7 +299,7 @@ async fn reply_to_an_unknown_message_is_an_error_and_creates_nothing() {
     );
     assert_eq!(
         fails(&c, "create_draft", args("../x")).await["error"],
-        "invalid_id"
+        "invalid_argument"
     );
     assert!(
         drafts_with_subject(s, mail, "Reply to nothing")
@@ -318,18 +318,24 @@ async fn identical_requests_create_two_drafts_with_message_ids_of_their_own() {
     let first = ok(&c, "create_draft", args.clone()).await;
     let again = ok(&c, "create_draft", args).await;
     assert_ne!(again["id"], first["id"]);
-    assert_ne!(again["message_id"], first["message_id"]);
     assert_eq!(
         drafts_with_subject(s, mail, "Twice the same").await.len(),
         2
     );
+    let mut message_ids = Vec::new();
     for draft in [&first, &again] {
-        let message_id = draft["message_id"][0].as_str().expect("message_id");
+        let stored = s.email(draft["id"].as_str().unwrap(), &["messageId"]).await;
+        let message_id = stored["messageId"][0]
+            .as_str()
+            .expect("messageId")
+            .to_string();
+        message_ids.push(message_id.clone());
         let (local, domain) = message_id.split_once('@').expect("an @");
         assert_eq!(domain, "example.com");
         assert_eq!(local.len(), 32, "{message_id}");
         assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{message_id}");
     }
+    assert_ne!(message_ids[0], message_ids[1]);
 }
 
 #[tokio::test]
@@ -479,11 +485,7 @@ async fn fifty_recipients_of_the_largest_size_are_shown_in_full() {
     let out = ok(&c, "create_draft", args).await;
     let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
     for shown in [&out, &read] {
-        assert_eq!(
-            shown["recipient_totals"],
-            json!({"to": 17, "cc": 17, "bcc": 16})
-        );
-        assert_eq!(shown["recipients_truncated"], false);
+        assert!(shown.get("recipients_truncated").is_none(), "{shown}");
         for (field, n) in [("to", 17), ("cc", 17), ("bcc", 16)] {
             let entries = shown[field].as_array().expect("list");
             assert_eq!(entries.len(), n, "{field}");
@@ -549,7 +551,7 @@ async fn largest_draft_is_readable_in_full() {
     );
     assert_eq!(read["body_truncated"], false);
     assert_eq!(read["body"], json!(body), "to the last character");
-    assert_eq!(read["recipients_truncated"], false);
+    assert!(read.get("recipients_truncated").is_none());
     assert_eq!(read["to"].as_array().map(Vec::len), Some(17));
 }
 
@@ -570,10 +572,6 @@ async fn cut_recipient_lists_say_so() {
         .id;
     let out = ok(&c, "get_email", json!({"id": id})).await;
     assert_eq!(out["to"].as_array().map(Vec::len), Some(50));
-    assert_eq!(
-        out["recipient_totals"],
-        json!({"to": 60, "cc": 1, "bcc": 0})
-    );
     assert_eq!(out["recipients_truncated"], true);
 }
 
@@ -599,7 +597,7 @@ async fn delete_draft_destroys_a_draft() {
     );
     assert_eq!(
         fails(&c, "delete_draft", json!({"id": "../x"})).await["error"],
-        "invalid_id"
+        "invalid_argument"
     );
 }
 
@@ -648,7 +646,7 @@ async fn delete_draft_counts_toward_the_daily_deletions() {
     ok(&c, "delete_draft", json!({"id": ids[0]})).await;
     assert_eq!(
         refused(&c, "delete_draft", json!({"id": ids[1]})).await,
-        "delete_limit_reached"
+        "limit_reached"
     );
 }
 
@@ -766,7 +764,7 @@ async fn unknown_and_malformed_ids_change_nothing() {
     );
     assert_eq!(
         code(json!({"id": id, "move_to_mailbox_id": "../x", "flagged": true})).await,
-        "invalid_id"
+        "invalid_argument"
     );
     assert_eq!(
         code(json!({"id": "zzzzzzzzzz", "flagged": true})).await,
@@ -774,7 +772,7 @@ async fn unknown_and_malformed_ids_change_nothing() {
     );
     assert_eq!(
         code(json!({"id": "a/b", "flagged": true})).await,
-        "invalid_id"
+        "invalid_argument"
     );
     let stored = s.email(&id, &["keywords", "mailboxIds"]).await;
     assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
@@ -920,7 +918,7 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
             json!({"id": second, "move_to_trash": true})
         )
         .await,
-        "delete_limit_reached"
+        "limit_reached"
     );
     let stored = s.email(&second, &["mailboxIds"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
@@ -935,7 +933,7 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
     .await;
     assert_eq!(
         refused(&c, "delete_draft", json!({"id": draft["id"]})).await,
-        "delete_limit_reached"
+        "limit_reached"
     );
 }
 
@@ -969,7 +967,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
                 json!({"id": ids[2], "move_to_mailbox_id": destination})
             )
             .await,
-            "delete_limit_reached"
+            "limit_reached"
         );
     }
     assert_eq!(
@@ -979,7 +977,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
             json!({"id": ids[2], "move_to_trash": true})
         )
         .await,
-        "delete_limit_reached"
+        "limit_reached"
     );
     let stored = s.email(&ids[2], &["mailboxIds"]).await;
     assert_eq!(
@@ -1063,7 +1061,7 @@ async fn drafts_and_updates_count_toward_the_daily_writes() {
         ("update_email", json!({"id": id, "flagged": false})),
     ] {
         let out = fails(&c, tool, args).await;
-        assert_eq!(out["reason"], "write_limit_reached", "{tool}: {out}");
+        assert_eq!(out["reason"], "limit_reached", "{tool}: {out}");
     }
     ok(&c, "search_emails", json!({})).await;
     ok(&c, "delete_draft", json!({"id": draft["id"]})).await;

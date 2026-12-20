@@ -53,7 +53,7 @@ async fn tasks_key_lists_no_event_tools() {
     let c = client(&s, &s.tasks_key).await;
     assert_eq!(tool_names(&c).await, sorted(&[&TASK_TOOLS, &SHARED_TOOLS]));
     for tool in EVENT_TOOLS {
-        assert_eq!(error_of(&c, tool).await, "calendar_not_enabled", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
 }
 
@@ -63,7 +63,7 @@ async fn calendar_key_lists_no_task_tools() {
     let c = client(&s, &s.calendar_key).await;
     assert_eq!(tool_names(&c).await, sorted(&[&EVENT_TOOLS, &SHARED_TOOLS]));
     for tool in TASK_TOOLS {
-        assert_eq!(error_of(&c, tool).await, "tasks_not_enabled", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
 }
 
@@ -73,14 +73,14 @@ async fn mail_only_key_lists_no_calendar_tools() {
     let c = client(&s, &s.mail_only_key).await;
     assert_eq!(tool_names(&c).await, sorted(&[&MAIL_READ_TOOLS]));
     for tool in EVENT_TOOLS {
-        assert_eq!(error_of(&c, tool).await, "calendar_not_enabled", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
     for tool in TASK_TOOLS {
-        assert_eq!(error_of(&c, tool).await, "tasks_not_enabled", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
     // The tools of both sides: a key with neither has no calendar.
     for tool in SHARED_TOOLS {
-        assert_eq!(error_of(&c, tool).await, "calendar_not_enabled", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
     let (_, out) = call(&c, "list_events", valid_args("list_events")).await;
     assert_eq!(out["message"], "this key has no access to the calendar");
@@ -106,14 +106,14 @@ async fn keys_with_both_sides() {
         "update_task",
         "delete_item",
     ] {
-        assert_eq!(error_of(&reader, tool).await, "read_only_key", "{tool}");
+        assert_eq!(error_of(&reader, tool).await, "not_permitted", "{tool}");
     }
     let mail = client(&s, &s.mail_key).await;
     assert_eq!(
         tool_names(&mail).await,
         sorted(&[&READ_TOOLS, &MAIL_READ_TOOLS])
     );
-    assert_eq!(error_of(&mail, "delete_item").await, "read_only_key");
+    assert_eq!(error_of(&mail, "delete_item").await, "not_permitted");
 }
 
 /// A side that can only be read: its write tools are hidden and refused
@@ -127,7 +127,7 @@ async fn planner_key_writes_events_and_reads_tasks() {
         sorted(&[&EVENT_TOOLS, &SHARED_TOOLS, &["list_tasks"]])
     );
     for tool in ["create_task", "update_task"] {
-        assert_eq!(error_of(&c, tool).await, "read_only_key", "{tool}");
+        assert_eq!(error_of(&c, tool).await, "not_permitted", "{tool}");
     }
 }
 
@@ -293,7 +293,7 @@ async fn tasks_key_cannot_read_an_event() {
     for args in [
         json!({"id": id}),
         json!({"id": id, "raw": true}),
-        json!({"id": id, "raw": false, "time_zone": "UTC"}),
+        json!({"id": id, "raw": false}),
     ] {
         let out = not_there(&k.tasks, "get_item", args).await;
         assert_silent(&out, "Salary talk");
@@ -385,7 +385,7 @@ async fn read_side_cannot_delete() {
     // ... and deletes events, but no task.
     for etag in [etag.as_str(), "\"guess\""] {
         let out = refused(&k.planner, "delete_item", json!({"id": id, "etag": etag})).await;
-        assert_eq!(out["error"], "read_only_key", "{out}");
+        assert_eq!(out["error"], "not_permitted", "{out}");
         assert_silent(&out, "Water the plants");
     }
     assert_eq!(current(&k, &id).await["etag"], etag, "untouched");
@@ -453,7 +453,7 @@ async fn refused_delete_gives_the_count_back() {
         json!({"id": event_id, "etag": event_etag}),
     )
     .await;
-    assert_eq!(out["reason"], "delete_limit_reached", "{out}");
+    assert_eq!(out["reason"], "limit_reached", "{out}");
     assert_eq!(current(&k, &event_id).await["summary"], "Not yours");
 }
 
@@ -646,7 +646,7 @@ async fn an_item_of_neither_side_needs_both() {
     }
     // The planner has both sides, but tasks only to read.
     let out = refused(&k.planner, "delete_item", json!({"id": id, "etag": etag})).await;
-    assert_eq!(out["error"], "read_only_key", "{out}");
+    assert_eq!(out["error"], "not_permitted", "{out}");
     let (status, _, _) = s.raw(Creds::Account, "GET", &path, None, &[]).await;
     assert_eq!(status, 200, "still there");
     // As before the levels: not an item to read, but the full key deletes it.

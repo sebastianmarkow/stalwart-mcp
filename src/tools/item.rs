@@ -15,9 +15,6 @@ struct Args {
     /// Also return the iCalendar text as stored.
     #[serde(default)]
     raw: bool,
-    /// IANA time zone for all-day and floating times. Defaults to the
-    /// server's default time zone.
-    time_zone: Option<String>,
 }
 
 pub fn spec() -> ToolSpec {
@@ -35,15 +32,10 @@ pub fn spec() -> ToolSpec {
 /// Characters of a description returned by get_item.
 const ITEM_DESCRIPTION_CHARS: usize = 20_000;
 
-/// The stored iCalendar text, or a warning when it would not fit in a tool
-/// result (large inline attachments).
-pub(crate) fn raw_field(text: String) -> (Option<String>, Option<String>) {
-    if text.len() > super::RESULT_BUDGET_BYTES {
-        let warning = format!("raw iCalendar is {} bytes, too large to return", text.len());
-        (None, Some(warning))
-    } else {
-        (Some(text), None)
-    }
+/// The stored iCalendar text, unless it would not fit in a tool result
+/// (large inline attachments).
+fn raw_field(text: &str) -> Option<&str> {
+    (text.len() <= super::RESULT_BUDGET_BYTES).then_some(text)
 }
 
 /// The fields of a JSON object, in the order they were written.
@@ -75,19 +67,19 @@ fn person(entry: &calcard::icalendar::ICalendarEntry, with_status: bool) -> Valu
 
 pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    item_json(ctx, caller, &args.id, args.raw, tz).await
+    item_json(ctx, caller, &args.id, args.raw).await
 }
 
 /// One item as `get_item` returns it, if `caller` may read what is stored
 /// under the id: an event needs the calendar level, a task the tasks level.
+/// All-day and floating times are read in the server's default zone.
 pub async fn item_json(
     ctx: &Ctx,
     caller: Caller<'_>,
     id: &str,
     raw: bool,
-    tz: chrono_tz::Tz,
 ) -> Result<Value, ToolError> {
+    let tz = ctx.cfg.default_timezone;
     let dav = ctx.dav().await?;
     let href = ids::decode(dav.home(), id)?;
     let Some((collection_href, _)) = href.rsplit_once('/').filter(|(_, name)| !name.is_empty())
@@ -174,7 +166,6 @@ pub async fn item_json(
         "id": id,
         "collection_id": collection_id,
         "etag": item.etag,
-        "uid": uid,
         "summary": ical::text(comp, ICalendarProperty::Summary),
         "description": ical::text(comp, ICalendarProperty::Description)
             .map(|d| crate::text::cut(&d, ITEM_DESCRIPTION_CHARS)),
@@ -186,13 +177,15 @@ pub async fn item_json(
             "due": fmt(comp, ICalendarProperty::Due),
             "completed": fmt(comp, ICalendarProperty::Completed),
             "priority": ical::integer(comp, ICalendarProperty::Priority).filter(|p| *p != 0),
-            "percent_complete": ical::integer(comp, ICalendarProperty::PercentComplete),
         })
     } else {
-        json!({
-            "end": fmt(comp, ICalendarProperty::Dtend),
-            "duration": line(ICalendarProperty::Duration),
-        })
+        // An event stored with a length has its end worked out.
+        let end = fmt(comp, ICalendarProperty::Dtend).or_else(|| {
+            let (start, anchor) = ical::prop_time(&cal, comp, ICalendarProperty::Dtstart, tz)?;
+            let end = start.checked_add_signed(ical::duration(comp)?)?;
+            Some(ical::format_time(&end, &anchor))
+        });
+        json!({"end": end})
     }));
     out.extend(fields(json!({
         "all_day": start_anchor == Some(ical::Anchor::AllDay),
@@ -211,11 +204,10 @@ pub async fn item_json(
             .collect::<Vec<_>>(),
     })));
     if raw {
-        let (raw, warning) = raw_field(item.ical.clone());
+        // Text too large to return is left out, and the result says so.
+        let raw = raw_field(&item.ical);
         out.insert("raw".into(), json!(raw));
-        if let Some(w) = warning {
-            out.insert("warnings".into(), json!([w]));
-        }
+        out.insert("truncated".into(), json!(raw.is_none()));
     }
     Ok(Value::Object(out))
 }
@@ -225,12 +217,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oversized_raw_is_withheld_with_a_warning() {
-        let (raw, warning) = raw_field("x".repeat(super::super::RESULT_BUDGET_BYTES + 1));
-        assert!(raw.is_none());
-        assert!(warning.is_some_and(|w| w.contains("too large")));
-        let (raw, warning) = raw_field("BEGIN:VCALENDAR".into());
-        assert_eq!(raw.as_deref(), Some("BEGIN:VCALENDAR"));
-        assert!(warning.is_none());
+    fn oversized_raw_is_withheld() {
+        let large = "x".repeat(super::super::RESULT_BUDGET_BYTES + 1);
+        assert_eq!(raw_field(&large), None);
+        assert_eq!(raw_field("BEGIN:VCALENDAR"), Some("BEGIN:VCALENDAR"));
     }
 }

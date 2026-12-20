@@ -261,15 +261,7 @@ pub fn event_occurrences_capped<'a>(
         };
         let end = prop_time(ical, comp, ICalendarProperty::Dtend, tz)
             .map(|(t, _)| t)
-            .or_else(|| {
-                comp.property(&ICalendarProperty::Duration)
-                    .and_then(|e| e.values.first())
-                    .and_then(|v| match v {
-                        ICalendarValue::Duration(d) => d.to_time_delta(),
-                        _ => None,
-                    })
-                    .and_then(|d| start.checked_add_signed(d))
-            })
+            .or_else(|| start.checked_add_signed(duration(comp)?))
             .or(if anchor == Anchor::AllDay {
                 start.checked_add_signed(chrono::TimeDelta::days(1))
             } else {
@@ -281,6 +273,19 @@ pub fn event_occurrences_capped<'a>(
         push(comp, start, end, anchor);
     }
     (out, incomplete)
+}
+
+/// The length an event is stored with (`DURATION`), if it has one in
+/// place of an end.
+pub fn duration(comp: &ICalendarComponent) -> Option<chrono::TimeDelta> {
+    match comp
+        .property(&ICalendarProperty::Duration)?
+        .values
+        .first()?
+    {
+        ICalendarValue::Duration(d) => d.to_time_delta(),
+        _ => None,
+    }
 }
 
 fn recurrence_id(

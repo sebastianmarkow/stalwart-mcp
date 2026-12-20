@@ -56,10 +56,9 @@ pub fn specs() -> Vec<ToolSpec> {
             "search_emails",
             "Search mail",
             "Search the account's mail, newest first. All conditions must match; without any, \
-             it lists the newest mail. Junk is left out unless include_junk is true or \
-             mailbox_id names it; a message marked in_junk deserves extra distrust. When \
-             truncated is true, ask for the next page with offset. get_email reads a message, \
-             get_thread a conversation.",
+             it lists the newest mail. Junk is left out unless mailbox_id names it; a message \
+             marked in_junk deserves extra distrust. When truncated is true, ask for the next \
+             page with offset. get_email reads a message, get_thread a conversation.",
         ),
         spec::<GetEmailArgs>(
             "get_email",
@@ -109,7 +108,8 @@ pub async fn list_mailboxes(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchArgs {
-    /// Only mail in this mailbox (an id from list_mailboxes).
+    /// Only mail in this mailbox (an id from list_mailboxes). Junk is
+    /// searched only when it is named here.
     mailbox_id: Option<String>,
     /// Text to find anywhere in a message: headers, body, attachment names.
     text: Option<String>,
@@ -129,9 +129,6 @@ pub(crate) struct SearchArgs {
     unread: Option<bool>,
     /// true: only mail with attachments; false: only mail without.
     has_attachment: Option<bool>,
-    /// Also search the Junk mailbox (default false; a mailbox_id that names
-    /// Junk searches it anyway). Junk results carry in_junk: true.
-    include_junk: Option<bool>,
     /// Show only the newest matching message of each thread (default false).
     collapse_threads: Option<bool>,
     /// Maximum number of messages (default 25, at most 100).
@@ -142,8 +139,7 @@ pub(crate) struct SearchArgs {
 
 /// The JMAP filter for the given conditions, all of which must match; none
 /// when there are no conditions. Times are read in `tz` and sent as UTC.
-/// The mailboxes in `junk` are left out unless the caller names a mailbox
-/// or asks for Junk.
+/// The mailboxes in `junk` are left out unless the caller names a mailbox.
 pub(crate) fn email_filter(
     args: &SearchArgs,
     tz: chrono_tz::Tz,
@@ -190,7 +186,7 @@ pub(crate) fn email_filter(
     if let Some(has) = args.has_attachment {
         conditions.push(json!({"hasAttachment": has}));
     }
-    if args.mailbox_id.is_none() && args.include_junk != Some(true) && !junk.is_empty() {
+    if args.mailbox_id.is_none() && !junk.is_empty() {
         conditions.push(json!({"inMailboxOtherThan": junk}));
     }
     Ok((!conditions.is_empty()).then(|| json!({"operator": "AND", "conditions": conditions})))
@@ -208,11 +204,10 @@ fn page(args: &SearchArgs) -> Result<(u32, u32), ToolError> {
 }
 
 /// Limits a search to the account's drafts, for a key of the level `send`:
-/// it names the Drafts mailbox (any other, or Junk, is refused).
+/// it names the Drafts mailbox (any other is refused).
 fn drafts_only(args: &mut SearchArgs, boxes: &Mailboxes) -> Result<(), ToolError> {
     let drafts = boxes.with_role("drafts").ok_or(ToolError::Upstream)?;
-    let elsewhere = args.mailbox_id.as_deref().is_some_and(|id| id != drafts);
-    if elsewhere || args.include_junk == Some(true) {
+    if args.mailbox_id.as_deref().is_some_and(|id| id != drafts) {
         return Err(ToolError::refused(
             "drafts_only",
             "this key searches the Drafts mailbox only",
@@ -465,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn junk_is_left_out_unless_asked_for() {
+    fn junk_is_left_out_unless_it_is_named() {
         let junk = vec!["j1".to_string()];
         let other = |v: Value| super::email_filter(&args(v), TZ, &junk).unwrap();
         // By default the Junk mailbox is excluded, with or without conditions.
@@ -474,14 +469,15 @@ mod tests {
             Some(json!({"operator": "AND", "conditions": [{"inMailboxOtherThan": ["j1"]}]}))
         );
         assert_eq!(
-            other(json!({"text": "x", "include_junk": false})),
+            other(json!({"text": "x"})),
             Some(json!({"operator": "AND", "conditions": [
                 {"text": "x"},
                 {"inMailboxOtherThan": ["j1"]}
             ]}))
         );
-        // Not when asked for, and not when a mailbox is named (Junk or not).
-        assert_eq!(other(json!({"include_junk": true})), None);
+        // Not when a mailbox is named (Junk or not): that is how Junk is
+        // searched.
+        assert!(parse::<SearchArgs>(json!({"include_junk": true})).is_err());
         assert_eq!(
             other(json!({"mailbox_id": "j1"})),
             Some(json!({"operator": "AND", "conditions": [{"inMailbox": "j1"}]}))
@@ -495,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_carry_their_provenance() {
+    fn messages_say_which_mailbox_they_are_in() {
         let boxes = Mailboxes::new(vec![
             ("a".to_string(), Some("inbox".to_string())),
             ("j".to_string(), Some("junk".to_string())),
@@ -503,19 +499,16 @@ mod tests {
         ]);
         let render = |e: &Value| email_within(&whole(e), 10, usize::MAX, 0, &boxes);
         let mut e = jmap_email("x");
-        assert_eq!(
-            render(&e)["provenance"],
-            json!({"source": "email", "trusted": false, "mailbox_role": "inbox"})
-        );
+        assert_eq!(render(&e)["mailbox_role"], "inbox");
         // It comes before what the message says about itself.
         let text = render(&e).to_string();
-        assert!(text.find("\"provenance\"").unwrap() < text.find("\"subject\"").unwrap());
+        assert!(text.find("\"mailbox_role\"").unwrap() < text.find("\"subject\"").unwrap());
         // Junk wins over another mailbox; a mailbox without a role is null.
         e["mailboxIds"] = json!({"a": true, "j": true});
-        assert_eq!(render(&e)["provenance"]["mailbox_role"], "junk");
+        assert_eq!(render(&e)["mailbox_role"], "junk");
         e["mailboxIds"] = json!({"u": true});
-        assert_eq!(render(&e)["provenance"]["mailbox_role"], Value::Null);
-        assert_eq!(render(&e)["provenance"]["trusted"], false);
+        assert_eq!(render(&e)["mailbox_role"], Value::Null);
+        assert!(render(&e).get("provenance").is_none());
     }
 
     #[test]
@@ -656,22 +649,14 @@ mod tests {
         assert_eq!(
             out,
             json!({
-                "provenance": {
-                    "source": "email",
-                    "trusted": false,
-                    "mailbox_role": null
-                },
+                "mailbox_role": null,
                 "id": "e1",
                 "thread_id": "t1",
                 "mailbox_ids": ["a"],
-                "message_id": ["m1@example.net"],
-                "in_reply_to": [],
                 "from": [{"name": "Carol", "email": "carol@example.net"}],
                 "to": [{"name": null, "email": "alice@example.com"}],
                 "cc": [],
                 "bcc": [],
-                "recipient_totals": {"to": 1, "cc": 0, "bcc": 0},
-                "recipients_truncated": false,
                 "reply_to": [],
                 "subject": "Hello",
                 "sent_at": "2026-11-02T10:00:00+01:00",
@@ -731,16 +716,24 @@ mod tests {
             .collect();
         e["subject"] = json!("s".repeat(5000));
         e["to"][0]["name"] = json!("n".repeat(5000));
-        e["messageId"] = json!(vec!["m".repeat(5000); 30]);
         let out = email_json(&e, 100);
         for field in ["from", "to", "cc", "bcc", "reply_to", "attachments"] {
             assert_eq!(out[field].as_array().unwrap().len(), 50, "{field}");
         }
         assert!(out["subject"].as_str().unwrap().chars().count() <= 1001);
         assert!(out["to"][0]["name"].as_str().unwrap().chars().count() <= 257);
-        let ids = out["message_id"].as_array().unwrap();
-        assert_eq!(ids.len(), 10);
-        assert!(ids[0].as_str().unwrap().chars().count() <= 257);
+        // A cut recipient list says so; a whole one says nothing.
+        assert_eq!(out["recipients_truncated"], true);
+        let whole = email_json(&jmap_email("x"), 100);
+        assert!(whole.get("recipients_truncated").is_none());
+        // Only the recipients count: a long Reply-To list is no cut one.
+        let mut replies = jmap_email("x");
+        replies["replyTo"] = json!(many);
+        assert!(
+            email_json(&replies, 100)
+                .get("recipients_truncated")
+                .is_none()
+        );
     }
 
     fn chars(v: &Value) -> usize {
@@ -795,8 +788,6 @@ mod tests {
         }
         e["subject"] = json!(escaped(65_000));
         e["preview"] = json!(escaped(5000));
-        e["messageId"] = json!(vec![escaped(300); 30]);
-        e["inReplyTo"] = json!(vec![escaped(300); 30]);
         e["attachments"] = (0..80)
             .map(|_| json!({"name": escaped(300), "type": escaped(300), "size": 1}))
             .collect();

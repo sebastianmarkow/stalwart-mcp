@@ -407,12 +407,12 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     if !sends.take((ctx.clock)(), limit) {
         tracing::warn!(
             client = caller.name,
-            reason = "send_limit_reached",
+            reason = "limit_reached",
             count = sends.count,
             "send refused"
         );
         return Err(ToolError::refused(
-            "send_limit_reached",
+            "limit_reached",
             format!("this server sent its {limit} messages for today (mail.send_limit_per_day)"),
         ));
     }
@@ -448,7 +448,6 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     }
     let mut out = json!({
         "id": id,
-        "submission_id": submission_id,
         "recipients": recipients.addresses.len(),
         "moved_to_sent": moved_to_sent,
     });

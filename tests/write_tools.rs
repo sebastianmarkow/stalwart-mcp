@@ -141,7 +141,7 @@ async fn create_event_then_list_and_get() {
         "create_event",
         json!({
             "collection_id": work, "summary": "Design review", "start": "2027-02-01T14:00",
-            "duration_minutes": 45, "location": "Room 2", "alarms": [10]
+            "end": "2027-02-01T14:45", "location": "Room 2", "alarms": [10]
         }),
     )
     .await;
@@ -477,7 +477,8 @@ async fn update_series_time_is_guarded() {
     let (_, out) = call(
         &c,
         "update_event",
-        json!({"id": id, "etag": etag, "start": "2026-04-06T10:00", "whole_series": true}),
+        json!({"id": id, "etag": etag, "start": "2026-04-06T10:00", "end": "2026-04-06T10:30",
+            "whole_series": true}),
     )
     .await;
     assert_eq!(out["reason"], "series_has_exceptions");
@@ -488,20 +489,70 @@ async fn update_series_time_is_guarded() {
     let (_, out) = call(
         &c,
         "update_event",
-        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00"}),
+        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00", "end": "2027-04-01T11:00"}),
     )
     .await;
     assert_eq!(out["reason"], "recurring_series");
     let moved = ok(
         &c,
         "update_event",
-        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00", "whole_series": true}),
+        json!({"id": id, "etag": etag, "start": "2027-04-01T10:00", "end": "2027-04-01T11:00",
+            "whole_series": true}),
     )
     .await;
     assert_eq!(
         moved["start"], "2027-04-01T10:00:00Z",
         "read in the event's own zone (UTC)"
     );
+    assert_eq!(moved["end"], "2027-04-01T11:00:00Z");
+    // A time change names both ends, and there is no length to give.
+    for half in [
+        json!({"start": "2027-04-02T10:00"}),
+        json!({"end": "2027-04-02T12:00"}),
+        json!({"start": "2027-04-02T10:00", "duration_minutes": 30}),
+    ] {
+        let mut args = half.clone();
+        args["id"] = json!(id);
+        args["etag"] = moved["etag"].clone();
+        args["whole_series"] = json!(true);
+        let out = fails(&c, "update_event", args).await;
+        assert_eq!(out["error"], "invalid_argument", "{half}: {out}");
+    }
+}
+
+/// An event stored with a length in place of an end: get_item gives the
+/// end, worked out, and no `duration`. A time change replaces the length.
+#[tokio::test]
+async fn an_event_stored_with_a_length_has_an_end() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    let with_length =
+        ics("upd-length", "Long lunch").replace("DTEND:20270401T100000Z", "DURATION:PT90M");
+    let (id, _) = stored(s, "upd-length.ics", &with_length).await;
+    let read = ok(&c, "get_item", json!({"id": id, "raw": true})).await;
+    assert!(read["raw"].as_str().unwrap().contains("DURATION:PT90M"));
+    assert_eq!(read["truncated"], false, "the raw text is all there");
+    assert_eq!(read["start"], "2027-04-01T09:00:00Z");
+    assert_eq!(read["end"], "2027-04-01T10:30:00Z");
+    assert!(read.get("duration").is_none(), "{read}");
+    let moved = ok(
+        &c,
+        "update_event",
+        json!({"id": id, "etag": read["etag"], "start": "2027-04-01T12:00",
+            "end": "2027-04-01T12:30"}),
+    )
+    .await;
+    assert_eq!(moved["end"], "2027-04-01T12:30:00Z");
+    let (_, text, _) = s
+        .raw(
+            Creds::Account,
+            "GET",
+            &format!("{}work/upd-length.ics", s.calendar_home()),
+            None,
+            &[],
+        )
+        .await;
+    assert!(!text.contains("DURATION"), "{text}");
 }
 
 #[tokio::test]
@@ -587,7 +638,7 @@ async fn delete_collection_id_is_invalid_id() {
     let work = collection_id(&c, "Work").await;
     let (err, out) = call(&c, "delete_item", json!({"id": work, "etag": "\"1\""})).await;
     assert!(err);
-    assert_eq!(out["error"], "invalid_id");
+    assert_eq!(out["error"], "invalid_argument");
 }
 
 #[tokio::test]
@@ -800,7 +851,7 @@ async fn deletes_per_day_are_capped_per_key() {
     let eb = etag_of(&c, &b).await;
     let (err, out) = call(&c, "delete_item", json!({"id": b, "etag": eb})).await;
     assert!(err);
-    assert_eq!(out["reason"], "delete_limit_reached");
+    assert_eq!(out["reason"], "limit_reached");
     assert!(
         !call(&c, "get_item", json!({"id": b})).await.0,
         "second item survives"
@@ -842,10 +893,39 @@ async fn task_notes_are_written_read_and_cleared() {
     let cleared = ok(
         &c,
         "update_task",
-        json!({"id": t["id"], "etag": edited["etag"], "clear": ["description"]}),
+        json!({"id": t["id"], "etag": edited["etag"], "description": ""}),
     )
     .await;
     assert_eq!(cleared["description"], Value::Null);
+    // There is no other way to say it, and a null changes nothing.
+    let out = fails(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": cleared["etag"], "clear": ["description"]}),
+    )
+    .await;
+    assert_eq!(out["error"], "invalid_argument");
+    let noted = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": cleared["etag"], "description": "Again."}),
+    )
+    .await;
+    let kept = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": noted["etag"], "description": null, "priority": 2}),
+    )
+    .await;
+    assert_eq!(kept["description"], "Again.");
+    assert_eq!(kept["priority"], 2);
+    let no_priority = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": kept["etag"], "priority": 0}),
+    )
+    .await;
+    assert_eq!(no_priority["priority"], Value::Null);
 }
 
 // ---- the daily write budget -------------------------------------------------
@@ -872,7 +952,7 @@ async fn writes_per_day_are_capped_per_key_and_reads_are_not_counted() {
     let (err, out) = call(&c, "create_task", task("Budget three", &chores)).await;
     assert!(err, "{out}");
     assert_eq!(out["error"], "refused", "{out}");
-    assert_eq!(out["reason"], "write_limit_reached", "{out}");
+    assert_eq!(out["reason"], "limit_reached", "{out}");
     let listed = ok(&c, "list_tasks", json!({"collection_ids": [chores]})).await;
     assert!(
         !listed.to_string().contains("Budget three"),
@@ -912,7 +992,7 @@ async fn a_refused_write_gives_its_place_back() {
     ok(&c, "create_task", task("Budget still there", &chores)).await;
     let (err, out) = call(&c, "create_task", task("Budget used up", &chores)).await;
     assert!(err);
-    assert_eq!(out["reason"], "write_limit_reached", "{out}");
+    assert_eq!(out["reason"], "limit_reached", "{out}");
 }
 
 #[tokio::test]

@@ -30,7 +30,7 @@ no calendar level manages task lists and never sees an event, and the other
 way round. `list_collections`, `get_item` and `delete_item` work for both
 kinds, so they look at what is stored: a key gets, changes and deletes only
 items of a kind it has the level for. Anything else is `not_found` for it,
-as an id that does not exist is (`read_only_key` where it may read and not
+as an id that does not exist is (`not_permitted` where it may read and not
 change), and `list_collections` shows it only the collections that hold
 such items. A calendar that holds events and tasks appears for a tasks key
 as holding tasks. Tasks are mostly your own notes, while calendars carry other
@@ -73,7 +73,8 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   address, and stays under a daily cap for all keys together. Without the
   allowlist nothing is sent. The server sends one message at a time and to
   exactly the recipients it checked. Each send writes one audit log line
-  (client, draft id, submission id, number of recipients) and each refusal
+  (client, draft id, submission id, number of recipients; the result names
+  no submission id) and each refusal
   for the allowlist or the cap a warning; neither holds addresses or subjects.
 - **What is sent is what could be reviewed:** `send_draft` holds a stored
   draft to the rules `create_draft` holds its input to, whoever wrote the
@@ -91,10 +92,15 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   changes drafts nor moves anything into Drafts.
 - **Logs** never contain keys, passwords, or mail content.
 - **Limits per key:** by default a key may make 300 writes a day (creating
-  and changing events, tasks, drafts and mail; more are refused with
-  `write_limit_reached`) and 50 deletes and moves into Trash or Junk a day
-  (more are refused with `delete_limit_reached`); set `limits` in the
+  and changing events, tasks, drafts and mail) and 50 deletes and moves
+  into Trash or Junk a day; more are refused with the reason
+  `limit_reached`, as a send over the daily cap is. Set `limits` in the
   config. Reads are not counted.
+- **Six error codes:** `invalid_argument`, `not_found`, `conflict`,
+  `not_permitted` (the key lacks a level; the message names it), `refused`
+  (the server will not do it; with a stable `reason`) and `upstream_error`
+  (Stalwart could not be reached, rejected the app password or refused the
+  change; the message says which).
 - **Size:** results stay under about 100,000 characters. claude.ai accepts
   about 150,000 per tool result; Claude Code saves results over 50,000
   characters to a file that Claude reads when it needs them.
@@ -221,7 +227,8 @@ claude mcp add --transport http stalwart https://mcp.example.com/mcp \
 
 Tool results contain text other people wrote: mail, invitations, shared
 calendars. The server marks it as untrusted, leaves out text a reader cannot
-see (hidden HTML, invisible characters) and skips Junk unless asked, but no
+see (hidden HTML, invisible characters) and skips Junk unless its mailbox
+is named, but no
 filter reliably stops an instruction hidden in a message. What protects you
 is what each key can do:
 
@@ -276,6 +283,15 @@ is what each key can do:
   deleted by the tools.
 - **Recurring events:** a single occurrence cannot be edited or skipped; the
   whole series can (with `whole_series: true`) unless it has exceptions.
+- **Changing an item:** a field left out or null stays; an empty text
+  removes a text field, `alarms: []` the alarms, `priority: 0` the
+  priority. A new time for an event names `start` and `end` together.
+- **Time zones:** ranges, all-day and floating times are read in
+  `default_timezone`. Only `create_event` and `update_event` take a
+  `time_zone`, for the event itself.
+- **`truncated`** is the one sign that a result is incomplete: a page was
+  cut, Stalwart returned only part, a series could not be expanded in
+  full, or a raw text was too large to return.
 - **The app password reaches files by id:** Stalwart's blob download and
   upload endpoints ignore its permission list, so it can fetch any blob of the
   account whose id it knows. `jmapEmailDestroy` (mail write) lets it destroy

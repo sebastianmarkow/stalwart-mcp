@@ -400,10 +400,10 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let drafts = mailbox_with_role(&boxes, "drafts")?;
     let Identity {
         name, email: from, ..
-    } =
-        identities(jmap).await?.into_iter().next().ok_or_else(|| {
-            ToolError::refused("no_identity", "the account has no sender identity")
-        })?;
+    } = identities(jmap).await?.into_iter().next().ok_or_else(|| {
+        tracing::warn!("the account has no sender identity");
+        ToolError::Upstream
+    })?;
 
     let mut email = json!({
         "messageId": [new_message_id(&from)],

@@ -11,20 +11,9 @@ use crate::ical;
 
 /// Product id written into objects this server creates.
 const PRODID: &str = "-//stalwart-mcp//EN";
-/// Longest `duration_minutes` accepted (366 days).
-const MAX_DURATION_MINUTES: u32 = 366 * 24 * 60;
 /// Most alarms per event, and the earliest one (28 days before).
 const MAX_ALARMS: usize = 10;
 const MAX_ALARM_MINUTES: u32 = 28 * 24 * 60;
-
-fn checked_duration(m: Option<u32>) -> Result<Option<u32>, ToolError> {
-    match m {
-        Some(m) if m == 0 || m > MAX_DURATION_MINUTES => Err(ToolError::invalid(
-            "duration_minutes is 1 to 527040 (366 days)",
-        )),
-        other => Ok(other),
-    }
-}
 
 fn checked_alarms(a: &Option<Vec<u32>>) -> Result<(), ToolError> {
     match a {
@@ -151,31 +140,29 @@ fn required_summary(summary: &Option<String>) -> Result<&str, ToolError> {
         .ok_or_else(|| ToolError::invalid("summary is required"))
 }
 
-/// Fields of an event. In a patch an absent (or null) field is left alone;
-/// fields are removed only when named in `clear`.
+/// Fields of an event. In a patch an absent (or null) field is left alone,
+/// and an empty text removes the field (`given`).
 #[derive(Debug, Default, Clone)]
 pub struct EventInput {
     pub summary: Option<String>,
     pub start: Option<String>,
     pub end: Option<String>,
-    pub duration_minutes: Option<u32>,
     pub time_zone: Option<String>,
     pub location: Option<String>,
     pub description: Option<String>,
     pub recurrence_rule: Option<String>,
-    /// Minutes before the start; replaces all alarms.
+    /// Minutes before the start; replaces all alarms, and none removes
+    /// them.
     pub alarms: Option<Vec<u32>>,
-    pub clear: Vec<EventField>,
 }
 
-/// Event fields a patch can remove.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum EventField {
-    Location,
-    Description,
-    RecurrenceRule,
-    Alarms,
+/// A text field as an input gives it: the text to set, if it has any, and
+/// whether the field is to be removed (it was given, and empty).
+fn given(field: &Option<String>) -> (Option<&str>, bool) {
+    match field.as_deref() {
+        Some(text) if text.trim().is_empty() => (None, true),
+        other => (other, false),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
@@ -193,22 +180,11 @@ pub struct TaskInput {
     pub summary: Option<String>,
     pub due: Option<String>,
     pub start: Option<String>,
-    pub time_zone: Option<String>,
+    /// 1 (highest) to 9 (lowest); 0 is none, and removes it in a patch.
     pub priority: Option<u8>,
     pub description: Option<String>,
     pub status: Option<TaskStatus>,
     pub percent_complete: Option<u8>,
-    pub clear: Vec<TaskField>,
-}
-
-/// Task fields a patch can remove.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskField {
-    Due,
-    Start,
-    Priority,
-    Description,
 }
 
 /// A new event as iCalendar text.
@@ -220,7 +196,6 @@ pub fn new_event(
     let summary = required_summary(&input.summary)?;
     let tz = crate::time::parse_tz(input.time_zone.as_deref(), default_tz)?;
     checked_alarms(&input.alarms)?;
-    checked_duration(input.duration_minutes)?;
     let start = parse_when(
         input
             .start
@@ -228,7 +203,12 @@ pub fn new_event(
             .ok_or_else(|| ToolError::invalid("start is required"))?,
         tz,
     )?;
-    let end = event_end(start, input.end.as_deref(), input.duration_minutes, tz)?;
+    let end = match (given(&input.end).0, start) {
+        (Some(end), _) => parse_when(end, tz)?,
+        (None, When::Date(d)) => When::Date(d + TimeDelta::days(1)),
+        (None, When::Local(t)) => When::Local(t + TimeDelta::minutes(DEFAULT_EVENT_MINUTES)),
+    };
+    in_order(start, end)?;
 
     let uid = new_uid();
     let mut body = format!(
@@ -238,13 +218,13 @@ pub fn new_event(
         escape(summary),
         s = stamp(now),
     );
-    if let Some(l) = &input.location {
+    if let Some(l) = given(&input.location).0 {
         body.push_str(&format!("LOCATION:{}\r\n", escape(l)));
     }
-    if let Some(d) = &input.description {
+    if let Some(d) = given(&input.description).0 {
         body.push_str(&format!("DESCRIPTION:{}\r\n", escape(d)));
     }
-    if let Some(r) = &input.recurrence_rule {
+    if let Some(r) = given(&input.recurrence_rule).0 {
         body.push_str(&format!("RRULE:{}\r\n", checked_rrule(r)?));
     }
     for m in input.alarms.iter().flatten() {
@@ -256,42 +236,12 @@ pub fn new_event(
     finish(&text)
 }
 
-/// The end an input names for an event that starts at `start`: an explicit
-/// end, or a length in minutes. None when it names neither.
-fn given_end(
-    start: When,
-    end: Option<&str>,
-    duration_minutes: Option<u32>,
-    tz: chrono_tz::Tz,
-) -> Result<Option<When>, ToolError> {
-    match (end, duration_minutes, start) {
-        (Some(_), Some(_), _) => Err(ToolError::invalid("give end or duration_minutes, not both")),
-        (Some(e), None, _) => parse_when(e, tz).map(Some),
-        (None, Some(m), When::Local(t)) => {
-            Ok(Some(When::Local(t + TimeDelta::minutes(i64::from(m)))))
-        }
-        (None, Some(_), When::Date(_)) => Err(ToolError::invalid(
-            "duration_minutes is for timed events; give an end date",
-        )),
-        (None, None, _) => Ok(None),
-    }
-}
-
-/// The end of an event from an explicit end, a duration, or the default.
-fn event_end(
-    start: When,
-    end: Option<&str>,
-    duration_minutes: Option<u32>,
-    tz: chrono_tz::Tz,
-) -> Result<When, ToolError> {
-    let end = match (given_end(start, end, duration_minutes, tz)?, start) {
-        (Some(end), _) => end,
-        (None, When::Date(d)) => When::Date(d + TimeDelta::days(1)),
-        (None, When::Local(t)) => When::Local(t + TimeDelta::minutes(DEFAULT_EVENT_MINUTES)),
-    };
+/// Checks that an event from `start` to `end`, both written in one zone,
+/// ends after it starts, and that both are dates or both are times.
+fn in_order(start: When, end: When) -> Result<(), ToolError> {
     match (start, end) {
-        (When::Date(s), When::Date(e)) if e > s => Ok(end),
-        (When::Local(s), When::Local(e)) if e > s => Ok(end),
+        (When::Date(s), When::Date(e)) if e > s => Ok(()),
+        (When::Local(s), When::Local(e)) if e > s => Ok(()),
         (When::Date(_), When::Local(_)) | (When::Local(_), When::Date(_)) => Err(
             ToolError::invalid("start and end must both be dates (all-day) or both date-times"),
         ),
@@ -306,7 +256,7 @@ pub fn new_task(
     now: DateTime<Utc>,
 ) -> Result<String, ToolError> {
     let summary = required_summary(&input.summary)?;
-    let tz = crate::time::parse_tz(input.time_zone.as_deref(), default_tz)?;
+    let tz = default_tz;
     let uid = new_uid();
     let status = input.status.unwrap_or(TaskStatus::NeedsAction);
     let mut body = format!(
@@ -315,18 +265,18 @@ pub fn new_task(
         status_text(status),
         s = stamp(now),
     );
-    if let Some(due) = &input.due {
+    if let Some(due) = given(&input.due).0 {
         body.push_str(&when_line("DUE", parse_when(due, tz)?, tz));
         body.push_str("\r\n");
     }
-    if let Some(start) = &input.start {
+    if let Some(start) = given(&input.start).0 {
         body.push_str(&when_line("DTSTART", parse_when(start, tz)?, tz));
         body.push_str("\r\n");
     }
-    if let Some(p) = input.priority {
-        body.push_str(&format!("PRIORITY:{}\r\n", checked_priority(p)?));
+    if let Some(p) = input.priority.map(checked_priority).transpose()?.flatten() {
+        body.push_str(&format!("PRIORITY:{p}\r\n"));
     }
-    if let Some(d) = &input.description {
+    if let Some(d) = given(&input.description).0 {
         body.push_str(&format!("DESCRIPTION:{}\r\n", escape(d)));
     }
     if status == TaskStatus::Completed {
@@ -352,11 +302,15 @@ fn status_text(s: TaskStatus) -> &'static str {
     }
 }
 
-fn checked_priority(p: u8) -> Result<u8, ToolError> {
-    if (1..=9).contains(&p) {
-        Ok(p)
-    } else {
-        Err(ToolError::invalid("priority is 1 (highest) to 9 (lowest)"))
+/// A priority as given: 1 to 9, or none for 0 (which iCalendar reads as
+/// "no priority").
+fn checked_priority(p: u8) -> Result<Option<u8>, ToolError> {
+    match p {
+        0 => Ok(None),
+        1..=9 => Ok(Some(p)),
+        _ => Err(ToolError::invalid(
+            "priority is 1 (highest) to 9 (lowest), or 0 for none",
+        )),
     }
 }
 
@@ -541,28 +495,40 @@ impl Doc {
     }
 
     /// Sets property `name` to the content line `line` when there is one,
-    /// and removes it when there is none and `clear` says so. Else it
+    /// and removes it when there is none and `remove` says so. Else it
     /// stays as it is.
-    fn apply(&mut self, name: &str, line: Option<String>, clear: bool) -> Result<(), ToolError> {
+    fn apply(&mut self, name: &str, line: Option<String>, remove: bool) -> Result<(), ToolError> {
         match line {
             Some(line) => self.set(name, line),
-            None if clear => self.remove(name),
+            None if remove => self.remove(name),
             None => Ok(()),
         }
     }
 
-    /// As `apply` for the description. HTML copies of the old one go with
-    /// any change: clients that prefer them would still show them.
-    fn apply_description(&mut self, text: Option<&str>, clear: bool) -> Result<(), ToolError> {
-        if text.is_some() || clear {
+    /// Sets the TEXT property `name` to what `field` gives, removes it for
+    /// an empty text, and leaves it alone when nothing is given.
+    fn apply_text(&mut self, name: &str, field: &Option<String>) -> Result<(), ToolError> {
+        let (text, remove) = given(field);
+        self.apply(name, text.map(|t| text_line(name, t)), remove)
+    }
+
+    /// As `apply_text` for the description. HTML copies of the old one go
+    /// with any change: clients that prefer them would still show them.
+    fn apply_description(&mut self, field: &Option<String>) -> Result<(), ToolError> {
+        if field.is_some() {
             self.remove("X-ALT-DESC")?;
             self.remove("STYLED-DESCRIPTION")?;
         }
-        self.apply(
-            "DESCRIPTION",
-            text.map(|d| text_line("DESCRIPTION", d)),
-            clear,
-        )
+        self.apply_text("DESCRIPTION", field)
+    }
+
+    /// Sets the summary when one is given; an item keeps one.
+    fn apply_summary(&mut self, field: &Option<String>) -> Result<(), ToolError> {
+        match given(field) {
+            (Some(summary), _) => self.set_text("SUMMARY", summary),
+            (None, true) => Err(ToolError::invalid("summary cannot be empty")),
+            (None, false) => Ok(()),
+        }
     }
 
     fn remove(&mut self, name: &str) -> Result<(), ToolError> {
@@ -710,26 +676,6 @@ fn refuse_attendees(cal: &ICalendar) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// A stored date-time property as `When` (local wall time; the zone is
-/// whatever it was written in).
-fn stored_when(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<When> {
-    let entry = comp.property(&prop)?;
-    let ICalendarValue::PartialDateTime(p) = entry.values.first()? else {
-        return None;
-    };
-    let date = NaiveDate::from_ymd_opt(i32::from(p.year?), u32::from(p.month?), u32::from(p.day?))?;
-    match p.hour {
-        None => Some(When::Date(date)),
-        Some(h) => date
-            .and_hms_opt(
-                u32::from(h),
-                u32::from(p.minute.unwrap_or(0)),
-                u32::from(p.second.unwrap_or(0)),
-            )
-            .map(When::Local),
-    }
-}
-
 /// The zone of a stored date-time property: UTC, an IANA name, or a name the
 /// calendar's own definitions resolve (e.g. Windows names).
 fn stored_zone(
@@ -751,32 +697,8 @@ fn stored_zone(
     }
 }
 
-/// True when the stored property is written in exactly `tz` (same TZID).
-fn written_in(comp: &ICalendarComponent, prop: ICalendarProperty, tz: chrono_tz::Tz) -> bool {
-    match ical::anchor(comp, prop) {
-        Some(ical::Anchor::Utc) => tz == chrono_tz::UTC,
-        Some(ical::Anchor::Zoned(t)) => t == tz.name(),
-        _ => false,
-    }
-}
-
 fn is_recurring(comp: &ICalendarComponent) -> bool {
     comp.has_property(&ICalendarProperty::Rrule) || comp.has_property(&ICalendarProperty::Rdate)
-}
-
-fn shift(when: When, by: TimeDelta) -> When {
-    match when {
-        When::Date(d) => When::Date(d + TimeDelta::days(by.num_days())),
-        When::Local(t) => When::Local(t + by),
-    }
-}
-
-fn span(start: When, end: When) -> Option<TimeDelta> {
-    match (start, end) {
-        (When::Date(s), When::Date(e)) => Some(TimeDelta::days((e - s).num_days())),
-        (When::Local(s), When::Local(e)) => Some(e - s),
-        _ => None,
-    }
 }
 
 /// True when every alarm of the main component is a relative DISPLAY or
@@ -800,103 +722,32 @@ fn alarms_replaceable(cal: &ICalendar, master_idx: usize) -> bool {
         })
 }
 
-/// The times a patch gives an event: the zone they are written in, and the
-/// start and the end where they change.
-struct NewTimes {
-    tz: chrono_tz::Tz,
-    start: Option<When>,
-    end: Option<When>,
-}
-
-/// Works out the new times of the event `comp` of `cal`, and checks that
-/// the event still ends after it starts.
+/// The new times a patch gives the event `comp` of `cal`, if it gives any:
+/// the zone they are written in, the start and the end. A time change
+/// names both, so nothing of the stored times has to be carried over.
+/// Without a zone of its own the patch is read in the event's.
 fn new_times(
     cal: &ICalendar,
     comp: &ICalendarComponent,
     patch: &EventInput,
     default_tz: chrono_tz::Tz,
-) -> Result<NewTimes, ToolError> {
+) -> Result<Option<(chrono_tz::Tz, When, When)>, ToolError> {
+    let (start, end) = match (given(&patch.start).0, given(&patch.end).0) {
+        (Some(start), Some(end)) => (start, end),
+        (None, None) if patch.time_zone.is_none() => return Ok(None),
+        _ => {
+            return Err(ToolError::invalid(
+                "to change the time, give start and end together (time_zone goes with them)",
+            ));
+        }
+    };
     let tz = match &patch.time_zone {
         Some(_) => crate::time::parse_tz(patch.time_zone.as_deref(), default_tz)?,
         None => stored_zone(cal, comp, ICalendarProperty::Dtstart).unwrap_or(default_tz),
     };
-    let old_start = stored_when(comp, ICalendarProperty::Dtstart).ok_or(ToolError::Upstream)?;
-    let old_end = stored_when(comp, ICalendarProperty::Dtend);
-    let mut new_start = patch
-        .start
-        .as_deref()
-        .map(|s| parse_when(s, tz))
-        .transpose()?;
-    // Start and end are written in one zone. When only the end changes and
-    // the stored start is in another zone, the start is rewritten too, at the
-    // same instant; a start without a known zone cannot be converted.
-    let end_change = patch.end.is_some() || patch.duration_minutes.is_some();
-    if new_start.is_none()
-        && end_change
-        && let When::Local(local) = old_start
-        && !written_in(comp, ICalendarProperty::Dtstart, tz)
-    {
-        let zone = stored_zone(cal, comp, ICalendarProperty::Dtstart).ok_or_else(|| {
-            ToolError::invalid(
-                "this event's start has no known time zone; give start and end together",
-            )
-        })?;
-        let instant = crate::time::resolve_local(calcard::common::timezone::Tz::from(zone), local)
-            .ok_or(ToolError::Upstream)?;
-        new_start = Some(When::Local(instant.with_timezone(&tz).naive_local()));
-    }
-    // The stored length, measured between instants (start and end may be in
-    // different zones).
-    let old_length = match (old_start, old_end) {
-        (When::Date(_), Some(When::Date(_))) => old_end.and_then(|e| span(old_start, e)),
-        (When::Local(_), Some(When::Local(_))) => {
-            let at = |p| ical::prop_time(cal, comp, p, tz).map(|(t, _)| t.with_timezone(&Utc));
-            match (at(ICalendarProperty::Dtstart), at(ICalendarProperty::Dtend)) {
-                (Some(s), Some(e)) => Some(e - s),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    // The end the patch names; else a moved start keeps the length.
-    let given = given_end(
-        new_start.unwrap_or(old_start),
-        patch.end.as_deref(),
-        patch.duration_minutes,
-        tz,
-    )?;
-    let new_end = given.or_else(|| new_start.and_then(|s| old_length.map(|d| shift(s, d))));
-    if let Some(e) = new_end.or(old_end) {
-        let start = new_start.unwrap_or(old_start);
-        // Both written in `tz` now when either changed: compare instants.
-        let ordered = match (start, e) {
-            (When::Local(a), When::Local(b)) if new_start.is_some() || new_end.is_some() => {
-                let zone = calcard::common::timezone::Tz::from(tz);
-                match (
-                    crate::time::resolve_local(zone, a),
-                    crate::time::resolve_local(zone, b),
-                ) {
-                    (Some(a), Some(b)) => Some(b - a),
-                    _ => span(start, e),
-                }
-            }
-            _ => span(start, e),
-        };
-        match ordered {
-            Some(d) if d > TimeDelta::zero() => {}
-            Some(_) => return Err(ToolError::invalid("end must be after start")),
-            None => {
-                return Err(ToolError::invalid(
-                    "start and end must both be dates (all-day) or both date-times",
-                ));
-            }
-        }
-    }
-    Ok(NewTimes {
-        tz,
-        start: new_start,
-        end: new_end,
-    })
+    let (start, end) = (parse_when(start, tz)?, parse_when(end, tz)?);
+    in_order(start, end)?;
+    Ok(Some((tz, start, end)))
 }
 
 /// Applies `patch` to the event in `ics` (the text Stalwart stores) in
@@ -910,16 +761,10 @@ pub fn patch_event(
     now: DateTime<Utc>,
 ) -> Result<String, ToolError> {
     checked_alarms(&patch.alarms)?;
-    checked_duration(patch.duration_minutes)?;
     let cal = ICalendar::parse(ics).map_err(|_| ToolError::Upstream)?;
     let m = master(&cal, ICalendarComponentType::VEvent)?;
     refuse_attendees(&cal)?;
-    let clears = |f| patch.clear.contains(&f);
-    let timing = patch.start.is_some()
-        || patch.end.is_some()
-        || patch.duration_minutes.is_some()
-        || patch.recurrence_rule.is_some()
-        || clears(EventField::RecurrenceRule);
+    let timing = patch.start.is_some() || patch.end.is_some() || patch.recurrence_rule.is_some();
     if timing {
         let has_exceptions = cal.components[m].has_property(&ICalendarProperty::Exdate)
             || cal.components.iter().any(|c| {
@@ -938,8 +783,7 @@ pub fn patch_event(
             ));
         }
     }
-    let alarms_change = patch.alarms.is_some() || clears(EventField::Alarms);
-    if alarms_change && !alarms_replaceable(&cal, m) {
+    if patch.alarms.is_some() && !alarms_replaceable(&cal, m) {
         return Err(ToolError::refused(
             "alarms_not_replaceable",
             "this event has alarms that cannot be expressed as minutes before the start; change them in a calendar app",
@@ -947,50 +791,26 @@ pub fn patch_event(
     }
 
     let comp = &cal.components[m];
-    let NewTimes {
-        tz,
-        start: new_start,
-        end: new_end,
-    } = new_times(&cal, comp, patch, default_tz)?;
-    let rrule = patch
-        .recurrence_rule
-        .as_deref()
-        .map(checked_rrule)
-        .transpose()?;
+    let times = new_times(&cal, comp, patch, default_tz)?;
+    let (rrule, no_rrule) = given(&patch.recurrence_rule);
+    let rrule = rrule.map(checked_rrule).transpose()?;
     let sequence =
         timing.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
     let mut doc = Doc::new(ics, "VEVENT");
-    if let Some(s) = &patch.summary {
-        doc.set_text("SUMMARY", s)?;
-    }
-    if let Some(s) = new_start {
-        doc.set("DTSTART", when_line("DTSTART", s, tz))?;
-    }
-    if let Some(e) = new_end {
+    doc.apply_summary(&patch.summary)?;
+    if let Some((tz, start, end)) = times {
+        doc.set("DTSTART", when_line("DTSTART", start, tz))?;
         doc.remove("DURATION")?;
-        doc.set("DTEND", when_line("DTEND", e, tz))?;
-    }
-    if new_start.is_some() || new_end.is_some() {
+        doc.set("DTEND", when_line("DTEND", end, tz))?;
         doc.ensure_timezone(tz)?;
     }
-    doc.apply(
-        "LOCATION",
-        patch.location.as_deref().map(|l| text_line("LOCATION", l)),
-        clears(EventField::Location),
-    )?;
-    doc.apply_description(
-        patch.description.as_deref(),
-        clears(EventField::Description),
-    )?;
-    doc.apply(
-        "RRULE",
-        rrule.map(|r| format!("RRULE:{r}")),
-        clears(EventField::RecurrenceRule),
-    )?;
+    doc.apply_text("LOCATION", &patch.location)?;
+    doc.apply_description(&patch.description)?;
+    doc.apply("RRULE", rrule.map(|r| format!("RRULE:{r}")), no_rrule)?;
     doc.touch(now, sequence)?;
-    if alarms_change {
-        doc.replace_alarms(&patch.alarms.clone().unwrap_or_default())?;
+    if let Some(alarms) = &patch.alarms {
+        doc.replace_alarms(alarms)?;
     }
     doc.finish(ics)
 }
@@ -1011,29 +831,16 @@ pub fn patch_task(
             "this is a recurring task; complete it in a task app so the next occurrence is created",
         ));
     }
-    let clears = |f| patch.clear.contains(&f);
     let comp = &cal.components[m];
-    let tz = match &patch.time_zone {
-        Some(_) => crate::time::parse_tz(patch.time_zone.as_deref(), default_tz)?,
-        None => stored_zone(&cal, comp, ICalendarProperty::Due)
-            .or_else(|| stored_zone(&cal, comp, ICalendarProperty::Dtstart))
-            .unwrap_or(default_tz),
-    };
-    let significant = patch.due.is_some()
-        || patch.start.is_some()
-        || patch.status.is_some()
-        || clears(TaskField::Due)
-        || clears(TaskField::Start);
-    let due = patch
-        .due
-        .as_deref()
-        .map(|d| parse_when(d, tz))
-        .transpose()?;
-    let start = patch
-        .start
-        .as_deref()
-        .map(|d| parse_when(d, tz))
-        .transpose()?;
+    // New times are written in the task's own zone, if it has one.
+    let tz = stored_zone(&cal, comp, ICalendarProperty::Due)
+        .or_else(|| stored_zone(&cal, comp, ICalendarProperty::Dtstart))
+        .unwrap_or(default_tz);
+    let significant = patch.due.is_some() || patch.start.is_some() || patch.status.is_some();
+    let (due, no_due) = given(&patch.due);
+    let (start, no_start) = given(&patch.start);
+    let due = due.map(|d| parse_when(d, tz)).transpose()?;
+    let start = start.map(|d| parse_when(d, tz)).transpose()?;
     let priority = patch.priority.map(checked_priority).transpose()?;
     let percent = patch.percent_complete.map(checked_percent).transpose()?;
     let was_completed = ical::status(comp) == Some("completed");
@@ -1041,28 +848,24 @@ pub fn patch_task(
         significant.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
     let mut doc = Doc::new(ics, "VTODO");
-    if let Some(s) = &patch.summary {
-        doc.set_text("SUMMARY", s)?;
-    }
-    doc.apply(
-        "DUE",
-        due.map(|d| when_line("DUE", d, tz)),
-        clears(TaskField::Due),
-    )?;
+    doc.apply_summary(&patch.summary)?;
+    doc.apply("DUE", due.map(|d| when_line("DUE", d, tz)), no_due)?;
     doc.apply(
         "DTSTART",
         start.map(|d| when_line("DTSTART", d, tz)),
-        clears(TaskField::Start),
+        no_start,
     )?;
     if due.is_some() || start.is_some() {
         doc.ensure_timezone(tz)?;
     }
-    doc.apply(
-        "PRIORITY",
-        priority.map(|p| format!("PRIORITY:{p}")),
-        clears(TaskField::Priority),
-    )?;
-    doc.apply_description(patch.description.as_deref(), clears(TaskField::Description))?;
+    if let Some(priority) = priority {
+        doc.apply(
+            "PRIORITY",
+            priority.map(|p| format!("PRIORITY:{p}")),
+            priority.is_none(),
+        )?;
+    }
+    doc.apply_description(&patch.description)?;
     match patch.status {
         Some(TaskStatus::Completed) => {
             doc.set("STATUS", "STATUS:COMPLETED".into())?;
@@ -1171,23 +974,40 @@ mod tests {
         assert!(has(&ics, "DTEND;VALUE=DATE:20260604"), "{ics}");
     }
 
+    /// An empty text is a field left out, in a new item as in a patch.
     #[test]
-    fn duration_minutes_sets_end() {
+    fn empty_texts_are_not_written_into_a_new_item() {
         let mut e = event("2026-06-01T09:00");
-        e.duration_minutes = Some(30);
+        e.end = Some(String::new());
+        e.location = Some("  ".into());
+        e.description = Some(String::new());
+        e.recurrence_rule = Some(String::new());
         let ics = new_event(&e, BERLIN, now()).unwrap();
         assert!(
-            has(&ics, "DTEND;TZID=Europe/Berlin:20260601T093000"),
+            has(&ics, "DTEND;TZID=Europe/Berlin:20260601T100000"),
             "{ics}"
         );
-        e.end = Some("2026-06-01T11:00".into());
-        assert!(
-            matches!(
-                new_event(&e, BERLIN, now()),
-                Err(ToolError::InvalidArgument(_))
-            ),
-            "end and duration"
-        );
+        for name in ["LOCATION", "DESCRIPTION", "RRULE:FREQ=WEEKLY"] {
+            assert!(!lines(&ics).iter().any(|l| l.starts_with(name)), "{ics}");
+        }
+        // The control: the rule is written when there is one.
+        e.recurrence_rule = Some("FREQ=WEEKLY".into());
+        assert!(has(
+            &new_event(&e, BERLIN, now()).unwrap(),
+            "RRULE:FREQ=WEEKLY"
+        ));
+        let t = TaskInput {
+            summary: Some("Buy milk".into()),
+            due: Some(String::new()),
+            start: Some(String::new()),
+            priority: Some(0),
+            description: Some(String::new()),
+            ..Default::default()
+        };
+        let ics = new_task(&t, BERLIN, now()).unwrap();
+        for name in ["DUE", "DTSTART", "PRIORITY", "DESCRIPTION"] {
+            assert!(!lines(&ics).iter().any(|l| l.starts_with(name)), "{ics}");
+        }
     }
 
     #[test]
@@ -1388,6 +1208,7 @@ mod tests {
         assert!(has(&renamed, "SEQUENCE:2"), "{renamed}");
         let moved = EventInput {
             start: Some("2027-01-15T20:00".into()),
+            end: Some("2027-01-15T22:00".into()),
             ..Default::default()
         };
         let out = patch_event(THUNDERBIRD, &moved, false, BERLIN, now()).unwrap();
@@ -1403,19 +1224,109 @@ mod tests {
         );
     }
 
+    fn has_property(ics: &str, name: &str) -> bool {
+        lines(ics)
+            .iter()
+            .any(|l| l.starts_with(&format!("{name}:")) || l.starts_with(&format!("{name};")))
+    }
+
+    /// A field left out stays; an empty text removes it; no alarms remove
+    /// the alarms. There is no other way to say "remove".
     #[test]
-    fn absent_fields_are_unchanged_and_clear_removes() {
+    fn absent_fields_are_unchanged_and_empty_ones_are_removed() {
         let out = patch_event(THUNDERBIRD, &rename("x"), false, BERLIN, now()).unwrap();
         assert!(has(&out, "LOCATION:Library"), "absent location kept");
-        let clear = EventInput {
-            clear: vec![EventField::Location],
+        assert!(out.contains("BEGIN:VALARM"), "{out}");
+        let described = EventInput {
+            description: Some("notes".into()),
             ..Default::default()
         };
-        let out = patch_event(THUNDERBIRD, &clear, false, BERLIN, now()).unwrap();
-        assert!(
-            !lines(&out).iter().any(|l| l.starts_with("LOCATION")),
-            "{out}"
+        let described = patch_event(THUNDERBIRD, &described, false, BERLIN, now()).unwrap();
+        assert!(has(&described, "DESCRIPTION:notes"), "{described}");
+        let emptied = EventInput {
+            location: Some(String::new()),
+            description: Some(" ".into()),
+            alarms: Some(Vec::new()),
+            ..Default::default()
+        };
+        let out = patch_event(&described, &emptied, false, BERLIN, now()).unwrap();
+        for name in ["LOCATION", "DESCRIPTION"] {
+            assert!(!has_property(&out, name), "{name}: {out}");
+        }
+        assert!(!out.contains("BEGIN:VALARM"), "{out}");
+        assert!(has(&out, "SUMMARY:Book club"), "the rest stays: {out}");
+        // An item keeps its summary.
+        assert!(matches!(
+            patch_event(THUNDERBIRD, &rename(""), false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+
+    /// An empty rule ends a series; like any change of the rule it needs
+    /// whole_series.
+    #[test]
+    fn an_empty_rule_removes_the_recurrence() {
+        let series = THUNDERBIRD.replace(
+            "SEQUENCE:2\r\n",
+            "SEQUENCE:2\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n",
         );
+        let rule = "RRULE:FREQ=WEEKLY;COUNT=3";
+        let no_rule = EventInput {
+            recurrence_rule: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refused_reason(patch_event(&series, &no_rule, false, BERLIN, now())),
+            "recurring_series"
+        );
+        let out = patch_event(&series, &no_rule, true, BERLIN, now()).unwrap();
+        assert!(has(&series, rule) && !has(&out, rule), "{out}");
+    }
+
+    #[test]
+    fn empty_task_fields_are_removed() {
+        let set = TaskInput {
+            due: Some("2027-02-01".into()),
+            start: Some("2027-01-20".into()),
+            priority: Some(3),
+            description: Some("notes".into()),
+            ..Default::default()
+        };
+        let full = patch_task(TASK, &set, BERLIN, now()).unwrap();
+        for line in [
+            "DUE;VALUE=DATE:20270201",
+            "DTSTART;VALUE=DATE:20270120",
+            "PRIORITY:3",
+            "DESCRIPTION:notes",
+        ] {
+            assert!(has(&full, line), "{line}: {full}");
+        }
+        let emptied = TaskInput {
+            due: Some(String::new()),
+            start: Some(String::new()),
+            priority: Some(0),
+            description: Some(String::new()),
+            ..Default::default()
+        };
+        let out = patch_task(&full, &emptied, BERLIN, now()).unwrap();
+        for name in ["DUE", "DTSTART", "PRIORITY", "DESCRIPTION"] {
+            assert!(!has_property(&out, name), "{name}: {out}");
+        }
+        // Left out, they stay.
+        let renamed = TaskInput {
+            summary: Some("x".into()),
+            ..Default::default()
+        };
+        let out = patch_task(&full, &renamed, BERLIN, now()).unwrap();
+        assert!(has(&out, "PRIORITY:3") && has(&out, "DUE;VALUE=DATE:20270201"));
+        let no_summary = TaskInput {
+            summary: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_task(&full, &no_summary, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
     }
 
     #[test]
@@ -1454,6 +1365,7 @@ mod tests {
         let series = THUNDERBIRD.replace("SEQUENCE:2\r\n", "SEQUENCE:2\r\nRRULE:FREQ=WEEKLY\r\n");
         let moved = EventInput {
             start: Some("2027-01-15T20:00".into()),
+            end: Some("2027-01-15T22:00".into()),
             ..Default::default()
         };
         assert_eq!(
@@ -1501,17 +1413,89 @@ mod tests {
         );
     }
 
+    /// A time change names the start and the end: nothing of the stored
+    /// times is carried over or worked out.
     #[test]
-    fn start_change_keeps_duration() {
+    fn a_time_change_gives_start_and_end() {
         let moved = EventInput {
             start: Some("2027-01-15T21:00".into()),
+            end: Some("2027-01-15T21:45".into()),
             ..Default::default()
         };
         let out = patch_event(THUNDERBIRD, &moved, false, BERLIN, now()).unwrap();
         assert!(
-            has(&out, "DTEND;TZID=Europe/Berlin:20270115T230000"),
+            has(&out, "DTSTART;TZID=Europe/Berlin:20270115T210000"),
             "{out}"
         );
+        assert!(
+            has(&out, "DTEND;TZID=Europe/Berlin:20270115T214500"),
+            "{out}"
+        );
+        for half in [
+            EventInput {
+                start: Some("2027-01-15T21:00".into()),
+                ..Default::default()
+            },
+            EventInput {
+                end: Some("2027-01-15T22:00".into()),
+                ..Default::default()
+            },
+            EventInput {
+                start: Some("2027-01-15T21:00".into()),
+                end: Some(String::new()),
+                ..Default::default()
+            },
+            EventInput {
+                time_zone: Some("America/New_York".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    patch_event(THUNDERBIRD, &half, false, BERLIN, now()),
+                    Err(ToolError::InvalidArgument(m)) if m.contains("start and end together")
+                ),
+                "{half:?}"
+            );
+        }
+        let backwards = EventInput {
+            start: Some("2027-01-15T21:00".into()),
+            end: Some("2027-01-15T20:00".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            patch_event(THUNDERBIRD, &backwards, false, BERLIN, now()),
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+
+    /// Without a zone of their own, new times are read in the event's
+    /// zone, also one named the Windows way.
+    #[test]
+    fn new_times_are_read_in_the_events_own_zone() {
+        let outlook = include_str!("../tests/fixtures/event-outlook.ics");
+        let p = EventInput {
+            start: Some("2026-05-20T14:30".into()),
+            end: Some("2026-05-20T15:30".into()),
+            ..Default::default()
+        };
+        let out = patch_event(outlook, &p, false, chrono_tz::America::New_York, now()).unwrap();
+        let cal = ical::parse(&out).unwrap();
+        let comp = cal
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VEvent)
+            .unwrap();
+        let at = |p| {
+            ical::prop_time(&cal, comp, p, chrono_tz::UTC)
+                .unwrap()
+                .0
+                .with_timezone(&Utc)
+                .to_rfc3339()
+        };
+        // 14:30 in western Europe (summer time), not in New York.
+        assert_eq!(at(ICalendarProperty::Dtstart), "2026-05-20T12:30:00+00:00");
+        assert_eq!(at(ICalendarProperty::Dtend), "2026-05-20T13:30:00+00:00");
     }
 
     #[test]
@@ -1605,6 +1589,7 @@ mod tests {
     fn moving_into_a_new_zone_adds_its_vtimezone() {
         let p = EventInput {
             start: Some("2027-01-15T19:00".into()),
+            end: Some("2027-01-15T20:00".into()),
             time_zone: Some("America/New_York".into()),
             ..Default::default()
         };
@@ -1617,83 +1602,6 @@ mod tests {
         assert!(has(&out, "TZID:Europe/Berlin"), "old zone kept: {out}");
         assert!(ical::parse(&out).is_some());
     }
-    #[test]
-    fn end_only_patch_in_another_zone_rewrites_start_and_compares_instants() {
-        let ny = THUNDERBIRD
-            .replace(
-                "TZID=Europe/Berlin:20270115T190000",
-                "TZID=America/New_York:20270115T090000",
-            )
-            .replace(
-                "TZID=Europe/Berlin:20270115T210000",
-                "TZID=America/New_York:20270115T100000",
-            );
-        // 14:00 Berlin is 08:00 New York: before the 09:00 start.
-        let p = EventInput {
-            end: Some("2027-01-15T14:00".into()),
-            time_zone: Some("Europe/Berlin".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            patch_event(&ny, &p, false, BERLIN, now()),
-            Err(ToolError::InvalidArgument(_))
-        ));
-        // 17:00 Berlin is fine; both ends are then written in Berlin.
-        let p = EventInput {
-            end: Some("2027-01-15T17:00".into()),
-            time_zone: Some("Europe/Berlin".into()),
-            ..Default::default()
-        };
-        let out = patch_event(&ny, &p, false, BERLIN, now()).unwrap();
-        assert!(
-            has(&out, "DTSTART;TZID=Europe/Berlin:20270115T150000"),
-            "{out}"
-        );
-        assert!(
-            has(&out, "DTEND;TZID=Europe/Berlin:20270115T170000"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn end_only_patch_on_floating_start_is_refused() {
-        let floating = URIS
-            .replace("DTSTART:20270120T120000Z", "DTSTART:20270120T120000")
-            .replace("DTEND:20270120T130000Z", "DTEND:20270120T130000");
-        let p = EventInput {
-            end: Some("2027-01-20T14:00".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            patch_event(&floating, &p, false, BERLIN, now()),
-            Err(ToolError::InvalidArgument(_))
-        ));
-    }
-
-    #[test]
-    fn end_only_patch_keeps_windows_zone_event_length() {
-        let outlook = include_str!("../tests/fixtures/event-outlook.ics");
-        let p = EventInput {
-            end: Some("2026-05-20T15:30".into()),
-            ..Default::default()
-        };
-        let out = patch_event(outlook, &p, false, chrono_tz::America::New_York, now()).unwrap();
-        let cal = ical::parse(&out).unwrap();
-        let comp = cal
-            .components
-            .iter()
-            .find(|c| c.component_type == ICalendarComponentType::VEvent)
-            .unwrap();
-        let (s, _) =
-            ical::prop_time(&cal, comp, ICalendarProperty::Dtstart, chrono_tz::UTC).unwrap();
-        let (e, _) = ical::prop_time(&cal, comp, ICalendarProperty::Dtend, chrono_tz::UTC).unwrap();
-        assert_eq!(
-            (e - s).num_minutes(),
-            90,
-            "read in the event's own zone: {out}"
-        );
-    }
-
     #[test]
     fn reopening_task_clears_percent_complete() {
         let done = patch_task(
@@ -1732,6 +1640,7 @@ mod tests {
         );
         let moved = EventInput {
             start: Some("2027-01-15T20:00".into()),
+            end: Some("2027-01-15T22:00".into()),
             ..Default::default()
         };
         assert!(matches!(
@@ -1771,14 +1680,6 @@ mod tests {
             new_event(&far, BERLIN, now()),
             Err(ToolError::InvalidArgument(_))
         ));
-        let long = EventInput {
-            duration_minutes: Some(u32::MAX),
-            ..event("2026-06-01T09:00")
-        };
-        assert!(matches!(
-            new_event(&long, BERLIN, now()),
-            Err(ToolError::InvalidArgument(_))
-        ));
         let alarms = EventInput {
             alarms: Some(vec![5; 11]),
             ..event("2026-06-01T09:00")
@@ -1788,7 +1689,7 @@ mod tests {
             Err(ToolError::InvalidArgument(_))
         ));
         let p = EventInput {
-            duration_minutes: Some(u32::MAX),
+            alarms: Some(vec![u32::MAX]),
             ..Default::default()
         };
         assert!(matches!(

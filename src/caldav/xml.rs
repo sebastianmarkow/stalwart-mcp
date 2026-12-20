@@ -6,7 +6,6 @@ use quick_xml::reader::NsReader;
 
 pub const DAV: &str = "DAV:";
 pub const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
-pub const APPLE: &str = "http://apple.com/ns/ical/";
 
 #[derive(Debug, Default, Clone)]
 pub struct Element {
@@ -210,7 +209,9 @@ mod tests {
                 .child(CALDAV, "calendar")
                 .is_some()
         );
-        assert_eq!(r.prop(APPLE, "calendar-color").unwrap().text, "#FF2968FF");
+        // A property of a namespace this server does not ask for.
+        let apple = "http://apple.com/ns/ical/";
+        assert_eq!(r.prop(apple, "calendar-color").unwrap().text, "#FF2968FF");
         let comps: Vec<_> = r
             .prop(CALDAV, "supported-calendar-component-set")
             .unwrap()

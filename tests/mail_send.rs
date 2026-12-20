@@ -127,6 +127,23 @@ async fn bob_has(s: &TestStalwart, subject: &str, expected: usize, secs: u64) ->
         .len()
 }
 
+/// The submission of the message `id`, read with the account password.
+async fn submission_of(s: &TestStalwart, id: &str) -> Value {
+    let got = s
+        .jmap_calls(
+            Creds::Account,
+            &[("EmailSubmission/get", json!({"ids": null}))],
+        )
+        .await;
+    got[0]["list"]
+        .as_array()
+        .expect("submissions")
+        .iter()
+        .find(|submission| submission["emailId"] == id)
+        .unwrap_or_else(|| panic!("no submission of {id}"))
+        .clone()
+}
+
 async fn still_a_draft(s: &TestStalwart, mail: &Mail, id: &str) {
     let stored = s.email(id, &["mailboxIds", "keywords"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.drafts: true}));
@@ -154,7 +171,7 @@ async fn send_key_lists_the_drafts_tools_only() {
         assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
         assert_eq!(
             fails(&sender, tool, args).await["error"],
-            "mail_not_enabled",
+            "not_permitted",
             "{tool}"
         );
     }
@@ -169,7 +186,7 @@ async fn send_key_lists_the_drafts_tools_only() {
     let id = draft_to_bob(&writer, "Send: a write key may not").await;
     assert_eq!(
         fails(&writer, "send_draft", json!({"id": id})).await["error"],
-        "mail_not_enabled"
+        "not_permitted"
     );
 }
 
@@ -184,7 +201,7 @@ async fn keys_without_the_send_level_cannot_send() {
         assert!(!tool_names(&c).await.contains(&"send_draft".to_string()));
         assert_eq!(
             fails(&c, "send_draft", json!({"id": id})).await["error"],
-            "mail_not_enabled"
+            "not_permitted"
         );
     }
     still_a_draft(s, mail, &id).await;
@@ -212,11 +229,7 @@ async fn send_key_searches_drafts_only() {
     let unmarked = s
         .import_email(PLAIN, "drafts", &["$seen"], "2026-11-05T10:00:00Z")
         .await;
-    for args in [
-        json!({}),
-        json!({"mailbox_id": mail.drafts}),
-        json!({"include_junk": false}),
-    ] {
+    for args in [json!({}), json!({"mailbox_id": mail.drafts})] {
         let out = ok(&sender, "search_emails", args).await;
         let emails = out["emails"].as_array().expect("emails");
         assert!(emails.iter().any(|e| e["id"] == json!(id)), "{out}");
@@ -232,8 +245,6 @@ async fn send_key_searches_drafts_only() {
     for args in [
         json!({"mailbox_id": mail.inbox}),
         json!({"mailbox_id": mail.junk}),
-        json!({"include_junk": true}),
-        json!({"mailbox_id": mail.drafts, "include_junk": true}),
     ] {
         refused(&sender, "search_emails", args, "drafts_only").await;
     }
@@ -281,7 +292,8 @@ async fn sends_a_draft_to_bob() {
     assert_eq!(out["id"], json!(id));
     assert_eq!(out["recipients"], 1);
     assert_eq!(out["moved_to_sent"], true);
-    let submission = out["submission_id"].as_str().expect("submission_id");
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "recipients", "moved_to_sent"]);
     assert!(
         !out.to_string().contains("bob@example.com"),
         "no addresses in the result: {out}"
@@ -309,19 +321,14 @@ async fn sends_a_draft_to_bob() {
     assert_eq!(bob_has(s, subject, 2, 1).await, 1, "one copy");
 
     // The envelope is the one built here, read back with the account password.
-    let got = s
-        .jmap_calls(
-            Creds::Account,
-            &[("EmailSubmission/get", json!({"ids": [submission]}))],
-        )
-        .await;
-    let envelope = &got[0]["list"][0]["envelope"];
+    let submitted = submission_of(s, &id).await;
+    let submission = submitted["id"].as_str().expect("submission id");
+    let envelope = &submitted["envelope"];
     assert_eq!(envelope["mailFrom"]["email"], "alice@example.com");
     assert_eq!(
         envelope["rcptTo"],
         json!([{"email": "bob@example.com", "parameters": null}])
     );
-    assert_eq!(got[0]["list"][0]["emailId"], json!(id));
 
     // One audit line: who, which draft, which submission, how many.
     let logs = captured_logs();
@@ -359,7 +366,6 @@ async fn the_same_request_sent_twice_arrives_twice() {
     ok(&sender, "send_draft", json!({"id": first["id"]})).await;
     let second = ok(&writer, "create_draft", args).await;
     assert_ne!(second["id"], first["id"]);
-    assert_ne!(second["message_id"], first["message_id"]);
     ok(&sender, "send_draft", json!({"id": second["id"]})).await;
 
     let delivered = s
@@ -385,16 +391,8 @@ async fn envelope_holds_every_checked_recipient_once() {
     .await;
     let out = ok(&sender, "send_draft", json!({"id": id})).await;
     assert_eq!(out["recipients"], 2, "bob counts once");
-    let got = s
-        .jmap_calls(
-            Creds::Account,
-            &[(
-                "EmailSubmission/get",
-                json!({"ids": [out["submission_id"]]}),
-            )],
-        )
-        .await;
-    let rcpt: Vec<&str> = got[0]["list"][0]["envelope"]["rcptTo"]
+    let submitted = submission_of(s, &id).await;
+    let rcpt: Vec<&str> = submitted["envelope"]["rcptTo"]
         .as_array()
         .expect("rcptTo")
         .iter()
@@ -503,7 +501,7 @@ async fn daily_cap_stops_the_second_send() {
         &sender,
         "send_draft",
         json!({"id": second}),
-        "send_limit_reached",
+        "limit_reached",
     )
     .await;
     assert!(
@@ -517,7 +515,7 @@ async fn daily_cap_stops_the_second_send() {
     let logs = captured_logs();
     let line = logs
         .lines()
-        .find(|l| l.contains("send refused") && l.contains("send_limit_reached"))
+        .find(|l| l.contains("send refused") && l.contains("limit_reached"))
         .expect("a WARN line for the cap");
     assert!(line.contains("WARN") && line.contains("count=1"), "{line}");
 }
@@ -680,7 +678,7 @@ async fn what_is_no_draft_is_not_sent() {
     );
     assert_eq!(
         fails(&sender, "send_draft", json!({"id": "../x"})).await["error"],
-        "invalid_id"
+        "invalid_argument"
     );
     assert_eq!(bob_has(s, "Send: no draft", 1, 1).await, 0);
 }

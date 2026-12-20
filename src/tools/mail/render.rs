@@ -29,9 +29,7 @@ pub(super) const SEARCH_TO_MAX: usize = 10;
 
 /// Entries of one address list, and attachments, shown by get_email.
 pub(super) const ADDRESS_MAX: usize = 50;
-/// Message ids shown per header (`message_id`, `in_reply_to`).
-pub(super) const MESSAGE_ID_MAX: usize = 10;
-/// Characters of a name, address, message id or attachment name.
+/// Characters of a name, address or attachment name.
 pub(super) const HEADER_CHARS: usize = 256;
 /// Characters of a subject.
 pub(super) const SUBJECT_CHARS: usize = 1000;
@@ -77,20 +75,6 @@ pub(super) fn capped(v: &Value, max: usize) -> Value {
         Some(text) => Value::String(cut(&strip_invisible(text), max)),
         None => v.clone(),
     }
-}
-
-/// A list of strings (message ids), cut in number and length.
-pub(super) fn capped_list(v: &Value, max_entries: usize, max_chars: usize) -> Value {
-    let out: Vec<Value> = v
-        .as_array()
-        .map(|l| {
-            l.iter()
-                .take(max_entries)
-                .map(|x| capped(x, max_chars))
-                .collect()
-        })
-        .unwrap_or_default();
-    Value::Array(out)
 }
 
 /// The start of a message's visible text on one line. Made here, not taken
@@ -149,9 +133,7 @@ pub(super) fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
 pub(super) struct Caps {
     /// Entries of each address list and of the attachments.
     lists: usize,
-    /// Entries of `message_id` and `in_reply_to`.
-    ids: usize,
-    /// Characters of a name, address, message id or attachment name.
+    /// Characters of a name, address or attachment name.
     strings: usize,
     /// Characters of the subject.
     subject: usize,
@@ -164,28 +146,24 @@ pub(super) struct Caps {
 pub(super) const LEVELS: [Caps; 4] = [
     Caps {
         lists: ADDRESS_MAX,
-        ids: MESSAGE_ID_MAX,
         strings: HEADER_CHARS,
         subject: SUBJECT_CHARS,
         mailboxes: 100,
     },
     Caps {
         lists: 10,
-        ids: 3,
         strings: HEADER_CHARS,
         subject: SUBJECT_CHARS,
         mailboxes: 100,
     },
     Caps {
         lists: 3,
-        ids: 1,
         strings: 100,
         subject: 300,
         mailboxes: 10,
     },
     Caps {
         lists: 1,
-        ids: 1,
         strings: 50,
         subject: 100,
         mailboxes: 3,
@@ -314,28 +292,16 @@ pub(super) fn email_headers(
         })
         .unwrap_or_default();
     let list = |field: &str| addresses(&e[field], caps.lists, caps.strings);
-    // How many recipients the message has, whatever is shown of them: a
-    // reader must be able to tell a cut list from a complete one.
-    let total = |field: &str| e[field].as_array().map_or(0, Vec::len);
-    let totals = ["to", "cc", "bcc"].map(total);
-    let headers = json!({
-        // Where this comes from, before what it says about itself.
-        "provenance": {
-            "source": "email",
-            "trusted": false,
-            "mailbox_role": boxes.role_of(e),
-        },
+    let mut headers = json!({
+        // Where this is filed, before what it says about itself.
+        "mailbox_role": boxes.role_of(e),
         "id": e["id"],
         "thread_id": e["threadId"],
         "mailbox_ids": mailbox_ids(e, caps.mailboxes),
-        "message_id": capped_list(&e["messageId"], caps.ids, caps.strings),
-        "in_reply_to": capped_list(&e["inReplyTo"], caps.ids, caps.strings),
         "from": list("from"),
         "to": list("to"),
         "cc": list("cc"),
         "bcc": list("bcc"),
-        "recipient_totals": {"to": totals[0], "cc": totals[1], "bcc": totals[2]},
-        "recipients_truncated": totals.iter().any(|n| *n > caps.lists),
         "reply_to": list("replyTo"),
         "subject": capped(&e["subject"], caps.subject),
         "sent_at": e["sentAt"],
@@ -344,6 +310,12 @@ pub(super) fn email_headers(
         "flagged": has_keyword(e, "$flagged"),
         "size": e["size"],
     });
+    // A reader must be able to tell a cut list of recipients from a
+    // complete one.
+    let cut = |field: &str| e[field].as_array().is_some_and(|l| l.len() > caps.lists);
+    if ["to", "cc", "bcc"].into_iter().any(cut) {
+        headers["recipients_truncated"] = json!(true);
+    }
     match headers {
         Value::Object(map) => (map, Value::Array(attachments)),
         _ => (serde_json::Map::new(), Value::Array(attachments)),

@@ -168,7 +168,7 @@ impl Ctx {
                 &self.writes,
                 limits.writes_per_day,
                 ToolError::refused(
-                    "write_limit_reached",
+                    "limit_reached",
                     "this key reached its writes for today (limits.writes_per_day)",
                 ),
             ),
@@ -176,7 +176,7 @@ impl Ctx {
                 &self.deletes,
                 limits.deletes_per_day,
                 ToolError::refused(
-                    "delete_limit_reached",
+                    "limit_reached",
                     "this key reached its deletions for today (limits.deletes_per_day); moves \
                      to the trash and to Junk count",
                 ),
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(running.into_inner(), 5, "calls that ran");
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
         for refused in results.into_iter().filter(|r| r.is_err()) {
-            assert_eq!(reason(refused), Some("write_limit_reached"));
+            assert_eq!(reason(refused), Some("limit_reached"));
         }
     }
 
@@ -801,15 +801,12 @@ mod tests {
             write("k", Err(ToolError::Upstream)).await,
             Err(ToolError::Upstream)
         );
-        assert_eq!(
-            reason(write("k", Ok(())).await),
-            Some("write_limit_reached")
-        );
+        assert_eq!(reason(write("k", Ok(())).await), Some("limit_reached"));
         // Another key has its own count, and deletions are counted apart.
         assert_eq!(write("other", Ok(())).await, Ok(()));
         let delete = || ctx.counted(Budget::Delete, "k", async { Ok(()) });
         assert_eq!(delete().await, Ok(()));
-        assert_eq!(reason(delete().await), Some("delete_limit_reached"));
+        assert_eq!(reason(delete().await), Some("limit_reached"));
     }
 
     /// The counts start again when the UTC day changes.
@@ -821,11 +818,11 @@ mod tests {
         let write = || ctx.counted(Budget::Write, "k", async { Ok(()) });
         assert_eq!(write().await, Ok(()));
         assert_eq!(write().await, Ok(()));
-        assert_eq!(reason(write().await), Some("write_limit_reached"));
+        assert_eq!(reason(write().await), Some("limit_reached"));
         *today.lock().unwrap() = day(2);
         assert_eq!(write().await, Ok(()));
         assert_eq!(write().await, Ok(()));
-        assert_eq!(reason(write().await), Some("write_limit_reached"));
+        assert_eq!(reason(write().await), Some("limit_reached"));
     }
 
     /// What each tool tells a client about itself (the MCP annotations):

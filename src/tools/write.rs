@@ -6,7 +6,7 @@ use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse};
 use crate::caldav::{Comp, Precondition, RawCollection, RawItem};
 use crate::config::Level;
 use crate::error::ToolError;
-use crate::ical_write::{self, EventField, EventInput, TaskField, TaskInput, TaskStatus};
+use crate::ical_write::{self, EventInput, TaskInput, TaskStatus};
 use crate::{ical, ids};
 
 const CREATE: Hints = Hints {
@@ -36,21 +36,21 @@ struct UpdateEventArgs {
     #[serde(default)]
     whole_series: bool,
     summary: Option<String>,
-    /// New start; keeps the event's length unless end or duration_minutes
-    /// is given.
+    /// New start, same forms as in create_event. A time change gives start
+    /// and end together.
     start: Option<String>,
+    /// New end.
     end: Option<String>,
-    duration_minutes: Option<u32>,
-    /// IANA zone for the new start/end. Default: the event's own zone.
+    /// IANA zone for the new start and end. Default: the event's own zone.
     time_zone: Option<String>,
+    /// "" removes it.
     location: Option<String>,
+    /// "" removes it.
     description: Option<String>,
+    /// iCalendar RRULE; "" removes it.
     recurrence_rule: Option<String>,
-    /// Replaces all alarms: minutes before the start.
+    /// Replaces all alarms: minutes before the start. [] removes them.
     alarms: Option<Vec<u32>>,
-    /// Fields to remove. Omitted or null fields are never changed.
-    #[serde(default)]
-    clear: Vec<EventField>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -74,20 +74,19 @@ struct UpdateTaskArgs {
     /// The etag from the read the change is based on.
     etag: String,
     summary: Option<String>,
+    /// Due date (YYYY-MM-DD) or date-time; "" removes it.
     due: Option<String>,
+    /// Start date or date-time; "" removes it.
     start: Option<String>,
-    /// IANA zone for the new due/start. Default: the task's own zone.
-    time_zone: Option<String>,
-    /// 1 (highest) to 9 (lowest).
+    /// 1 (highest) to 9 (lowest); 0 removes it.
     priority: Option<u8>,
+    /// "" removes it.
     description: Option<String>,
     /// needs-action, in-process, completed or cancelled. Completing sets the
-    /// completion time and 100 percent.
+    /// completion time.
     status: Option<TaskStatus>,
+    /// 0 to 100.
     percent_complete: Option<u8>,
-    /// Fields to remove. Omitted or null fields are never changed.
-    #[serde(default)]
-    clear: Vec<TaskField>,
 }
 
 /// An etag as Stalwart compares it: quoted and strong.
@@ -109,8 +108,6 @@ struct CreateEventArgs {
     /// End, same form as start; all-day end dates are exclusive. Default:
     /// start + 60 minutes, or the next day for all-day events.
     end: Option<String>,
-    /// Length in minutes, instead of end.
-    duration_minutes: Option<u32>,
     /// IANA zone the event is stored in. Default: the server's default zone.
     time_zone: Option<String>,
     location: Option<String>,
@@ -132,9 +129,6 @@ struct CreateTaskArgs {
     due: Option<String>,
     /// Start date or date-time.
     start: Option<String>,
-    /// IANA zone for due/start without an offset. Default: the server's
-    /// default zone.
-    time_zone: Option<String>,
     /// 1 (highest) to 9 (lowest).
     priority: Option<u8>,
     description: Option<String>,
@@ -158,9 +152,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "update_event",
             "Change an event",
             "Change fields of an event. Fields left out or null stay as they are, and \
-                clear lists fields to remove; everything else stored in the event is kept. \
-                Needs the etag from your read; after a conflict, read the event again. An event \
-                with attendees is refused.",
+                everything else stored in the event is kept. Needs the etag from your read; \
+                after a conflict, read the event again. An event with attendees is refused.",
             Scope::Calendar(Level::Write),
             CHANGE,
         )
@@ -169,8 +162,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "update_task",
             "Change a task",
             "Change fields of a task, e.g. status completed to tick it off. Fields \
-                left out or null stay as they are, and clear lists fields to remove. Needs the \
-                etag from your read; after a conflict, read the task again.",
+                left out or null stay as they are. Needs the etag from your read; after a \
+                conflict, read the task again.",
             Scope::Tasks(Level::Write),
             CHANGE,
         )
@@ -293,7 +286,6 @@ async fn store_new(
     caller: Caller<'_>,
     collection: &RawCollection,
     ics: &str,
-    tz: chrono_tz::Tz,
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
     let href = format!("{}{}", collection.href, resource_name());
@@ -307,7 +299,7 @@ async fn store_new(
             other => other,
         })?;
     tracing::info!(item = %id, "created");
-    let mut out = super::item::item_json(ctx, caller, &id, false, tz).await?;
+    let mut out = super::item::item_json(ctx, caller, &id, false).await?;
     out["collection_name"] = serde_json::json!(collection.name);
     Ok(out)
 }
@@ -315,40 +307,34 @@ async fn store_new(
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: CreateEventArgs = parse(args)?;
     let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
-    let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let input = EventInput {
         summary: Some(a.summary),
         start: Some(a.start),
         end: a.end,
-        duration_minutes: a.duration_minutes,
         time_zone: a.time_zone,
         location: a.location,
         description: a.description,
         recurrence_rule: a.recurrence_rule,
         alarms: a.alarms,
-        clear: Vec::new(),
     };
     let ics = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &ics, tz).await
+    store_new(ctx, caller, &collection, &ics).await
 }
 
 pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: CreateTaskArgs = parse(args)?;
     let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
-    let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
     let input = TaskInput {
         summary: Some(a.summary),
         due: a.due,
         start: a.start,
-        time_zone: a.time_zone,
         priority: a.priority,
         description: a.description,
         status: Some(TaskStatus::NeedsAction),
         percent_complete: None,
-        clear: Vec::new(),
     };
     let ics = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &ics, tz).await
+    store_new(ctx, caller, &collection, &ics).await
 }
 
 /// The stored item `id`, for a change based on `etag` by a tool for items
@@ -388,11 +374,10 @@ async fn load_for_change(
             Comp::Task => "this id is an event; use update_event",
         }));
     }
+    // Without an etag from Stalwart the item cannot be changed safely.
     if current.etag.trim().is_empty() {
-        return Err(ToolError::refused(
-            "no_etag",
-            "Stalwart returned no etag for this item, so it cannot be changed safely",
-        ));
+        tracing::warn!("Stalwart returned no etag for an item");
+        return Err(ToolError::Upstream);
     }
     if normalised_etag(&current.etag) != normalised_etag(etag) {
         return Err(ToolError::Conflict);
@@ -408,7 +393,6 @@ async fn change(
     kind: Comp,
     id: &str,
     etag: &str,
-    tz: chrono_tz::Tz,
     patch: impl FnOnce(&str) -> Result<String, ToolError>,
 ) -> Result<Value, ToolError> {
     let current = load_for_change(ctx, caller, Some(kind), id, etag).await?;
@@ -422,27 +406,24 @@ async fn change(
         )
         .await?;
     tracing::info!(item = %id, "updated");
-    super::item::item_json(ctx, caller, id, false, tz).await
+    super::item::item_json(ctx, caller, id, false).await
 }
 
 pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateEventArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
-    let tz = crate::time::parse_tz(a.time_zone.as_deref(), default_tz)?;
     let input = EventInput {
         summary: a.summary,
         start: a.start,
         end: a.end,
-        duration_minutes: a.duration_minutes,
         time_zone: a.time_zone,
         location: a.location,
         description: a.description,
         recurrence_rule: a.recurrence_rule,
         alarms: a.alarms,
-        clear: a.clear,
     };
     let whole_series = a.whole_series;
-    change(ctx, caller, Comp::Event, &a.id, &a.etag, tz, |text| {
+    change(ctx, caller, Comp::Event, &a.id, &a.etag, |text| {
         ical_write::patch_event(text, &input, whole_series, default_tz, chrono::Utc::now())
     })
     .await
@@ -451,19 +432,16 @@ pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
 pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: UpdateTaskArgs = parse(args)?;
     let default_tz = ctx.cfg.default_timezone;
-    let tz = crate::time::parse_tz(a.time_zone.as_deref(), default_tz)?;
     let input = TaskInput {
         summary: a.summary,
         due: a.due,
         start: a.start,
-        time_zone: a.time_zone,
         priority: a.priority,
         description: a.description,
         status: a.status,
         percent_complete: a.percent_complete,
-        clear: a.clear,
     };
-    change(ctx, caller, Comp::Task, &a.id, &a.etag, tz, |text| {
+    change(ctx, caller, Comp::Task, &a.id, &a.etag, |text| {
         ical_write::patch_task(text, &input, default_tz, chrono::Utc::now())
     })
     .await
@@ -506,12 +484,7 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         .delete(&current.href, &normalised_etag(&current.etag))
         .await?;
     tracing::info!(item = %a.id, "deleted");
-    let (ical_text, warning) = super::item::raw_field(current.ical);
-    let mut out = serde_json::json!({"deleted": a.id, "ical": ical_text});
-    if let Some(w) = warning {
-        out["warnings"] = serde_json::json!([w]);
-    }
-    Ok(out)
+    Ok(serde_json::json!({"deleted": a.id, "ical": current.ical}))
 }
 
 #[cfg(test)]

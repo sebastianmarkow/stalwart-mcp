@@ -12,14 +12,11 @@ const MAX_RANGE_DAYS: i64 = 2 * 366;
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    /// Start of the range (inclusive): YYYY-MM-DD, YYYY-MM-DDTHH:MM[:SS] in
-    /// time_zone, or RFC 3339 with an offset.
+    /// Start of the range (inclusive): YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS]
+    /// in the server's time zone, or RFC 3339 with an offset.
     from: String,
     /// End of the range (exclusive), same forms as from.
     to: String,
-    /// IANA time zone for from/to without an offset and for all-day and
-    /// floating events. Defaults to the server's default time zone.
-    time_zone: Option<String>,
     /// Only these collections (ids from list_collections). Default: all that
     /// hold events.
     collection_ids: Option<Vec<String>>,
@@ -36,7 +33,8 @@ pub fn spec() -> ToolSpec {
         "List calendar events that overlap a time range, sorted by start. Recurring \
             events are expanded into occurrences, which share one id. All-day end dates are \
             exclusive: an event on 1 March ends on 2 March. Descriptions are shortened; \
-            get_item returns one event in full.",
+            get_item returns one event in full. When truncated is true, events are missing: \
+            narrow the range.",
         super::Scope::Calendar(crate::config::Level::Read),
         super::Hints::READ,
     )
@@ -44,7 +42,7 @@ pub fn spec() -> ToolSpec {
 
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = ctx.cfg.default_timezone;
     let (from, to) = range(&args.from, &args.to, tz)?;
     let window = Window {
         from,
@@ -60,16 +58,15 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     // the server-side filter so none are missed, then filter exactly.
     let margin = chrono::TimeDelta::days(2);
     let mut found: Vec<Found> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut cut_by_server = false;
+    // Stalwart returned only part of the matches (its maxResults limit),
+    // or a series has too many occurrences before the range to expand.
+    let mut incomplete = false;
     for (collection_id, c) in collections {
         let ranged = dav
             .query(&c.href, Comp::Event, Some((from - margin, to + margin)))
             .await?;
         let recurring = dav.query_recurring(&c.href, Comp::Event).await?;
-        if ranged.truncated || recurring.truncated {
-            cut_by_server = true;
-        }
+        incomplete |= ranged.truncated || recurring.truncated;
         let mut items = ranged.items;
         for item in recurring.items {
             if !items.iter().any(|i| i.href == item.href) {
@@ -92,34 +89,16 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         .await
         .map_err(|_| ToolError::Upstream)?;
         found.append(&mut part);
-        for id in cut {
-            warnings.push(format!(
-                "recurring event {id} has too many occurrences before this range to expand; \
-                 some of its occurrences may be missing"
-            ));
-        }
+        incomplete |= !cut.is_empty();
     }
     sort_found(&mut found);
     let (events, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
-    let truncated = truncated || cut_by_server;
-    if cut_by_server {
-        warnings.push(
-            "Stalwart returned only part of the matching events (its maxResults limit); \
-             narrow the range or the collections"
-                .into(),
-        );
-    }
     // The warning first: it has to be read before the content.
-    let mut out = json!({
+    Ok(json!({
         "content_warning": super::CALENDAR_CONTENT_WARNING,
         "events": events,
-        "truncated": truncated,
-        "time_zone": tz.name(),
-    });
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
-    }
-    Ok(out)
+        "truncated": truncated || incomplete,
+    }))
 }
 
 /// The range a call asks for, its bounds read in `tz`: not empty, and at
@@ -230,7 +209,6 @@ fn occurrences_of(
         let value = json!({
             "id": id,
             "collection_id": collection_id,
-            "uid": o.comp.uid(),
             "etag": item.etag,
             "summary": summary,
             "start": ical::format_time(&o.start, &o.anchor),
@@ -240,7 +218,6 @@ fn occurrences_of(
             "location": location,
             "status": ical::status(o.comp),
             "recurring": o.recurrence_id.is_some(),
-            "recurrence_id": o.recurrence_id,
             "has_attendees": ical::has_attendees(o.comp),
             "description": description,
         });

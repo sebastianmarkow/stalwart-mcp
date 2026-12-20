@@ -65,7 +65,7 @@ restart [R].
 | 412, empty body | stale `If-Match`, or `If-None-Match: *` on an existing name | `conflict` [T] |
 | 412 with `<D:error>` (`supported-calendar-data`, `max-resource-size`, `valid-calendar-data`, …) | invalid or oversized data | `invalid_argument` naming the condition [T] |
 | 403 with `<D:error>` (`no-uid-conflict`, `supported-calendar-component`, …) | UID changed or taken, wrong component for the calendar, too many attendees | `invalid_argument` naming the condition [T] |
-| 403 without a body | permission missing | `upstream_forbidden` |
+| 403 without a body | permission missing | `upstream_error` ("Stalwart refused this change") |
 | 409 | collection missing | `not_found` |
 | 507 | over quota | `invalid_argument` |
 | 503 with `Retry-After` | store contention | retried |
@@ -172,7 +172,7 @@ The mail tools use JMAP (RFC 8620/8621) with the same app password as CalDAV.
 - **The session depends on the credential** [T]: `primaryAccounts` and
   `accountCapabilities` list only the capabilities the credential has
   permissions for. A calendar-only app password gets a session without a
-  mail account, so stalwart-mcp reports `upstream_auth` ("missing a
+  mail account, so stalwart-mcp reports `upstream_error` ("missing a
   permission") before any mail method is called. `capabilities` at the top
   level lists everything regardless.
 - A 401 or 403 trips the same pause as for CalDAV (above): no JMAP request is
@@ -398,8 +398,9 @@ what the agent reads, and such text cannot be written into a draft.
 
 ### Where a message comes from
 
-`get_email` and `get_thread` give each message `provenance`: `source`,
-`trusted` (always false) and `mailbox_role`.
+`get_email` and `get_thread` give each message its `mailbox_role` (the
+role of the mailbox it is filed in; `junk` wins) and nothing that would
+vouch for the sender.
 
 What a message's `Authentication-Results` headers say (SPF, DKIM, DMARC) is
 not reported. Reading them was removed: an account on the same server can

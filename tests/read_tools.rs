@@ -104,7 +104,8 @@ async fn lists_task_only_collection() {
     let (_, out) = call(&c, "list_collections", json!({})).await;
     let errands = find(&out, "collections", "name", "Errands");
     assert_eq!(errands["holds"], json!(["tasks"]));
-    assert_eq!(errands["color"], "#FF2968FF");
+    let fields: Vec<&String> = errands.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "name", "holds"]);
 }
 
 #[tokio::test]
@@ -120,7 +121,14 @@ async fn upstream_auth_error_is_reported() {
     let c = client(&server, &server.key).await;
     let (err, out) = call(&c, "list_collections", json!({})).await;
     assert!(err);
-    assert_eq!(out["error"], "upstream_auth");
+    assert_eq!(out["error"], "upstream_error");
+    // The message says which upstream error it is.
+    assert!(
+        out["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("rejected the server's app password")),
+        "{out}"
+    );
     assert!(!out.to_string().contains("wrong-password-value"));
 }
 
@@ -164,18 +172,23 @@ async fn single_event_in_range() {
     assert_eq!(e["status"], "confirmed");
     assert_eq!(e["recurring"], false);
     assert_eq!(e["has_attendees"], false);
-    assert_eq!(e["uid"], "event-single@example.com");
     assert!(e["etag"].as_str().is_some_and(|t| !t.is_empty()));
+    for gone in ["uid", "recurrence_id"] {
+        assert!(e.get(gone).is_none(), "{gone}: {e}");
+    }
     assert_eq!(out["truncated"], false);
-    // A list says which zone it read the range in: the server's default,
-    // or the one asked for.
-    assert_eq!(out["time_zone"], "Europe/Berlin");
-    let elsewhere = events(
+    // The range is read in the server's zone; a list names none, and
+    // takes none.
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["content_warning", "events", "truncated"]);
+    let (err, out) = call(
         &c,
+        "list_events",
         json!({"from": "2026-02-02", "to": "2026-02-03", "time_zone": "America/New_York"}),
     )
     .await;
-    assert_eq!(elsewhere["time_zone"], "America/New_York");
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "invalid_argument");
 }
 
 #[tokio::test]
@@ -235,7 +248,6 @@ async fn weekly_series_with_override_and_exdate() {
     let list = out["events"].as_array().unwrap();
     assert!(list.iter().all(|e| e["recurring"] == true));
     assert_eq!(list[1]["summary"], "Standup (moved)");
-    assert_eq!(list[1]["recurrence_id"], "2026-04-13T09:00:00+02:00");
     assert_eq!(
         list[0]["id"], list[1]["id"],
         "occurrences share the resource id"
@@ -349,7 +361,11 @@ fn summaries(out: &Value) -> Vec<String> {
 async fn default_lists_open_only() {
     let (_s, c) = connect().await;
     let out = tasks(&c, json!({})).await;
-    assert_eq!(out["time_zone"], "Europe/Berlin", "server default");
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        ["content_warning", "tasks", "total", "offset", "truncated"]
+    );
     assert_eq!(
         summaries(&out),
         ["Write report", "Pick up parcel", "Buy milk", "Call plumber"],
@@ -358,7 +374,9 @@ async fn default_lists_open_only() {
     let report = &out["tasks"][0];
     assert_eq!(report["status"], "in-process");
     assert_eq!(report["due"], "2026-12-18T09:00:00Z");
-    assert_eq!(report["percent_complete"], 40);
+    for gone in ["uid", "percent_complete"] {
+        assert!(report.get(gone).is_none(), "{gone}: {report}");
+    }
     assert_eq!(report["description"], "Quarterly numbers");
     let parcel = &out["tasks"][1];
     assert_eq!(parcel["due"], "2026-12-19");
@@ -490,7 +508,9 @@ async fn task_details() {
     assert_eq!(t["kind"], "task");
     assert_eq!(t["status"], "in-process");
     assert_eq!(t["due"], "2026-12-18T09:00:00Z");
-    assert_eq!(t["percent_complete"], 40);
+    for gone in ["uid", "percent_complete", "duration"] {
+        assert!(t.get(gone).is_none(), "{gone}: {t}");
+    }
     assert_eq!(t["description"], "Quarterly numbers");
     assert!(t.get("end").is_none(), "tasks have due, not end");
 }
@@ -538,7 +558,7 @@ async fn foreign_id_invalid_id() {
         assert!(err);
         // invalid_id (not not_found) shows the id was refused before any
         // request for it was sent to Stalwart.
-        assert_eq!(out["error"], "invalid_id", "{id}");
+        assert_eq!(out["error"], "invalid_argument", "{id}");
     }
 }
 

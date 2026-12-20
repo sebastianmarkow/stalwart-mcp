@@ -108,5 +108,88 @@ the call deadline.
 
 ## Rulings
 
-The calls made while building are listed at the end of this file once the
-work is done.
+Calls made while building, each with what it costs if it is wrong.
+
+Descriptions and schemas
+- `maximum: 255` (the bound of `u8`) goes with `minimum: 0`. Cost: none;
+  the server checks the real ranges.
+- A description has at most 500 characters. Cost: a longer one fails a test.
+- `create_event` and `create_task` say "after an error, look before calling
+  again", as `create_draft` does. Cost: about 25 tokens each.
+
+Ids and levels
+- A key that may read an item and not change it gets `not_permitted`, not
+  `not_found`: it can read the item anyway. Cost: one line.
+- The level is checked once, before the hint "this id is a task; use
+  update_task": a key with calendar `write` and tasks `read` that calls
+  `update_event` on a task is told it may not change it. Cost: a less
+  helpful message.
+- For an object of neither side (a journal entry), a side without a level
+  decides: `not_found`, also when the other side is read-only.
+- A name taken on create (one chance in 2^128) is `upstream_error`, never
+  an overwrite.
+
+Drafts and sending
+- Reasons of `send_draft`: `send_not_configured`, `not_a_draft`,
+  `not_sendable`, `no_recipients`, `recipient_not_allowed`,
+  `unknown_sender`, `limit_reached`, `submission_rejected`.
+  `not_sendable` takes in `not_plain_text`, `hidden_characters`,
+  `too_large_to_review` and `too_many_recipients`. Cost: the rule is in the
+  message, not in the reason.
+- `already_sent` is `not_a_draft` with a message of its own: what the agent
+  does next is the same. Cost: one reason to bring back.
+- `submission_rejected` stays: Stalwart said no, the count is given back,
+  and another try may work.
+- The rules run before the allowlist: an address `create_draft` would not
+  write is `not_sendable`, not `recipient_not_allowed`. The allowlist still
+  counts an unusable entry against the draft.
+- A stored draft with a Reply-To is `not_sendable`: `create_draft` writes
+  none. Before, one that was shown whole was sent. Cost: such a draft is
+  sent from a mail client.
+- The sender's display name is held to the name rule (64 characters,
+  nothing hidden; before, 256). Cost: an identity with a longer name cannot
+  send through this server.
+- A draft with recipients only in cc or bcc is `not_sendable`, as
+  `create_draft` refuses it. Before, it was sent.
+- `get_email` returns 30,000 characters of body, exactly the most a draft
+  holds (before: 20,000, or up to 80,000 on request). Cost: the rest of a
+  longer message cannot be read. Up to 34,600 every guarantee holds.
+- `recipients_truncated` stays, and is there only when a list was cut:
+  with `recipient_totals` gone it is the one sign of it. Sending no longer
+  reads it.
+
+Operator settings
+- The header timeout is 10 seconds, the old default.
+
+Parameters, fields and errors
+- `priority: 0` removes a task's priority (iCalendar reads 0 as "none").
+- A summary cannot be emptied: `invalid_argument`. Before, an empty one was
+  written.
+- An empty text is a field left out in `create_event` and `create_task`
+  too.
+- `update_event` with only one of `start` and `end`, or with `time_zone`
+  and neither, is `invalid_argument`. Before, an end alone was accepted and
+  the start rewritten into its zone. Cost: one more argument for an agent.
+- Start and end of a time change are compared as written in their one
+  zone, as `create_event` does. Cost: in the hour a clock is set back, an
+  end may be accepted that is not after the start.
+- `update_task` writes new times in the task's own zone, else in the
+  server's.
+- `overrides[].recurrence_id` of `get_item` stays: it says which occurrence
+  was moved. Only the field of `list_events` goes. Cost: one field.
+- `get_item` works out `end` for an event stored with a length, so nothing
+  is lost with `duration`.
+- `percent_complete` stays a parameter of `update_task` though no result
+  shows it any more: removing a parameter was not asked for. Worth a look.
+- `get_item` has `truncated` only with `raw: true`, true when the text was
+  too large to return. `list_events` is `truncated` also when a series
+  could not be expanded in full. The reason is no longer named.
+- `invalid_id` is `invalid_argument`: the brief's six codes have no other
+  place for it.
+- `no_etag` and `no_identity` are `upstream_error` and, like every upstream
+  error, keep the count taken for the call, though nothing changed. Neither
+  happens with Stalwart 1.3.1. Cost: one write of the day.
+- The error variants stay apart inside the server (the auth latch and the
+  daily counts tell them apart); only the codes merge. `changed_nothing` is
+  unchanged.
+- The CalDAV client no longer asks Stalwart for a collection's colour.

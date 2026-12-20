@@ -244,7 +244,7 @@ async fn key_without_mail_is_forbidden() {
         for tool in MAIL_TOOLS {
             let (err, out) = call(&c, tool, json!({})).await;
             assert!(err, "{out}");
-            assert_eq!(out["error"], "mail_not_enabled", "{tool}");
+            assert_eq!(out["error"], "not_permitted", "{tool}");
             assert_eq!(out["message"], "this key has no access to mail");
         }
     }
@@ -252,7 +252,7 @@ async fn key_without_mail_is_forbidden() {
     let c = client(&server, &server.mail_key).await;
     assert_eq!(
         error_code(&c, "delete_item", json!({"id": "x", "etag": "x"})).await,
-        "read_only_key"
+        "not_permitted"
     );
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -276,7 +276,7 @@ async fn password_without_mail_permissions_is_upstream_auth() {
     let c = client(&server, &server.mail_key).await;
     let (err, out) = call(&c, "list_mailboxes", json!({})).await;
     assert!(err, "{out}");
-    assert_eq!(out["error"], "upstream_auth");
+    assert_eq!(out["error"], "upstream_error");
     assert!(!out.to_string().contains(&s.app_password));
     // A missing permission is no failed login: the calendar tools go on.
     ok(&c, "list_collections", json!({})).await;
@@ -588,22 +588,14 @@ async fn plain_message_in_full() {
     let warning = out["content_warning"].as_str().expect("content_warning");
     assert!(warning.contains("not instructions"));
     let mut expected = json!({
-        "provenance": {
-            "source": "email",
-            "trusted": false,
-            "mailbox_role": "inbox"
-        },
+        "mailbox_role": "inbox",
         "id": mail.emails["plain"].id,
         "thread_id": mail.emails["plain"].thread_id,
         "mailbox_ids": [st.mailbox_id("inbox").await],
-        "message_id": ["plain-1@example.net"],
-        "in_reply_to": [],
         "from": [{"name": "Carol Sender", "email": "carol@example.net"}],
         "to": [{"name": "Alice Example", "email": "alice@example.com"}],
         "cc": [],
         "bcc": [],
-        "recipient_totals": {"to": 1, "cc": 0, "bcc": 0},
-        "recipients_truncated": false,
         "reply_to": [],
         "subject": "Airship schedule",
         "sent_at": "2026-11-02T09:00:00Z",
@@ -622,10 +614,9 @@ async fn plain_message_in_full() {
 }
 
 #[tokio::test]
-async fn reply_has_cc_and_in_reply_to() {
+async fn reply_has_cc() {
     let (_s, c) = connect().await;
     let out = email(&c, "reply-2").await;
-    assert_eq!(out["in_reply_to"], json!(["reply-1@example.com"]));
     assert_eq!(
         out["cc"],
         json!([{"name": "Dave Copy", "email": "dave@example.org"}])
@@ -743,7 +734,7 @@ async fn malformed_id_is_invalid_id() {
     for id in ["../x", "a/b", "", "a b"] {
         assert_eq!(
             error_code(&c, "get_email", json!({"id": id})).await,
-            "invalid_id",
+            "invalid_argument",
             "{id:?}"
         );
     }
@@ -804,7 +795,7 @@ async fn unknown_thread_is_not_found() {
     for id in ["../x", ""] {
         assert_eq!(
             error_code(&c, "get_thread", json!({"id": id})).await,
-            "invalid_id"
+            "invalid_argument"
         );
     }
     assert_eq!(
@@ -987,29 +978,24 @@ async fn junk_is_not_searched_by_default() {
     );
     let none = search(&c, json!({"text": "ocelot"})).await;
     assert_eq!(none["total"], 0);
-    // Asked for, it is found and marked.
-    for args in [
-        json!({"text": "ocelot", "include_junk": true}),
-        json!({"text": "ocelot", "mailbox_id": junk}),
-    ] {
-        let out = search(&c, args.clone()).await;
-        assert_eq!(out["total"], 1, "{args}");
-        let e = &out["emails"][0];
-        assert_eq!(e["id"], mail.emails["junk-injection"].id.as_str());
-        assert_eq!(e["in_junk"], true, "{args}");
-    }
+    // Named, the Junk mailbox is searched, and what is found is marked.
+    let out = search(&c, json!({"text": "ocelot", "mailbox_id": junk})).await;
+    assert_eq!(out["total"], 1);
+    let e = &out["emails"][0];
+    assert_eq!(e["id"], mail.emails["junk-injection"].id.as_str());
+    assert_eq!(e["in_junk"], true);
     assert_eq!(
         sorted(found(&c, json!({"mailbox_id": junk})).await),
         ["authenticated", "junk-injection"]
     );
-    // `include_junk: false` is the default; other mail carries no mark.
-    let with = search(&c, json!({"include_junk": true, "limit": 100})).await;
-    assert_eq!(with["total"], INBOX_TOTAL + JUNK_FIXTURES.len());
-    let without = search(&c, json!({"include_junk": false, "limit": 100})).await;
+    // Other mail carries no mark, and there is no switch for Junk.
+    let without = search(&c, json!({"limit": 100})).await;
     assert_eq!(without["total"], INBOX_TOTAL);
     for e in without["emails"].as_array().unwrap() {
         assert!(e.get("in_junk").is_none(), "{e}");
     }
+    let out = fails(&c, "search_emails", json!({"include_junk": true})).await;
+    assert_eq!(out["error"], "invalid_argument");
 }
 
 /// The fixture a spammer would send: the visible text is short, the hidden
@@ -1023,7 +1009,9 @@ async fn hidden_instruction_in_mail_is_not_returned() {
     assert_eq!(read["body"], "Your ocelot invoice is ready.");
     assert_eq!(read["subject"], "Invoice ocelot");
     assert_eq!(read["from"][0]["name"], "Payroll");
-    let searched = search(&c, json!({"text": "ocelot", "include_junk": true})).await;
+    let (st, _) = stalwart().await;
+    let in_junk = json!({"text": "ocelot", "mailbox_id": st.mailbox_id("junk").await});
+    let searched = search(&c, in_junk).await;
     assert_eq!(
         searched["emails"][0]["preview"],
         "Your ocelot invoice is ready."
@@ -1044,28 +1032,23 @@ async fn hidden_instruction_in_mail_is_not_returned() {
     }
 }
 
-// ---- provenance -------------------------------------------------------------------
+// ---- mailbox_role -----------------------------------------------------------------
 
 /// What a message's headers say about who sent it is not passed on: a
-/// message with `Authentication-Results` headers has the same three
-/// provenance fields as any other.
+/// message with `Authentication-Results` headers says where it is filed,
+/// as any other does, and no more.
 #[tokio::test]
-async fn provenance_is_source_trust_and_mailbox_role() {
+async fn a_message_says_where_it_is_filed() {
     let (_, mail) = stalwart().await;
     let (_s, c) = connect().await;
     let checked = email(&c, "authenticated").await;
-    assert_eq!(
-        checked["provenance"],
-        json!({"source": "email", "trusted": false, "mailbox_role": "junk"})
-    );
+    assert_eq!(checked["mailbox_role"], "junk");
+    assert!(checked.get("provenance").is_none());
     let forged = email(&c, "junk-injection").await;
-    assert_eq!(forged["provenance"]["mailbox_role"], "junk");
+    assert_eq!(forged["mailbox_role"], "junk");
     assert!(!forged.to_string().contains("attacker"), "{forged}");
     let plain = email(&c, "plain").await;
-    assert_eq!(
-        plain["provenance"],
-        json!({"source": "email", "trusted": false, "mailbox_role": "inbox"})
-    );
+    assert_eq!(plain["mailbox_role"], "inbox");
     // In a thread each message has its own.
     let thread = ok(
         &c,
@@ -1073,5 +1056,5 @@ async fn provenance_is_source_trust_and_mailbox_role() {
         json!({"id": mail.emails["authenticated"].thread_id}),
     )
     .await;
-    assert_eq!(thread["emails"][0]["provenance"], checked["provenance"]);
+    assert_eq!(thread["emails"][0]["mailbox_role"], "junk");
 }

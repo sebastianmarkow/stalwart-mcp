@@ -25,12 +25,10 @@ struct Args {
     /// Which tasks: "open" (default), "completed" or "all".
     #[serde(default)]
     status: StatusFilter,
-    /// Only tasks due before this point (YYYY-MM-DD, local date-time or
-    /// RFC 3339); tasks without a due date are left out.
+    /// Only tasks due before this point (YYYY-MM-DD or a date-time in the
+    /// server's time zone, or RFC 3339); tasks without a due date are left
+    /// out.
     due_before: Option<String>,
-    /// IANA time zone for due_before and for all-day and floating due dates.
-    /// Defaults to the server's default time zone.
-    time_zone: Option<String>,
     /// Only these collections (ids from list_collections). Default: all that
     /// hold tasks.
     collection_ids: Option<Vec<String>>,
@@ -47,7 +45,8 @@ pub fn spec() -> ToolSpec {
         "list_tasks",
         "List tasks",
         "List tasks (to-dos), sorted by due date, undated ones last. Descriptions are \
-            shortened; get_item returns one task in full.",
+            shortened; get_item returns one task in full. When truncated is true, ask for \
+            the next page with offset.",
         super::Scope::Tasks(crate::config::Level::Read),
         super::Hints::READ,
     )
@@ -55,7 +54,7 @@ pub fn spec() -> ToolSpec {
 
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
-    let tz = crate::time::parse_tz(args.time_zone.as_deref(), ctx.cfg.default_timezone)?;
+    let tz = ctx.cfg.default_timezone;
     let due_before = args
         .due_before
         .as_deref()
@@ -111,7 +110,6 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
             let value = json!({
                 "id": id,
                 "collection_id": collection_id,
-                "uid": comp.uid(),
                 "etag": item.etag,
                 "summary": summary,
                 "status": status,
@@ -119,7 +117,6 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
                 "start": fmt(ICalendarProperty::Dtstart),
                 "completed": fmt(ICalendarProperty::Completed),
                 "priority": ical::integer(comp, ICalendarProperty::Priority).filter(|p| *p != 0),
-                "percent_complete": ical::integer(comp, ICalendarProperty::PercentComplete),
                 "description": description
                     .map(|d| crate::text::cut(&d, ical::LIST_DESCRIPTION_CHARS)),
             });
@@ -136,21 +133,16 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     let offset = args.offset.unwrap_or(0) as usize;
     let page: Vec<Value> = found.into_iter().skip(offset).map(|(_, _, v)| v).collect();
     let (tasks, truncated) = super::fit(page, limit);
-    // The warning first: it has to be read before the content.
-    let mut out = json!({
+    // The warning first: it has to be read before the content. Truncated
+    // also when Stalwart returned only part of the tasks (its maxResults
+    // limit).
+    Ok(json!({
         "content_warning": super::CALENDAR_CONTENT_WARNING,
         "tasks": tasks,
         "total": total,
         "offset": offset,
         "truncated": truncated || cut_by_server,
-        "time_zone": tz.name(),
-    });
-    if cut_by_server {
-        out["warnings"] = json!([
-            "Stalwart returned only part of the tasks (its maxResults limit); pass collection_ids to narrow"
-        ]);
-    }
-    Ok(out)
+    }))
 }
 
 #[cfg(test)]

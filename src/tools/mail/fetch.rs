@@ -47,13 +47,11 @@ pub(super) const SEARCH_PROPERTIES: [&str; 13] = [
 ];
 
 /// What the tools read of a whole message (body values come separately).
-pub(super) const MESSAGE_PROPERTIES: [&str; 19] = [
+pub(super) const MESSAGE_PROPERTIES: [&str; 17] = [
     "id",
     "threadId",
     "mailboxIds",
     "keywords",
-    "messageId",
-    "inReplyTo",
     "from",
     "to",
     "cc",

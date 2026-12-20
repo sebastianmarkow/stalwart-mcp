@@ -211,7 +211,7 @@ async fn submission_is_built_from_the_checked_recipients() {
     assert!(!err, "{out}");
     assert_eq!(
         out,
-        json!({"id": DRAFT, "submission_id": "sub1", "recipients": 2, "moved_to_sent": true})
+        json!({"id": DRAFT, "recipients": 2, "moved_to_sent": true})
     );
     let state = state.lock().unwrap();
     assert_eq!(state.submissions.len(), 1);
@@ -322,7 +322,7 @@ async fn rejected_submission_does_not_use_up_the_daily_cap() {
     // And that one counts.
     set(&state, |s| s.moved = false);
     let (_, out) = send(&c).await;
-    assert_eq!(out["reason"], "send_limit_reached");
+    assert_eq!(out["reason"], "limit_reached");
     assert_eq!(state.lock().unwrap().submissions.len(), 3);
     assert!(!captured_logs().contains("secret-detail"));
 }
@@ -340,7 +340,7 @@ async fn submission_without_an_answer_stays_counted() {
             s.submission = Submission::Created { moves_draft: true }
         });
         let (_, out) = send(&c).await;
-        assert_eq!(out["reason"], "send_limit_reached");
+        assert_eq!(out["reason"], "limit_reached");
         assert_eq!(state.lock().unwrap().submissions.len(), 1);
     }
 }
@@ -379,7 +379,6 @@ async fn sent_draft_that_cannot_be_moved_is_reported() {
     });
     let (err, out) = send(&c).await;
     assert!(!err, "the mail went out: {out}");
-    assert_eq!(out["submission_id"], "sub1");
     assert_eq!(out["moved_to_sent"], false);
     assert!(
         out["warning"]
@@ -483,7 +482,7 @@ async fn delete_without_an_answer_stays_counted() {
     assert_eq!(out["error"], "upstream_error");
     set(&state, |s| s.destroy_unanswered = false);
     let (_, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
-    assert_eq!(out["reason"], "delete_limit_reached", "{out}");
+    assert_eq!(out["reason"], "limit_reached", "{out}");
     assert!(!state.lock().unwrap().destroyed);
 }
 
@@ -495,7 +494,7 @@ async fn delete_that_changed_nothing_is_given_back() {
     let (_, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
     assert_eq!(out["error"], "conflict");
     let (_, out) = call(&c, "delete_draft", json!({"id": "../x"})).await;
-    assert_eq!(out["error"], "invalid_id");
+    assert_eq!(out["error"], "invalid_argument");
     set(&state, |s| s.destroy_mismatch = false);
     let (err, out) = call(&c, "delete_draft", json!({"id": DRAFT})).await;
     assert!(!err, "{out}");

@@ -34,21 +34,26 @@ pub enum ToolError {
 }
 
 impl ToolError {
+    /// The code a client sees. Six of them: what the caller got wrong
+    /// (`invalid_argument`), what is not there (`not_found`), what changed
+    /// meanwhile (`conflict`), what the key may not do (`not_permitted`),
+    /// what the server will not do (`refused`, with a reason), and what
+    /// went wrong at Stalwart (`upstream_error`). The message says which
+    /// case of a code it is.
     pub fn code(&self) -> &'static str {
         match self {
-            ToolError::InvalidId => "invalid_id",
-            ToolError::InvalidArgument(_) => "invalid_argument",
+            ToolError::InvalidId | ToolError::InvalidArgument(_) => "invalid_argument",
             ToolError::NotFound => "not_found",
-            ToolError::UpstreamAuth => "upstream_auth",
-            ToolError::Upstream => "upstream_error",
-            ToolError::UpstreamTooLarge => "upstream_error",
-            ToolError::ReadOnlyKey => "read_only_key",
-            ToolError::MailNotEnabled => "mail_not_enabled",
-            ToolError::CalendarNotEnabled => "calendar_not_enabled",
-            ToolError::TasksNotEnabled => "tasks_not_enabled",
-            ToolError::UpstreamForbidden => "upstream_forbidden",
             ToolError::Conflict => "conflict",
+            ToolError::ReadOnlyKey
+            | ToolError::MailNotEnabled
+            | ToolError::CalendarNotEnabled
+            | ToolError::TasksNotEnabled => "not_permitted",
             ToolError::Refused { .. } => "refused",
+            ToolError::Upstream
+            | ToolError::UpstreamTooLarge
+            | ToolError::UpstreamAuth
+            | ToolError::UpstreamForbidden => "upstream_error",
         }
     }
 
@@ -63,7 +68,9 @@ impl ToolError {
             ToolError::Upstream | ToolError::UpstreamTooLarge => {
                 "Stalwart could not be reached or answered with an error".into()
             }
-            ToolError::ReadOnlyKey => "this key is read-only; it cannot use write tools".into(),
+            ToolError::ReadOnlyKey => {
+                "this key may read here and not change anything: it has no write level".into()
+            }
             ToolError::MailNotEnabled => "this key has no access to mail".into(),
             ToolError::CalendarNotEnabled => "this key has no access to the calendar".into(),
             ToolError::TasksNotEnabled => "this key has no access to tasks".into(),
@@ -102,26 +109,46 @@ mod tests {
 
     /// The code a client sees for each error; callers match on these.
     #[test]
-    fn every_error_has_its_code() {
-        for (error, code) in [
-            (ToolError::InvalidId, "invalid_id"),
-            (ToolError::invalid("x"), "invalid_argument"),
-            (ToolError::NotFound, "not_found"),
-            (ToolError::UpstreamAuth, "upstream_auth"),
-            (ToolError::Upstream, "upstream_error"),
-            (ToolError::UpstreamTooLarge, "upstream_error"),
-            (ToolError::ReadOnlyKey, "read_only_key"),
-            (ToolError::MailNotEnabled, "mail_not_enabled"),
-            (ToolError::CalendarNotEnabled, "calendar_not_enabled"),
-            (ToolError::TasksNotEnabled, "tasks_not_enabled"),
-            (ToolError::UpstreamForbidden, "upstream_forbidden"),
-            (ToolError::Conflict, "conflict"),
-            (ToolError::refused("why", "hint"), "refused"),
-        ] {
+    fn every_error_has_one_of_six_codes() {
+        let cases = [
+            (ToolError::InvalidId, "invalid_argument", "id"),
+            (ToolError::invalid("x"), "invalid_argument", "x"),
+            (ToolError::NotFound, "not_found", "no such item"),
+            (ToolError::Conflict, "conflict", "etag"),
+            (ToolError::ReadOnlyKey, "not_permitted", "no write level"),
+            (ToolError::MailNotEnabled, "not_permitted", "mail"),
+            (ToolError::CalendarNotEnabled, "not_permitted", "calendar"),
+            (ToolError::TasksNotEnabled, "not_permitted", "tasks"),
+            (ToolError::refused("why", "hint"), "refused", "hint"),
+            (
+                ToolError::Upstream,
+                "upstream_error",
+                "could not be reached",
+            ),
+            (
+                ToolError::UpstreamTooLarge,
+                "upstream_error",
+                "could not be reached",
+            ),
+            (ToolError::UpstreamAuth, "upstream_error", "app password"),
+            (
+                ToolError::UpstreamForbidden,
+                "upstream_error",
+                "refused this change",
+            ),
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for (error, code, says) in cases {
             let json = error.to_json();
             assert_eq!(json["error"], code, "{error:?}");
-            assert!(json["message"].as_str().is_some_and(|m| !m.is_empty()));
+            // The message tells the cases of one code apart.
+            assert!(
+                json["message"].as_str().is_some_and(|m| m.contains(says)),
+                "{json}"
+            );
+            codes.insert(code);
         }
+        assert_eq!(codes.len(), 6);
         // A refusal carries its reason, and no other error has one.
         assert_eq!(ToolError::refused("why", "hint").to_json()["reason"], "why");
         assert!(ToolError::NotFound.to_json().get("reason").is_none());

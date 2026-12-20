@@ -7,7 +7,7 @@ use reqwest::{Method, StatusCode};
 use crate::config::StalwartConfig;
 use crate::error::ToolError;
 use crate::upstream::{Rules, Upstream};
-use xml::{APPLE, CALDAV, DAV, DavResponse};
+use xml::{CALDAV, DAV, DavResponse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comp {
@@ -53,7 +53,6 @@ impl Comp {
 pub struct RawCollection {
     pub href: String,
     pub name: Option<String>,
-    pub color: Option<String>,
     pub components: Vec<Comp>,
 }
 
@@ -108,7 +107,7 @@ pub struct CalDav {
 
 const PROPFIND_PRINCIPAL: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:current-user-principal/></D:prop></D:propfind>"#;
 const PROPFIND_HOME_SET: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-home-set/></D:prop></D:propfind>"#;
-const PROPFIND_COLLECTIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:A="http://apple.com/ns/ical/"><D:prop><D:resourcetype/><D:displayname/><A:calendar-color/><C:supported-calendar-component-set/></D:prop></D:propfind>"#;
+const PROPFIND_COLLECTIONS: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:resourcetype/><D:displayname/><C:supported-calendar-component-set/></D:prop></D:propfind>"#;
 
 /// The path part of an href, which may be an absolute URL.
 fn href_path(href: &str) -> String {
@@ -203,7 +202,6 @@ impl CalDav {
             out.push(RawCollection {
                 href: href_path(&r.href),
                 name: text(DAV, "displayname"),
-                color: text(APPLE, "calendar-color"),
                 components,
             });
         }
