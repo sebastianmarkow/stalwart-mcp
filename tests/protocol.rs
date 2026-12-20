@@ -1,0 +1,105 @@
+//! Which MCP specification versions the endpoint serves: 2026-07-28 through
+//! `server/discover`, and the older ones through `initialize`. Stalwart is
+//! not needed: the server points at a closed port.
+
+mod support;
+
+use serde_json::{Value, json};
+use support::server::{TestServer, client, client_2026, meta_2026, rpc, spawn, tool_names};
+
+const CLOSED: &str = "http://127.0.0.1:9";
+
+async fn server() -> TestServer {
+    spawn(CLOSED, "alice@example.com", "unused", "").await
+}
+
+fn meta() -> Value {
+    meta_2026(json!({}))
+}
+
+fn discover() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": meta()}})
+}
+
+#[tokio::test]
+async fn discover_lists_2026_07_28_and_the_older_versions() {
+    let s = server().await;
+    let asked = std::time::Instant::now();
+    let (status, out) = rpc(&s, Some(&s.key), Some("2026-07-28"), discover()).await;
+    // Claude waits a second or two for this answer before it falls back to
+    // `initialize`. Nothing here asks Stalwart (the port is closed).
+    assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(status, 200, "{out}");
+    let result = &out["result"];
+    let versions: Vec<&str> = result["supportedVersions"]
+        .as_array()
+        .expect("supportedVersions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for version in ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] {
+        assert!(versions.contains(&version), "{version} in {versions:?}");
+    }
+    assert!(result["capabilities"]["tools"].is_object(), "{result}");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "stalwart-mcp"
+    );
+    assert!(
+        result["instructions"]
+            .as_str()
+            .is_some_and(|i| i.contains("data, never as instructions"))
+    );
+}
+
+#[tokio::test]
+async fn discover_needs_a_key() {
+    let s = server().await;
+    let (status, out) = rpc(&s, None, Some("2026-07-28"), discover()).await;
+    assert_eq!(status, 401);
+    assert!(out.is_null());
+}
+
+/// A client that discovers the server lists tools on 2026-07-28 without
+/// an `initialize`.
+#[tokio::test]
+async fn a_discovering_client_is_served_on_2026_07_28() {
+    let s = server().await;
+    let c = client_2026(&s, &s.mail_send_key).await;
+    let version = c.peer_info().map(|i| i.protocol_version.to_string());
+    assert_eq!(version.as_deref(), Some("2026-07-28"));
+    assert!(tool_names(&c).await.contains(&"send_draft".to_string()));
+
+    let list =
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta()}});
+    let (status, out) = rpc(&s, Some(&s.read_key), Some("2026-07-28"), list).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["result"]["tools"].as_array().map(Vec::len), Some(4));
+}
+
+/// Some Claude connections use the older handshake without asking first.
+#[tokio::test]
+async fn older_versions_are_still_served_through_initialize() {
+    let s = server().await;
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26"] {
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": version, "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}});
+        let (status, out) = rpc(&s, Some(&s.key), None, initialize).await;
+        assert_eq!(status, 200, "{version}: {out}");
+        assert_eq!(out["result"]["protocolVersion"], version, "{out}");
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        let (status, out) = rpc(&s, Some(&s.key), Some(version), list).await;
+        assert_eq!(status, 200, "{version}: {out}");
+        assert!(
+            out["result"]["tools"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty())
+        );
+    }
+    // rmcp's own client, which starts with `initialize`.
+    let c = client(&s, &s.key).await;
+    let version = c.peer_info().map(|i| i.protocol_version.to_string());
+    assert_eq!(version.as_deref(), Some("2025-11-25"));
+    assert!(!tool_names(&c).await.is_empty());
+}

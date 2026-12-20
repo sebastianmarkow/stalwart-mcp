@@ -1,4 +1,4 @@
-//! `send_draft` and what a `send` key sees, through an MCP client against
+//! `send_draft` and what a `send` key may do, through an MCP client against
 //! stalwart-mcp and a live Stalwart container. Mail goes to the second
 //! account (`bob@example.com`), delivered locally.
 
@@ -150,33 +150,66 @@ async fn still_a_draft(s: &TestStalwart, mail: &Mail, id: &str) {
     assert_eq!(stored["keywords"]["$draft"], true);
 }
 
-// ---- what a send key sees ---------------------------------------------------
+// ---- what a send key may do -------------------------------------------------
 
+/// `send` is `write` and `send_draft`: the key lists every mail tool and
+/// reads, writes and organises mail as a `write` key does.
 #[tokio::test]
-async fn send_key_lists_the_drafts_tools_only() {
+async fn send_key_lists_and_uses_the_read_and_write_tools() {
+    let (_s, mail) = stalwart().await;
     let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
     let names = tool_names(&sender).await;
-    for tool in ["search_emails", "get_email", "delete_draft", "send_draft"] {
-        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
-    }
-    for (tool, args) in [
-        ("list_mailboxes", json!({})),
-        ("get_thread", json!({"id": "a"})),
-        (
-            "create_draft",
-            json!({"to": [{"email": "bob@example.com"}], "body": "x"}),
-        ),
-        ("update_email", json!({"id": "a", "flagged": true})),
+    for tool in [
+        "list_mailboxes",
+        "search_emails",
+        "get_email",
+        "get_thread",
+        "create_draft",
+        "delete_draft",
+        "update_email",
+        "send_draft",
     ] {
-        assert!(!names.contains(&tool.to_string()), "{tool} in {names:?}");
-        assert_eq!(
-            fails(&sender, tool, args).await["error"],
-            "not_permitted",
-            "{tool}"
-        );
+        assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
     }
     // The calendar level of the key still counts.
     assert!(names.contains(&"list_events".to_string()), "{names:?}");
+
+    // Reading: every mailbox, not Drafts alone.
+    let boxes = ok(&sender, "list_mailboxes", json!({})).await;
+    assert!(boxes.to_string().contains(&mail.inbox), "{boxes}");
+    for args in [json!({"from": "carol"}), json!({"mailbox_id": mail.inbox})] {
+        let found = ok(&sender, "search_emails", args).await;
+        let emails = found["emails"].as_array().expect("emails");
+        assert!(
+            emails.iter().any(|e| e["id"] == json!(mail.plain.id)),
+            "{found}"
+        );
+    }
+    // Junk too, when it is named.
+    ok(&sender, "search_emails", json!({"mailbox_id": mail.junk})).await;
+    let read = ok(&sender, "get_email", json!({"id": mail.plain.id})).await;
+    assert!(
+        read["body"]
+            .as_str()
+            .is_some_and(|b| b.contains("zeppelin"))
+    );
+    let thread = ok(&sender, "get_thread", json!({"id": read["thread_id"]})).await;
+    assert!(thread.to_string().contains(&mail.plain.id), "{thread}");
+
+    // Writing: a draft of its own, and organising mail.
+    let own = draft_to_bob(&sender, "Send: written by the send key").await;
+    let shown = ok(&sender, "get_email", json!({"id": own})).await;
+    assert_eq!(shown["subject"], "Send: written by the send key");
+    for flagged in [true, false] {
+        ok(
+            &sender,
+            "update_email",
+            json!({"id": mail.plain.id, "flagged": flagged}),
+        )
+        .await;
+    }
+    ok(&sender, "delete_draft", json!({"id": own})).await;
+
     // A write key neither lists nor may call send_draft.
     assert!(
         !tool_names(&writer)
@@ -220,66 +253,6 @@ async fn send_draft_is_annotated_as_what_it_is() {
     assert_eq!(a.open_world_hint, Some(true));
 }
 
-#[tokio::test]
-async fn send_key_searches_drafts_only() {
-    let (s, mail) = stalwart().await;
-    let (_server, writer, sender) = connect("").await;
-    let id = draft_to_bob(&writer, "Send: visible to the send key").await;
-    // In Drafts without the keyword: no draft, so not shown either.
-    let unmarked = s
-        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-05T10:00:00Z")
-        .await;
-    for args in [json!({}), json!({"mailbox_id": mail.drafts})] {
-        let out = ok(&sender, "search_emails", args).await;
-        let emails = out["emails"].as_array().expect("emails");
-        assert!(emails.iter().any(|e| e["id"] == json!(id)), "{out}");
-        for e in emails {
-            assert_eq!(e["mailbox_ids"], json!([mail.drafts]), "{e}");
-            assert_ne!(e["id"], json!(mail.plain.id));
-            assert_ne!(e["id"], json!(unmarked.id));
-        }
-    }
-    // The inbox message matches this (no draft does), and is not found.
-    let out = ok(&sender, "search_emails", json!({"from": "carol"})).await;
-    assert_eq!(out["total"], 0, "{out}");
-    for args in [
-        json!({"mailbox_id": mail.inbox}),
-        json!({"mailbox_id": mail.junk}),
-    ] {
-        refused(&sender, "search_emails", args, "drafts_only").await;
-    }
-    // The write key on the same server still searches everything.
-    let all = ok(&writer, "search_emails", json!({"from": "carol"})).await;
-    assert!(all["total"].as_u64().is_some_and(|n| n >= 1), "{all}");
-}
-
-#[tokio::test]
-async fn send_key_reads_drafts_only() {
-    let (s, mail) = stalwart().await;
-    let (_server, writer, sender) = connect("").await;
-    let id = draft_to_bob(&writer, "Send: readable by the send key").await;
-    let out = ok(&sender, "get_email", json!({"id": id})).await;
-    assert_eq!(out["subject"], "Send: readable by the send key");
-    assert_eq!(out["body"], "Hello Bob.");
-    let unmarked = s
-        .import_email(PLAIN, "drafts", &["$seen"], "2026-11-05T11:00:00Z")
-        .await;
-    let misplaced = s
-        .import_email(PLAIN, "inbox", &["$draft"], "2026-11-05T12:00:00Z")
-        .await;
-    for id in [&mail.plain.id, &unmarked.id, &misplaced.id] {
-        let out = refused(&sender, "get_email", json!({"id": id}), "not_a_draft").await;
-        assert!(!out.to_string().contains("zeppelin"), "no content: {out}");
-        assert!(!out.to_string().contains("Airship"), "no content: {out}");
-    }
-    assert_eq!(
-        fails(&sender, "get_email", json!({"id": "zzzzzzzzzz"})).await["error"],
-        "not_found"
-    );
-    // The write key reads the inbox message as before.
-    ok(&writer, "get_email", json!({"id": mail.plain.id})).await;
-}
-
 // ---- send_draft -------------------------------------------------------------
 
 #[tokio::test]
@@ -315,9 +288,10 @@ async fn sends_a_draft_to_bob() {
     let stored = s.email(&id, &["mailboxIds", "keywords"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.sent: true}));
     assert!(stored["keywords"].get("$draft").is_none(), "{stored}");
-    // So it cannot be sent again, and the send key no longer reads it.
+    // So it cannot be sent again; the send key reads it as sent mail.
     refused(&sender, "send_draft", json!({"id": id}), "not_a_draft").await;
-    refused(&sender, "get_email", json!({"id": id}), "not_a_draft").await;
+    let now = ok(&sender, "get_email", json!({"id": id})).await;
+    assert_eq!(now["mailbox_role"], "sent", "{now}");
     assert_eq!(bob_has(s, subject, 2, 1).await, 1, "one copy");
 
     // The envelope is the one built here, read back with the account password.
@@ -778,8 +752,8 @@ async fn logs_hold_no_mail_content() {
     )
     .await;
     ok(&sender, "get_email", json!({"id": sent_id})).await;
-    fails(&sender, "get_email", json!({"id": mail.plain.id})).await;
-    fails(
+    ok(&sender, "get_email", json!({"id": mail.plain.id})).await;
+    ok(
         &sender,
         "search_emails",
         json!({"mailbox_id": mail.inbox, "text": "krill-marker"}),

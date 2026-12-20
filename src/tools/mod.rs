@@ -1,6 +1,6 @@
 //! Tool registry and dispatch.
 //!
-//! Who may call what is decided here and in three more places:
+//! Who may call what is decided here and in two more places:
 //!
 //! - `refusal`: whether a key's levels open a tool at all (its `Scope`).
 //!   Asked before the tool runs, and for the list of tools a key sees.
@@ -9,13 +9,15 @@
 //!   is, so this is asked once it is read, before anything else is said
 //!   about it. What a key has no level for is not there for it.
 //! - `collections::shown`: which calendars and task lists a key sees.
-//! - `mail::search_emails` and `mail::get_email`: a key of the mail level
-//!   `send` gets drafts and nothing else.
+//!
+//! Mail has no second check: a key's mail level opens a tool or it does
+//! not, and an open tool works on all of the account's mail.
 
 mod collections;
 mod events;
 pub(crate) mod item;
 mod mail;
+pub(crate) mod mail_confirm;
 mod mail_send;
 mod mail_write;
 mod tasks;
@@ -41,20 +43,22 @@ pub struct Ctx {
     writes: DayCounts,
     deletes: DayCounts,
     pub cfg: Arc<Config>,
-    /// What day it is (UTC), for the daily counts.
-    clock: Box<dyn Fn() -> chrono::NaiveDate + Send + Sync>,
+    /// What time it is: its UTC day is the one of the daily counts.
+    clock: Box<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
     pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
+    /// Issues and checks the states of send confirmations. Its key is made
+    /// when the process starts, so a restart ends every open confirmation.
+    pub(crate) confirm: mail_confirm::Signer,
 }
 
 /// Who calls a tool: the client's name (for the audit log) and its key's
 /// levels. Tools that take the id of an item check the stored item
-/// against the calendar and tasks levels (`Stored::check`); some mail
-/// tools do less for a `send` key.
+/// against the calendar and tasks levels (`Stored::check`).
 #[derive(Clone, Copy, Debug)]
 pub struct Caller<'a> {
     pub name: &'a str,
@@ -92,13 +96,9 @@ impl Caller<'_> {
 /// Which of a key's levels a tool needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// A mail level: `read`, or `write` (which includes `read`) for a tool
-    /// that changes mail. A key of the level `send` gets the tool only
-    /// with `send_key`, and is limited to drafts by it then: the key that
-    /// can send cannot read the inbox.
-    Mail { write: bool, send_key: bool },
-    /// The mail level `send`, and no other.
-    Send,
+    /// This mail level or a higher one: `read`, `write` (which includes
+    /// `read`) or `send` (which includes `write`).
+    Mail(MailAccess),
     /// This level for the calendar (events).
     Calendar(Level),
     /// This level for tasks.
@@ -182,7 +182,7 @@ impl Ctx {
                 ),
             ),
         };
-        let today = (self.clock)();
+        let today = self.today();
         if !counts.reserve(client, today, limit) {
             return Err(limit_reached);
         }
@@ -196,13 +196,23 @@ impl Ctx {
     }
 
     pub fn new(cfg: Arc<Config>) -> Ctx {
-        Ctx::with_clock(cfg, || chrono::Utc::now().date_naive())
+        Ctx::with_clock(cfg, chrono::Utc::now)
     }
 
-    /// As `new`, with `clock` saying what day it is (UTC).
+    /// The UTC day it is, for the daily counts.
+    pub(crate) fn today(&self) -> chrono::NaiveDate {
+        (self.clock)().date_naive()
+    }
+
+    /// The time in Unix seconds, for how long a confirmation is good.
+    pub(crate) fn unix_now(&self) -> i64 {
+        (self.clock)().timestamp()
+    }
+
+    /// As `new`, with `clock` saying what time it is.
     pub fn with_clock(
         cfg: Arc<Config>,
-        clock: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
+        clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
     ) -> Ctx {
         Ctx {
             cfg,
@@ -213,6 +223,7 @@ impl Ctx {
             jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
             sending: Default::default(),
+            confirm: mail_confirm::Signer::random(),
         }
     }
 
@@ -313,15 +324,11 @@ pub fn refusal(
     tasks: Level,
     mail: MailAccess,
 ) -> Option<ToolError> {
-    let mail_level = |allowed: bool| (!allowed).then_some(ToolError::MailNotEnabled);
     match spec.scope {
-        Scope::Mail { write, send_key } => mail_level(match mail {
-            MailAccess::None => false,
-            MailAccess::Read => !write,
-            MailAccess::Write => true,
-            MailAccess::Send => send_key,
-        }),
-        Scope::Send => mail_level(mail == MailAccess::Send),
+        // A tool that needs no level would be open to a key without mail.
+        Scope::Mail(need) => {
+            (need == MailAccess::None || mail < need).then_some(ToolError::MailNotEnabled)
+        }
         Scope::Calendar(need) => side(calendar, need, ToolError::CalendarNotEnabled),
         Scope::Tasks(need) => side(tasks, need, ToolError::TasksNotEnabled),
         // The better side decides; a key with neither has no calendar.
@@ -553,12 +560,31 @@ pub fn specs() -> &'static [ToolSpec] {
     &SPECS
 }
 
+/// What a tool call ends with, when it is no error.
+pub enum Reply {
+    /// The tool's result.
+    Done(Value),
+    /// Nothing was done yet: the person at the client is asked first
+    /// (`send_draft`), and the client calls again with the answer.
+    Ask(mail_confirm::Question),
+}
+
+/// Runs the tool `name`. `round` is what the call says about confirmation
+/// by the person; `send_draft` alone reads it.
 pub async fn call(
     ctx: &Ctx,
     caller: Caller<'_>,
     name: &str,
     args: Value,
-) -> Result<Value, ToolError> {
+    round: mail_confirm::Round,
+) -> Result<Reply, ToolError> {
+    if name == "send_draft" {
+        return mail_send::send_draft(ctx, caller, args, round).await;
+    }
+    done(ctx, caller, name, args).await.map(Reply::Done)
+}
+
+async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<Value, ToolError> {
     match name {
         "list_collections" => collections::call(ctx, caller, args).await,
         "list_events" => events::call(ctx, caller, args).await,
@@ -570,13 +596,12 @@ pub async fn call(
         "update_task" => write::update_task(ctx, caller, args).await,
         "delete_item" => write::delete_item(ctx, caller, args).await,
         "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
-        "search_emails" => mail::search_emails(ctx, caller.mail, args).await,
-        "get_email" => mail::get_email(ctx, caller.mail, args).await,
+        "search_emails" => mail::search_emails(ctx, args).await,
+        "get_email" => mail::get_email(ctx, args).await,
         "get_thread" => mail::get_thread(ctx, args).await,
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
         "update_email" => mail_write::update_email(ctx, caller, args).await,
-        "send_draft" => mail_send::send_draft(ctx, caller, args).await,
         other => Err(ToolError::invalid(format!("unknown tool {other:?}"))),
     }
 }
@@ -600,46 +625,24 @@ mod tests {
         }
     }
 
-    /// The scope of a mail tool of the level `mail`.
-    fn mail_scope(mail: MailAccess, send_key: bool) -> Scope {
-        match mail {
-            MailAccess::Read => Scope::Mail {
-                write: false,
-                send_key,
-            },
-            MailAccess::Write => Scope::Mail {
-                write: true,
-                send_key,
-            },
-            MailAccess::Send if send_key => Scope::Send,
-            other => panic!("no mail tool has the level {other:?}"),
-        }
-    }
-
     fn is_mail(scope: Scope) -> bool {
-        matches!(scope, Scope::Mail { .. } | Scope::Send)
+        matches!(scope, Scope::Mail(_))
     }
 
+    /// A mail tool that needs the level `mail`.
     fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
-        spec(name, mail_scope(mail, false))
+        spec(name, Scope::Mail(mail))
     }
 
-    /// A mail tool a `send` key may use too.
-    fn drafts_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
-        spec(name, mail_scope(mail, true))
-    }
-
-    /// One tool of each kind: calendar read and write, mail read and write
-    /// (each once for drafts too), and send.
+    /// One tool of each kind: calendar read and write, and mail read,
+    /// write and send.
     fn levels() -> Vec<ToolSpec> {
         vec![
             spec("cal_r", Scope::Calendar(Read)),
             spec("cal_w", Scope::Calendar(Write)),
             mail_spec("read", MailAccess::Read),
-            drafts_spec("read_drafts", MailAccess::Read),
             mail_spec("write", MailAccess::Write),
-            drafts_spec("write_drafts", MailAccess::Write),
-            drafts_spec("send", MailAccess::Send),
+            mail_spec("send", MailAccess::Send),
         ]
     }
 
@@ -667,36 +670,65 @@ mod tests {
     fn each_mail_level_sees_its_tools() {
         let see = |mail| see(levels(), Read, mail);
         assert_eq!(see(MailAccess::None), ["cal_r"]);
-        assert_eq!(see(MailAccess::Read), ["cal_r", "read", "read_drafts"]);
-        assert_eq!(
-            see(MailAccess::Write),
-            ["cal_r", "read", "read_drafts", "write", "write_drafts"]
-        );
+        assert_eq!(see(MailAccess::Read), ["cal_r", "read"]);
+        assert_eq!(see(MailAccess::Write), ["cal_r", "read", "write"]);
     }
 
-    /// A `send` key is not a `write` key with more: it sees the tools marked
-    /// for it and no other mail tool.
+    /// The mail levels are a ladder: a `send` key is a `write` key that may
+    /// also send.
     #[test]
-    fn send_level_sees_only_the_drafts_tools() {
+    fn send_level_is_write_and_send() {
         assert_eq!(
             see(levels(), Read, MailAccess::Send),
-            ["cal_r", "read_drafts", "write_drafts", "send"]
+            ["cal_r", "read", "write", "send"]
         );
         let read = mail_spec("read", MailAccess::Read);
         let write = mail_spec("write", MailAccess::Write);
         for tool in [&read, &write] {
             assert_eq!(
                 refusal(tool, Write, Write, MailAccess::Send),
-                Some(ToolError::MailNotEnabled),
+                None,
                 "{}",
                 tool.name
             );
         }
     }
 
+    /// The tools as they are: each mail level adds to the one below.
+    #[test]
+    fn the_mail_tools_of_each_level() {
+        let seen = |mail| names(visible(specs(), No, No, mail));
+        let read = ["list_mailboxes", "search_emails", "get_email", "get_thread"];
+        let write = ["create_draft", "delete_draft", "update_email"];
+        assert_eq!(seen(MailAccess::Read), read);
+        assert_eq!(seen(MailAccess::Write), [&read[..], &write[..]].concat());
+        assert_eq!(
+            seen(MailAccess::Send),
+            [&read[..], &write[..], &["send_draft"]].concat()
+        );
+    }
+
+    /// A mail tool cannot be declared open to keys without a mail level.
+    #[test]
+    fn a_mail_tool_without_a_level_is_open_to_no_key() {
+        let open = mail_spec("open", MailAccess::None);
+        for mail in [
+            MailAccess::None,
+            MailAccess::Read,
+            MailAccess::Write,
+            MailAccess::Send,
+        ] {
+            assert_eq!(
+                refusal(&open, Write, Write, mail),
+                Some(ToolError::MailNotEnabled),
+                "{mail:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_send_key_may_send() {
-        let send = drafts_spec("send", MailAccess::Send);
+        let send = mail_spec("send", MailAccess::Send);
         for mail in [MailAccess::None, MailAccess::Read, MailAccess::Write] {
             assert_eq!(
                 refusal(&send, Write, Write, mail),
@@ -752,7 +784,8 @@ mod tests {
         );
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
-        Ctx::with_clock(Arc::new(Config::load(&path).unwrap()), clock)
+        let noon = move || clock().and_hms_opt(12, 0, 0).unwrap().and_utc();
+        Ctx::with_clock(Arc::new(Config::load(&path).unwrap()), noon)
     }
 
     fn day(n: u32) -> chrono::NaiveDate {
@@ -893,6 +926,9 @@ mod tests {
         let send = specs().iter().find(|s| s.name == "send_draft").unwrap();
         assert!(send.description.contains("show the user the draft"));
         assert!(send.description.contains("explicit yes"));
+        // And what an agent does after a no in the confirmation form.
+        assert!(send.description.contains("not_confirmed"));
+        assert!(send.description.contains("do not call again unasked"));
     }
 
     /// Every schema object of a tool's input, with the path to it.
@@ -1119,17 +1155,14 @@ mod tests {
 
     #[test]
     fn mail_tools_need_no_calendar_level() {
-        assert_eq!(
-            names(visible(levels(), No, No, MailAccess::Read)),
-            ["read", "read_drafts"]
-        );
+        assert_eq!(names(visible(levels(), No, No, MailAccess::Read)), ["read"]);
         assert_eq!(
             names(visible(levels(), No, No, MailAccess::Write)),
-            ["read", "read_drafts", "write", "write_drafts"]
+            ["read", "write"]
         );
         assert_eq!(
             names(visible(levels(), No, No, MailAccess::Send)),
-            ["read_drafts", "write_drafts", "send"]
+            ["read", "write", "send"]
         );
         // Nor do the calendar and tasks levels open a mail tool.
         assert_eq!(

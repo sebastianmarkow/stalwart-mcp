@@ -529,6 +529,76 @@ On top of the read set [T]:
   leaves other keywords alone; replacing `mailboxIds` moves a message, also
   into a mailbox created a moment ago and into and out of Trash.
 
+### Send confirmation (MCP elicitation)
+
+Not about Stalwart, but about the other side of `send_draft`: the MCP
+client. Here **[T]** is a test in this repo against stalwart-mcp, with
+rmcp's client or with the JSON-RPC messages written out; **[O]** was
+observed once with a real Claude client and is pinned by no test. What
+carries neither mark is from Claude's documentation
+(<https://claude.com/docs/connectors/building/elicitation.md>) and was not
+observed.
+
+- **Versions** [T: `tests/protocol.rs`]: `server/discover` answers with
+  `supportedVersions` 2026-07-28 and the older ones, without asking Stalwart
+  anything; `initialize` still serves 2025-11-25, 2025-06-18 and 2025-03-26
+  from the same endpoint. Over HTTP a 2026-07-28 request needs the headers
+  `MCP-Protocol-Version` and `Mcp-Method`, a `tools/call` also `Mcp-Name`;
+  rmcp answers 400 without them.
+- **Who is asked** [T: `tests/mail_send_policy.rs`]: a `send_draft` call
+  whose own `_meta` names 2026-07-28 and whose
+  `io.modelcontextprotocol/clientCapabilities` holds `elicitation` with
+  `form` (or the empty object, which means forms). A call with `url` alone,
+  with no `elicitation`, or of an older version is not asked and sends as
+  before. What a client declared in `initialize` does not count: rmcp
+  refuses an `input_required` result for a request below 2026-07-28.
+- **The question** [T]: the result is `{"resultType": "input_required",
+  "inputRequests": {"confirm_send": {"method": "elicitation/create",
+  "params": {"mode": "form", "message": ..., "requestedSchema": {"type":
+  "object", "properties": {"send": {"type": "boolean", "title": "Send this
+  email now"}}}}}}, "requestState": ...}`. The boolean is not `required` and
+  has no default. The message is at most 4,000 UTF-16 code units; the
+  result with the state stays far below 32 KiB. All send checks ran before
+  it, nothing is counted and nothing is sent.
+- **The answer** [T]: the client calls again with `inputResponses`
+  (`{"confirm_send": {"action": "accept", "content": {"send": true}}}`,
+  the bare result, no wrapper) and the `requestState` it was given. Only
+  `accept` with `send: true` and a state that is intact, issued by this
+  process to this key for this draft, younger than 10 minutes, unused, and
+  for a draft whose sender, recipients, subject and body are still the ones
+  shown, sends. All checks run again under the send lock. Everything else
+  is `refused` / `not_confirmed`; a call that carries a state or responses
+  never falls back to sending without a confirmation.
+- **The state** [T: unit tests in `src/tools/mail_confirm.rs`]:
+  `v1.<draft id>.<expiry>.<nonce>.<SHA-256 of the draft>.<HMAC-SHA256>`,
+  under a key made when the process starts. It holds no text of the draft.
+  A confirmation is good for one submission, whatever became of it.
+- **A draft cannot change under its id** (RFC 8621: a message is
+  immutable but for mailboxes and keywords), so "changed in between" is
+  deleted and rewritten, sent, or moved. After a delete Stalwart gave the
+  next draft another id (`eaaaaab`, then `iaaaaac`) [O]; the digest in the
+  state covers the case where an id comes back.
+- **rmcp's client** [T: `tests/mail_send_confirm.rs`] on 2026-07-28 with a
+  handler that declares form elicitation answers the `input_required`
+  result through that handler and repeats the call by itself; one mail
+  arrives.
+- **Claude Code 2.1.346 headless (`claude -p`)** [O, against a stand-in MCP
+  server that logged the requests]: it starts with `server/discover`, sends
+  every request on 2026-07-28, and declares `"elicitation": {"form": {},
+  "url": {}}` on `tools/call` although nobody can answer. To an
+  `input_required` result it replied at once (the whole run took under 5
+  seconds) with a second `tools/call` carrying the `requestState` and
+  `{"confirm_send": {"action": "cancel"}}`. So `send_draft` from `claude
+  -p` is always `not_confirmed`: fail-closed, and it means unattended runs
+  cannot send.
+- **claude.ai and interactive Claude Code**: said to show forms on
+  2026-07-28 when the call declares `elicitation`; to render `message` as
+  one paragraph of plain text (the line breaks of the form may not show);
+  to possibly leave an unticked boolean out or send `false`; to give about
+  90 seconds to answer (up to four minutes) and then send `cancel` or
+  nothing. None of this was observed here: how claude.ai shows the form,
+  and whether it connects to this server on 2026-07-28 at all, is untested.
+
 ### Fixtures for tests
 
 `TestStalwart::import_email` [T]: with the account password, `POST
@@ -607,3 +677,6 @@ feature (licence plus setting) and is `null` by default; a deleted item answers
 | `onSuccessUpdateEmail` (email write design) | Works; verified in the same request. |
 | Write and send passwords on IMAP/POP3/SMTP | Not tested (HTTP only in the test container). |
 | Sending to other servers | Not tested (local delivery only). |
+| Send confirmation, server side (anthropic-style design) | Tested: asked only on 2026-07-28 with form elicitation; only a valid, timely, explicit yes for the unchanged draft sends. |
+| Send confirmation in claude.ai and interactive Claude Code | Not tested: from Claude's documentation only. |
+| Send confirmation with `claude -p` | Observed once (2.1.346): declares forms, answers `cancel`; nothing is sent. |

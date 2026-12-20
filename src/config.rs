@@ -76,10 +76,11 @@ pub fn grants_nothing(calendar: Level, tasks: Level, mail: MailAccess) -> bool {
     calendar == Level::None && tasks == Level::None && mail == MailAccess::None
 }
 
-/// What a client's key may do with mail. The levels are not a ladder:
-/// `Write` includes `Read`, but `Send` is limited to drafts and includes
-/// neither (`tools::refusal` decides per tool).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+/// What a client's key may do with mail. The levels are a ladder, in this
+/// order: each includes the one before it (`tools::refusal`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum MailAccess {
     /// No mail tools.
@@ -89,7 +90,7 @@ pub enum MailAccess {
     Read,
     /// The read tools, plus drafts and organising mail.
     Write,
-    /// Drafts only: read, delete and send them.
+    /// All of `Write`, plus sending drafts.
     Send,
 }
 

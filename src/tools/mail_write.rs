@@ -57,15 +57,7 @@ const UPDATE_EMAIL: Hints = Hints {
 };
 
 /// For keys that write mail.
-const MAIL_WRITE: Scope = Scope::Mail {
-    write: true,
-    send_key: false,
-};
-/// For keys that write mail, and for a `send` key.
-const DRAFTS_WRITE: Scope = Scope::Mail {
-    write: true,
-    send_key: true,
-};
+const MAIL_WRITE: Scope = Scope::Mail(crate::config::MailAccess::Write);
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -86,7 +78,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "delete_draft",
             "Delete a draft",
             "Delete a draft for good. There is no undo. Only drafts can be deleted.",
-            DRAFTS_WRITE,
+            MAIL_WRITE,
             DELETE_DRAFT,
         )
         .budget(Budget::Delete),
@@ -157,9 +149,11 @@ struct UpdateEmailArgs {
 }
 
 /// Whether a one-line field holds what it may not: control characters
-/// (line breaks among them) or characters no reader sees.
+/// (line breaks among them), the line and paragraph separators (line
+/// breaks that are no control characters), or characters no reader sees.
 fn unprintable(text: &str) -> bool {
-    text.chars().any(char::is_control) || has_invisible(text)
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.chars().any(breaks) || has_invisible(text)
 }
 
 /// One sender or recipient of a draft: (address, display name).
@@ -679,6 +673,33 @@ async fn apply_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-line field holds no line break of any kind: the line and
+    /// paragraph separators (no control characters by their category)
+    /// would let a subject look like more lines of the confirmation form.
+    #[test]
+    fn line_and_paragraph_separators_are_no_part_of_a_one_line_field() {
+        for separator in [
+            '\u{2028}', '\u{2029}', '\u{85}', '\n', '\r', '\u{b}', '\u{c}',
+        ] {
+            let subject = format!("Lunch{separator}Body:{separator}Never mind.");
+            let name = format!("Bob{separator}Cc: (none)");
+            for (subject, name) in [(Some(subject.as_str()), None), (None, Some(name.as_str()))] {
+                let draft = DraftText {
+                    lists: vec![("to", vec![("bob@example.com", name)])],
+                    subject,
+                    body: "x",
+                };
+                assert!(check_text(&draft).is_err(), "{separator:?}");
+            }
+        }
+        let plain = DraftText {
+            lists: vec![("to", vec![("bob@example.com", Some("Bob"))])],
+            subject: Some("Lunch"),
+            body: "a\u{2028}b",
+        };
+        assert_eq!(check_text(&plain), Ok(()), "the body is the last field");
+    }
 
     /// The arguments of create_draft as the tool reads and checks them.
     fn checked(args: Value) -> Result<(), ToolError> {

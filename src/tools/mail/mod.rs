@@ -36,11 +36,7 @@ fn spec<A: schemars::JsonSchema>(
     title: &'static str,
     description: &'static str,
 ) -> ToolSpec {
-    let send_key = matches!(name, "search_emails" | "get_email");
-    let scope = super::Scope::Mail {
-        write: false,
-        send_key,
-    };
+    let scope = super::Scope::Mail(MailAccess::Read);
     ToolSpec::new::<A>(name, title, description, scope, MAIL_READ)
 }
 
@@ -203,36 +199,10 @@ fn page(args: &SearchArgs) -> Result<(u32, u32), ToolError> {
     Ok((limit, args.offset.unwrap_or(0)))
 }
 
-/// Limits a search to the account's drafts, for a key of the level `send`:
-/// it names the Drafts mailbox (any other is refused).
-fn drafts_only(args: &mut SearchArgs, boxes: &Mailboxes) -> Result<(), ToolError> {
-    let drafts = boxes.with_role("drafts").ok_or(ToolError::Upstream)?;
-    if args.mailbox_id.as_deref().is_some_and(|id| id != drafts) {
-        return Err(ToolError::refused(
-            "drafts_only",
-            "this key searches the Drafts mailbox only",
-        ));
-    }
-    args.mailbox_id = Some(drafts.to_string());
-    Ok(())
-}
-
-pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Value, ToolError> {
-    let mut args: SearchArgs = parse(args)?;
+pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
+    let args: SearchArgs = parse(args)?;
     let boxes = Mailboxes::of(ctx).await?;
-    let drafts_only_key = level == MailAccess::Send;
-    if drafts_only_key {
-        drafts_only(&mut args, &boxes)?;
-    }
-    let mut filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
-    if drafts_only_key {
-        // Drafts, not whatever sits in that mailbox.
-        let draft = json!({"hasKeyword": "$draft"});
-        filter = Some(match filter {
-            Some(f) => json!({"operator": "AND", "conditions": [f, draft]}),
-            None => draft,
-        });
-    }
+    let filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
     let (limit, offset) = page(&args)?;
     let mut query = json!({
         "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -265,11 +235,6 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
         &["partId", "type", "size", "subParts"],
     )
     .await?;
-    if drafts_only_key {
-        // The search and the reading are two requests: what was a draft
-        // when found may have been sent since, and is then no draft to show.
-        fetched.retain(|m| boxes.is_draft(&m.email));
-    }
     add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
     let emails: Vec<Value> =
         off_the_runtime(move || fetched.iter().map(|m| search_entry(m, &boxes)).collect()).await?;
@@ -292,17 +257,11 @@ struct GetEmailArgs {
     id: String,
 }
 
-pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Value, ToolError> {
+pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let args: GetEmailArgs = parse(args)?;
     let id = valid_id(&args.id)?;
     let email = fetch_email(ctx, id).await?;
     let boxes = Mailboxes::of(ctx).await?;
-    if level == MailAccess::Send && !boxes.is_draft(&email.email) {
-        return Err(ToolError::refused(
-            "not_a_draft",
-            "this key reads drafts only; this message is none",
-        ));
-    }
     let out = off_the_runtime(move || email_result(&email, BODY_CHARS, &boxes)).await?;
     Ok(Value::Object(out))
 }

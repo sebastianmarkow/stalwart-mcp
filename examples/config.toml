@@ -41,7 +41,10 @@ password_file = "stalwart-app-password"
 # which has to be written out. Every recipient of a draft (to, cc and bcc)
 # must be on the list. send_limit_per_day caps the messages sent per UTC day
 # by all keys together (default 20, 1 to 1000); the count starts again when
-# the server restarts.
+# the server restarts. A client that can show a form (MCP elicitation,
+# specification 2026-07-28) has the person confirm each send; other clients
+# send on their own approval of the tool call, so keep send_draft on "ask
+# before each use" there.
 # [mail]
 # send_allowed_recipients = ["*@example.com", "friend@example.org"]
 # send_limit_per_day = 20
@@ -83,10 +86,10 @@ tasks = "write"
 # mail = "write" adds create_draft, delete_draft and update_email (mark,
 # flag, move, trash) to the read tools.
 #
-# mail = "send" is not "write" and more: such a key sees drafts only
-# (search_emails and get_email limited to the Drafts mailbox, delete_draft)
-# and has send_draft. The key that can send cannot read the inbox. Let one
-# agent prepare drafts with a "write" key, and review and send them with a
+# mail = "send" adds send_draft to the write tools: one key then reads mail
+# and sends mail. The recipient list above and the confirmation by a person
+# are what guard that. To keep reading and sending apart, let one agent read
+# and prepare drafts with a "write" key, and review and send them with a
 # "send" key in a separate conversation.
 # [[keys]]
 # name = "mail-reader"

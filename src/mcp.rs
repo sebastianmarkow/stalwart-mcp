@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    BooleanSchema, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    ElicitRequest, ElicitRequestParams, ElicitationSchema, Implementation, InputRequest,
+    InputRequiredResult, ListToolsResult, PaginatedRequestParams, PrimitiveSchemaDefinition,
+    ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -15,7 +16,8 @@ use serde_json::Value;
 
 use crate::config::{Config, KeyConfig};
 use crate::error::ToolError;
-use crate::tools::{self, Caller, Ctx};
+use crate::tools::mail_confirm::{self, Answer, Question, Round};
+use crate::tools::{self, Caller, Ctx, Reply};
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -50,6 +52,69 @@ pub fn result(r: Result<Value, ToolError>) -> CallToolResponse {
         Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]).into(),
         Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_json().to_string())]).into(),
     }
+}
+
+/// What a call says about confirmation by the person at the client.
+///
+/// It can be asked only when the call itself is of the specification
+/// version that has `input_required` results and declares, in its own
+/// `_meta`, that its client shows forms. What a client declared earlier
+/// (in `initialize`) does not count: Claude says it on every call, and it
+/// can change from one call to the next.
+///
+/// A call that carries a state or responses answers an earlier one,
+/// whatever else it declares.
+fn round(request: &CallToolRequestParams, context: &RequestContext<RoleServer>) -> Round {
+    let has_input_required = context
+        .meta
+        .protocol_version()
+        .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+    let shows_forms = context
+        .meta
+        .client_capabilities()
+        .and_then(|capabilities| capabilities.elicitation)
+        .is_some_and(|elicitation| elicitation.supports_form());
+    let answers = request.request_state.is_some() || request.input_responses.is_some();
+    Round {
+        can_ask: has_input_required && shows_forms,
+        answer: answers.then(|| Answer {
+            state: request.request_state.clone(),
+            response: request
+                .input_responses
+                .as_ref()
+                .and_then(|responses| responses.get(mail_confirm::REQUEST))
+                .cloned(),
+        }),
+    }
+}
+
+/// The `input_required` result that asks the person to confirm a send:
+/// one form with the message and one optional boolean, and the state the
+/// client hands back with the answer.
+fn ask(question: Question) -> CallToolResponse {
+    // Optional and without a default: Claude treats a required boolean
+    // differently from place to place, and only a tick is a yes.
+    let tick = BooleanSchema::new().title(mail_confirm::FIELD_TITLE);
+    let form = ElicitationSchema::builder()
+        .property(
+            mail_confirm::FIELD,
+            PrimitiveSchemaDefinition::Boolean(tick),
+        )
+        .build();
+    let Ok(requested_schema) = form else {
+        tracing::warn!("the confirmation form could not be built");
+        return result(Err(ToolError::Upstream));
+    };
+    let request = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: question.message,
+        requested_schema,
+    });
+    let requests = [(
+        mail_confirm::REQUEST.to_string(),
+        InputRequest::Elicitation(request),
+    )];
+    InputRequiredResult::new(Some(requests.into()), Some(question.state)).into()
 }
 
 impl ServerHandler for McpHandler {
@@ -100,9 +165,10 @@ impl ServerHandler for McpHandler {
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
         let budget = spec.and_then(|t| t.budget);
+        let round = round(&request, &context);
         let run = async {
             let args = Value::Object(request.arguments.unwrap_or_default());
-            let run = tools::call(&self.ctx, caller, &request.name, args);
+            let run = tools::call(&self.ctx, caller, &request.name, args, round);
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
                 Err(_) => {
@@ -111,17 +177,27 @@ impl ServerHandler for McpHandler {
                 }
             }
         };
-        let out: Result<Value, ToolError> = match (refused, budget) {
+        let out: Result<Reply, ToolError> = match (refused, budget) {
             (Some(e), _) => Err(e),
             (None, Some(budget)) => self.ctx.counted(budget, name, run).await,
             (None, None) => run.await,
         };
         tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");
-        Ok(result(out))
+        Ok(match out {
+            Ok(Reply::Done(value)) => result(Ok(value)),
+            Ok(Reply::Ask(question)) => ask(question),
+            Err(e) => result(Err(e)),
+        })
     }
 }
 
 pub fn service(cfg: Arc<Config>) -> StreamableHttpService<McpHandler, LocalSessionManager> {
+    service_with(Ctx::new(cfg))
+}
+
+/// The service over a context made elsewhere (a test sets its clock).
+pub fn service_with(ctx: Ctx) -> StreamableHttpService<McpHandler, LocalSessionManager> {
+    let cfg = ctx.cfg.clone();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -129,7 +205,7 @@ pub fn service(cfg: Arc<Config>) -> StreamableHttpService<McpHandler, LocalSessi
         .with_allowed_origins(cfg.allowed_origins.clone())
         .enforce_origin_validation()
         .with_max_request_body_bytes(BODY_LIMIT);
-    let ctx = Arc::new(Ctx::new(cfg));
+    let ctx = Arc::new(ctx);
     StreamableHttpService::new(
         move || Ok(McpHandler { ctx: ctx.clone() }),
         Arc::new(LocalSessionManager::default()),

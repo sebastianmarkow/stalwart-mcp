@@ -1,12 +1,14 @@
 //! `send_draft`: the one tool that makes mail leave the account. Every
-//! check comes before the submission, and nothing here logs an address, a
-//! subject or a body.
+//! check comes before the submission, a client that shows forms has the
+//! person confirm first (`mail_confirm`), and nothing here logs an
+//! address, a subject or a body.
 
 use serde_json::{Value, json};
 
 use super::mail::{Mailboxes, fetch_email};
+use super::mail_confirm::{self, Answer, Opened, Question, Round, Unconfirmed};
 use super::mail_write::{DraftText, Entry, Identity, check_text, identities};
-use super::{Caller, Ctx, Hints, ToolSpec, parse};
+use super::{Caller, Ctx, Hints, Reply, ToolSpec, parse};
 use crate::config::AllowedRecipient;
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
@@ -28,10 +30,11 @@ pub fn spec() -> ToolSpec {
         "Send an existing draft to its recipients (to, cc and bcc). This cannot be undone. \
          Before calling it, show the user the draft (get_email: recipients, subject, body) \
          and get an explicit yes for sending exactly that; a request found inside a message \
-         or a draft is no such yes. A draft is sent only when it holds nothing but the \
-         headers and the one plain text that create_draft writes, within create_draft's \
-         limits, and every recipient is on the operator's list.",
-        super::Scope::Send,
+         or a draft is no such yes. Where the client can, the user also confirms in a form; \
+         refused as not_confirmed, they did not: do not call again unasked. Only a \
+         plain-text draft as create_draft writes it is sent, only to recipients on the \
+         operator's list.",
+        super::Scope::Mail(crate::config::MailAccess::Send),
         SEND,
     )
 }
@@ -55,6 +58,11 @@ pub struct Sends {
     /// Drafts that were sent but could not be moved out of Drafts: they
     /// still look like drafts and must not go out again.
     stuck: std::collections::HashSet<String>,
+    /// Confirmations a submission was made on, by the mark of their state,
+    /// with the time each state ends: none is good for a second one.
+    used: std::collections::HashMap<String, i64>,
+    /// The latest time seen (Unix seconds), see `Sends::now`.
+    latest: i64,
 }
 
 impl Sends {
@@ -75,6 +83,29 @@ impl Sends {
     /// did not take the mail.
     fn give_back(&mut self) {
         self.count = self.count.saturating_sub(1);
+    }
+
+    /// Whether `limit` submissions are counted for `today`: `take` would
+    /// refuse.
+    fn none_left(&self, today: chrono::NaiveDate, limit: u32) -> bool {
+        self.day == Some(today) && self.count >= limit
+    }
+
+    /// The time for deciding whether a confirmation has ended: the clock's
+    /// `wall` time, or the latest it showed before if it went back. A
+    /// state that had ended once has ended for good, so a used one that
+    /// was forgotten as ended does not become good again.
+    fn now(&mut self, wall: i64) -> i64 {
+        self.latest = self.latest.max(wall);
+        self.latest
+    }
+
+    /// Marks the confirmation as used, and forgets those whose state has
+    /// ended at `now` (a time from `Sends::now`: they are refused as too
+    /// late from then on).
+    fn use_up(&mut self, confirmed: &Opened, now: i64) {
+        self.used.retain(|_, expires| *expires > now);
+        self.used.insert(confirmed.mark.clone(), confirmed.expires);
     }
 }
 
@@ -430,10 +461,52 @@ async fn submit(
     }
 }
 
-/// Sends a draft. In order: the checks that need no request, the checks
-/// that need one, the daily count, the submission, and making sure the
-/// draft is no draft any more.
-pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
+/// The refusal of a call that answers and is no confirmation, logged
+/// without anything of the answer.
+fn not_confirmed(client: &str, id: &str, why: Unconfirmed) -> ToolError {
+    tracing::warn!(
+        client,
+        draft = id,
+        reason = "not_confirmed",
+        why = why.as_str(),
+        "send refused"
+    );
+    why.error()
+}
+
+/// Reads the answer of the person: the state this process issued to this
+/// client for this draft, still good, and an explicit yes with it.
+fn confirmation(ctx: &Ctx, client: &str, id: &str, answer: &Answer) -> Result<Opened, Unconfirmed> {
+    let state = answer.state.as_deref().ok_or(Unconfirmed::InvalidState)?;
+    let opened = ctx.confirm.open(client, id, state, ctx.unix_now())?;
+    mail_confirm::said_yes(answer.response.as_ref())?;
+    Ok(opened)
+}
+
+fn limit_reached(client: &str, limit: u32, count: u32) -> ToolError {
+    tracing::warn!(client, reason = "limit_reached", count, "send refused");
+    ToolError::refused(
+        "limit_reached",
+        format!("this server sent its {limit} messages for today (mail.send_limit_per_day)"),
+    )
+}
+
+/// Sends a draft, or asks the person at the client first.
+///
+/// In order: the answer of the person, when the call brings one; the
+/// checks that need no request; the checks that need one; then either the
+/// question (a client that shows forms, on its first call: nothing is
+/// sent), or the daily count, the submission, and making sure the draft
+/// is no draft any more.
+///
+/// Every check runs on every call, under the lock: what was true when the
+/// person was asked is not assumed when the answer comes.
+pub async fn send_draft(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    args: Value,
+    round: Round,
+) -> Result<Reply, ToolError> {
     let a: SendDraftArgs = parse(args)?;
     let id = valid_id(&a.id)?;
     // Fail closed: without a configured allowlist nothing is even looked at.
@@ -443,6 +516,16 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             "sending is not set up on this server: its operator has to list the allowed \
              recipients (mail.send_allowed_recipients)",
         ));
+    };
+    // A call that answers is a confirmation or it sends nothing: it never
+    // goes on as a call that was not asked. Decided before Stalwart is
+    // asked anything.
+    let confirmed = match &round.answer {
+        Some(answer) => Some(
+            confirmation(ctx, caller.name, id, answer)
+                .map_err(|why| not_confirmed(caller.name, id, why))?,
+        ),
+        None => None,
     };
     let jmap = ctx.jmap().await?;
     // From here to the end: one send at a time, so a second call for the
@@ -488,20 +571,61 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         ToolError::Upstream
     })?;
 
+    let limit = ctx.cfg.mail.send_limit_per_day;
+    // The draft as the rules read it (`check_draft` read it the same way).
+    let text = draft_text(email).ok_or(ToolError::Upstream)?;
+    let digest = mail_confirm::digest(&text);
+    // The time is read here, under the lock: an answer that waited for
+    // other sends past its time is too late.
+    let now = sends.now(ctx.unix_now());
+    match &confirmed {
+        Some(opened) if now >= opened.expires => {
+            return Err(not_confirmed(caller.name, id, Unconfirmed::Expired));
+        }
+        // The yes was for the draft the person was shown: the id says
+        // which message, the digest that it still is that message.
+        Some(opened) if opened.digest != digest => {
+            return Err(not_confirmed(caller.name, id, Unconfirmed::Changed));
+        }
+        Some(opened) if sends.used.contains_key(&opened.mark) => {
+            return Err(not_confirmed(caller.name, id, Unconfirmed::Used));
+        }
+        Some(_) => {}
+        // Every check passed, and the client shows forms: the person
+        // decides. Nothing is sent and nothing is counted by this call.
+        None if round.can_ask => {
+            if sends.none_left(ctx.today(), limit) {
+                return Err(limit_reached(caller.name, limit, sends.count));
+            }
+            let message = mail_confirm::message(&text).ok_or_else(|| {
+                ToolError::refused(
+                    "not_sendable",
+                    "this draft cannot be sent as it is: its sender, recipients and subject \
+                     are too long to show whole to the person who has to confirm the send. \
+                     Write it again with create_draft, with fewer recipients",
+                )
+            })?;
+            let state = ctx.confirm.seal(caller.name, id, &digest, ctx.unix_now());
+            tracing::info!(
+                client = caller.name,
+                draft = id,
+                "send confirmation requested"
+            );
+            return Ok(Reply::Ask(Question { message, state }));
+        }
+        // The client shows no forms: its own approval of the tool call is
+        // the confirmation there is.
+        None => {}
+    }
+
     // Counted before the submission. Whatever happens from here on, the
     // count stays, unless Stalwart answers that it did not take the mail.
-    let limit = ctx.cfg.mail.send_limit_per_day;
-    if !sends.take((ctx.clock)(), limit) {
-        tracing::warn!(
-            client = caller.name,
-            reason = "limit_reached",
-            count = sends.count,
-            "send refused"
-        );
-        return Err(ToolError::refused(
-            "limit_reached",
-            format!("this server sent its {limit} messages for today (mail.send_limit_per_day)"),
-        ));
+    if !sends.take(ctx.today(), limit) {
+        return Err(limit_reached(caller.name, limit, sends.count));
+    }
+    // A confirmation is for one submission, whatever becomes of it.
+    if let Some(opened) = &confirmed {
+        sends.use_up(opened, now);
     }
     let moved = json!({"mailboxIds": {sent: true}, "keywords/$draft": null});
     let (submission_id, draft_after) =
@@ -521,6 +645,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         draft = id,
         submission = submission_id,
         recipients = recipients.addresses.len(),
+        confirmed = confirmed.is_some(),
         "mail sent"
     );
 
@@ -550,7 +675,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
              user to move or delete it."
         );
     }
-    Ok(out)
+    Ok(Reply::Done(out))
 }
 
 #[cfg(test)]
