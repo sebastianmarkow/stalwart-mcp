@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use super::mail::{
-    ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
-    fetch_email, has_keyword, list, mailbox_ids, off_the_runtime,
+    ALWAYS_SHOWN_BODY_CHARS, BODY_CHARS, Mailboxes, email_result, fetch_email, has_keyword, list,
+    mailbox_ids, off_the_runtime,
 };
 use super::{Budget, Caller, Ctx, Hints, Scope, ToolSpec, parse};
 use crate::error::ToolError;
@@ -13,17 +13,18 @@ use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address, strip_invisible};
 
 /// Recipients of one message: `to`, `cc` and `bcc` together.
-pub(super) const MAX_RECIPIENTS: usize = 50;
+const MAX_RECIPIENTS: usize = 50;
 const MAX_SUBJECT_CHARS: usize = 1000;
-/// Characters of a draft's body: what get_email can always show in full
-/// (`ALWAYS_SHOWN_BODY_CHARS`, 34,600), rounded down. A draft is reviewed
-/// before it is sent, so it holds nothing that cannot be shown.
+/// Characters of a draft's body: what get_email returns of a body
+/// (`BODY_CHARS`), and no more than it can always show in full
+/// (`ALWAYS_SHOWN_BODY_CHARS`, 34,600). A draft is reviewed before it is
+/// sent, so it holds nothing that cannot be shown.
 const MAX_DRAFT_BODY_CHARS: usize = 30_000;
-// Checked when compiling: the bound never exceeds what can be shown.
+// Checked when compiling: the bound never exceeds what is shown.
 const _: () = assert!(
-    MAX_DRAFT_BODY_CHARS <= ALWAYS_SHOWN_BODY_CHARS
+    MAX_DRAFT_BODY_CHARS <= BODY_CHARS
+        && BODY_CHARS <= ALWAYS_SHOWN_BODY_CHARS
         && ALWAYS_SHOWN_BODY_CHARS == 34_600
-        && MAX_DRAFT_BODY_CHARS <= MAX_BODY_CHARS as usize
 );
 /// Characters of a recipient's display name: short enough that the most
 /// recipients a draft may have are always shown in full by get_email.
@@ -161,68 +162,108 @@ fn unprintable(text: &str) -> bool {
     text.chars().any(char::is_control) || has_invisible(text)
 }
 
-/// Checks a draft's input against the bounds. The messages name the field
-/// and the rule, never the value.
-fn check_input(a: &CreateDraftArgs) -> Result<(), ToolError> {
-    let lists = [
-        ("to", Some(&a.to)),
-        ("cc", a.cc.as_ref()),
-        ("bcc", a.bcc.as_ref()),
-    ];
-    if a.to.is_empty() {
-        return Err(ToolError::invalid("to needs at least one recipient"));
+/// One sender or recipient of a draft: (address, display name).
+pub(super) type Entry<'a> = (&'a str, Option<&'a str>);
+
+/// What the rules for drafts are about, of a draft about to be written
+/// (the arguments of create_draft) or of a stored one about to be sent
+/// (`mail_send`). One set of rules for both: nothing is sent that
+/// create_draft could not have written.
+pub(super) struct DraftText<'a> {
+    /// The address lists by field: `to`, `cc`, `bcc`, and of a stored
+    /// draft `from` as well.
+    pub(super) lists: Vec<(&'static str, Vec<Entry<'a>>)>,
+    pub(super) subject: Option<&'a str>,
+    pub(super) body: &'a str,
+}
+
+impl<'a> DraftText<'a> {
+    fn of(a: &'a CreateDraftArgs) -> DraftText<'a> {
+        let entries = |list: Option<&'a Vec<Recipient>>| -> Vec<Entry<'a>> {
+            list.into_iter()
+                .flatten()
+                .map(|r| (r.email.as_str(), r.name.as_deref()))
+                .collect()
+        };
+        DraftText {
+            lists: vec![
+                ("to", entries(Some(&a.to))),
+                ("cc", entries(a.cc.as_ref())),
+                ("bcc", entries(a.bcc.as_ref())),
+            ],
+            subject: a.subject.as_deref(),
+            body: &a.body,
+        }
     }
-    let count: usize = lists.iter().map(|(_, l)| l.map_or(0, Vec::len)).sum();
-    if count > MAX_RECIPIENTS {
-        return Err(ToolError::invalid(format!(
+}
+
+/// Checks a draft against the rules: the number of recipients, each
+/// address and name, the bounds of subject and body, and no character a
+/// reviewer would not see. The error names the field and the rule, never
+/// the value.
+pub(super) fn check_text(draft: &DraftText<'_>) -> Result<(), String> {
+    let recipients = |field: &str| {
+        draft
+            .lists
+            .iter()
+            .filter(|(f, _)| *f == field)
+            .map(|(_, l)| l.len())
+            .sum::<usize>()
+    };
+    if recipients("to") == 0 {
+        return Err("to needs at least one recipient".into());
+    }
+    if recipients("to") + recipients("cc") + recipients("bcc") > MAX_RECIPIENTS {
+        return Err(format!(
             "to, cc and bcc together hold at most {MAX_RECIPIENTS} recipients"
-        )));
+        ));
     }
-    for (field, list) in lists {
-        for r in list.into_iter().flatten() {
+    for (field, list) in &draft.lists {
+        for (email, name) in list {
             // No quoted local parts: with them an address could take
             // twice its length in a result, and 50 would not always fit.
-            if !is_address(&r.email) || r.email.contains(['"', '\\']) {
-                return Err(ToolError::invalid(format!(
+            if !is_address(email) || email.contains(['"', '\\']) {
+                return Err(format!(
                     "{field}: an address needs exactly one @, no white space, quotes or \
                      backslashes, and at most 254 characters"
-                )));
+                ));
             }
-            if let Some(name) = &r.name
+            if let Some(name) = name
                 && (name.chars().count() > MAX_NAME_CHARS || unprintable(name))
             {
-                return Err(ToolError::invalid(format!(
+                return Err(format!(
                     "{field}: a name has at most {MAX_NAME_CHARS} characters and no control \
                      characters, line breaks or invisible characters"
-                )));
+                ));
             }
         }
     }
-    if let Some(subject) = &a.subject
+    if let Some(subject) = draft.subject
         && (subject.chars().count() > MAX_SUBJECT_CHARS || unprintable(subject))
     {
-        return Err(ToolError::invalid(format!(
+        return Err(format!(
             "subject has at most {MAX_SUBJECT_CHARS} characters and no control characters, \
              line breaks or invisible characters"
-        )));
+        ));
     }
-    if a.body.chars().count() > MAX_DRAFT_BODY_CHARS {
-        return Err(ToolError::invalid(format!(
+    if draft.body.chars().count() > MAX_DRAFT_BODY_CHARS {
+        return Err(format!(
             "body has at most {MAX_DRAFT_BODY_CHARS} characters"
-        )));
+        ));
     }
     // A reader of the draft is shown it without invisible characters
     // (zero-width, bidirectional controls, variation selectors, tags):
     // what cannot be reviewed is not written.
     let body_control = |c: char| c.is_control() && c != '\n' && c != '\t';
-    if a.body.chars().any(body_control) || has_invisible(&a.body) {
-        return Err(ToolError::invalid(
+    if draft.body.chars().any(body_control) || has_invisible(draft.body) {
+        return Err(
             "body may hold no control characters but line feeds and tabs (end lines with a \
              line feed only) and no invisible characters (zero-width characters, \
              bidirectional controls, tag characters, variation selectors and joiners other \
              than those emoji and keycaps are written with, more than four combining marks \
-             on one letter)",
-        ));
+             on one letter)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -352,7 +393,7 @@ fn mailbox_with_role<'a>(boxes: &'a Mailboxes, role: &str) -> Result<&'a str, To
 
 pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: CreateDraftArgs = parse(args)?;
-    check_input(&a)?;
+    check_text(&DraftText::of(&a)).map_err(ToolError::InvalidArgument)?;
     let reply_to = a.reply_to_email_id.as_deref().map(valid_id).transpose()?;
     let jmap = ctx.jmap().await?;
     let boxes = Mailboxes::of(ctx).await?;
@@ -419,8 +460,7 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         });
     };
     let stored = fetch_email(ctx, valid_id(id).map_err(|_| ToolError::Upstream)?).await?;
-    let out =
-        off_the_runtime(move || email_result(&stored, DEFAULT_BODY_CHARS as usize, &boxes)).await?;
+    let out = off_the_runtime(move || email_result(&stored, BODY_CHARS, &boxes)).await?;
     Ok(Value::Object(out))
 }
 
@@ -616,7 +656,7 @@ mod tests {
     /// The arguments of create_draft as the tool reads and checks them.
     fn checked(args: Value) -> Result<(), ToolError> {
         let a: CreateDraftArgs = parse(args)?;
-        check_input(&a)
+        check_text(&DraftText::of(&a)).map_err(ToolError::InvalidArgument)
     }
 
     fn bob() -> Value {

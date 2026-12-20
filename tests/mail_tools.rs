@@ -6,7 +6,9 @@ mod support;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, call_text, captured_logs, client, ok, spawn};
+use support::server::{
+    McpClient, TestServer, call, call_text, captured_logs, client, fails, ok, spawn,
+};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
 };
@@ -699,17 +701,15 @@ async fn huge_body_is_cut() {
     let (_, mail) = stalwart().await;
     let (_s, c) = connect().await;
     let id = &mail.emails["huge"].id;
-    let default = ok(&c, "get_email", json!({"id": id})).await;
-    assert_eq!(default["body"].as_str().unwrap().chars().count(), 20_000);
-    assert_eq!(default["body_truncated"], true);
-    assert_eq!(default["body_source"], "plain");
-    let largest = ok(&c, "get_email", json!({"id": id, "max_body_chars": 80_000})).await;
-    assert_eq!(largest["body"].as_str().unwrap().chars().count(), 80_000);
-    assert_eq!(largest["body_truncated"], true);
-    let size = largest.to_string().chars().count();
-    assert!(size < 100_000, "{size}");
-    let small = ok(&c, "get_email", json!({"id": id, "max_body_chars": 10})).await;
-    assert_eq!(small["body"], "The humong");
+    let out = ok(&c, "get_email", json!({"id": id})).await;
+    let body = out["body"].as_str().unwrap();
+    assert_eq!(body.chars().count(), 30_000);
+    assert!(body.starts_with("The humong"), "{}", &body[..40]);
+    assert_eq!(out["body_truncated"], true);
+    assert_eq!(out["body_source"], "plain");
+    // How much is returned is the server's to say.
+    let out = fails(&c, "get_email", json!({"id": id, "max_body_chars": 80_000})).await;
+    assert_eq!(out["error"], "invalid_argument");
 }
 
 #[tokio::test]
@@ -920,11 +920,7 @@ async fn mail_and_calendar_calls_stay_within_limit() {
     for _ in 0..8 {
         calls.push(call(&c, "list_mailboxes", json!({})));
         calls.push(call(&c, "search_emails", json!({"text": "zeppelin"})));
-        calls.push(call(
-            &c,
-            "get_email",
-            json!({"id": huge.id, "max_body_chars": 80_000}),
-        ));
+        calls.push(call(&c, "get_email", json!({"id": huge.id})));
         calls.push(call(&c, "get_thread", json!({"id": plain.thread_id})));
         calls.push(call(&c, "list_collections", json!({})));
         calls.push(call(

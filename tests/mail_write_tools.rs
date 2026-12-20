@@ -541,12 +541,12 @@ async fn largest_draft_is_readable_in_full() {
         }),
     )
     .await;
-    let read = ok(
-        &c,
-        "get_email",
-        json!({"id": out["id"], "max_body_chars": 80000}),
-    )
-    .await;
+    let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    assert_eq!(
+        out["body"],
+        json!(body),
+        "create_draft returns all of it too"
+    );
     assert_eq!(read["body_truncated"], false);
     assert_eq!(read["body"], json!(body), "to the last character");
     assert_eq!(read["recipients_truncated"], false);

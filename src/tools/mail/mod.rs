@@ -21,8 +21,9 @@ pub(crate) const CONTENT_WARNING: &str =
 pub const DEFAULT_SEARCH_LIMIT: u32 = 25;
 pub const MAX_SEARCH_LIMIT: u32 = 100;
 
-pub const DEFAULT_BODY_CHARS: u32 = 20_000;
-pub const MAX_BODY_CHARS: u32 = 80_000;
+/// Characters of body text get_email returns. At least what a draft may
+/// hold (`mail_write`), so a draft that can be sent is shown whole.
+pub(crate) const BODY_CHARS: usize = 30_000;
 
 /// Reads only, and the content comes from outside the user's own data.
 const MAIL_READ: Hints = Hints {
@@ -63,10 +64,11 @@ pub fn specs() -> Vec<ToolSpec> {
         spec::<GetEmailArgs>(
             "get_email",
             "Read a message",
-            "Read one message: who it is from and to, its subject, its body as plain text, \
-             and the name, type and size of each attachment (attachment content cannot be \
-             read). An HTML message is reduced to text: markup and link targets are lost, and \
-             text hidden by other means than an inline style is not detected.",
+            "Read one message: who it is from and to, its subject, its body as plain text \
+             (the first 30,000 characters), and the name, type and size of each attachment \
+             (attachment content cannot be read). An HTML message is reduced to text: markup \
+             and link targets are lost, and text hidden by other means than an inline style \
+             is not detected.",
         ),
         spec::<GetThreadArgs>(
             "get_thread",
@@ -293,24 +295,11 @@ pub async fn search_emails(ctx: &Ctx, level: MailAccess, args: Value) -> Result<
 struct GetEmailArgs {
     /// Id of the message, from search_emails or get_thread.
     id: String,
-    /// Most characters of body text to return (default 20000, at most 80000).
-    max_body_chars: Option<u32>,
-}
-
-fn body_limit(arg: Option<u32>) -> Result<usize, ToolError> {
-    let limit = arg.unwrap_or(DEFAULT_BODY_CHARS);
-    if limit > MAX_BODY_CHARS {
-        return Err(ToolError::invalid(format!(
-            "max_body_chars must be at most {MAX_BODY_CHARS}"
-        )));
-    }
-    Ok(limit as usize)
 }
 
 pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Value, ToolError> {
     let args: GetEmailArgs = parse(args)?;
     let id = valid_id(&args.id)?;
-    let max_body_chars = body_limit(args.max_body_chars)?;
     let email = fetch_email(ctx, id).await?;
     let boxes = Mailboxes::of(ctx).await?;
     if level == MailAccess::Send && !boxes.is_draft(&email.email) {
@@ -319,7 +308,7 @@ pub async fn get_email(ctx: &Ctx, level: MailAccess, args: Value) -> Result<Valu
             "this key reads drafts only; this message is none",
         ));
     }
-    let out = off_the_runtime(move || email_result(&email, max_body_chars, &boxes)).await?;
+    let out = off_the_runtime(move || email_result(&email, BODY_CHARS, &boxes)).await?;
     Ok(Value::Object(out))
 }
 
@@ -1189,17 +1178,5 @@ mod tests {
         assert_eq!(newest[0], "e10");
         assert_eq!(newest[49], "e59");
         assert_eq!(newest_ids(&all[..3]).len(), 3);
-    }
-
-    #[test]
-    fn body_limit_bounds() {
-        let limit = |v: Value| body_limit(v.as_u64().map(|n| n as u32));
-        assert_eq!(limit(Value::Null), Ok(20_000));
-        assert_eq!(limit(json!(0)), Ok(0));
-        assert_eq!(limit(json!(80_000)), Ok(80_000));
-        assert!(matches!(
-            limit(json!(80_001)),
-            Err(ToolError::InvalidArgument(_))
-        ));
     }
 }

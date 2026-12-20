@@ -211,28 +211,16 @@ async fn message_with_too_many_parts_is_marked_not_fatal() {
 async fn huge_messages_can_be_read() {
     let (_s, mail) = stalwart().await;
     let (_server, c) = connect().await;
-    for max in [100, 80_000] {
-        let quotes = ok(
-            &c,
-            "get_email",
-            json!({"id": mail.quotes.id, "max_body_chars": max}),
-        )
-        .await;
-        assert_eq!(quotes["subject"], "bomb-quotes");
-        assert_eq!(quotes["body_truncated"], true);
-        assert!(
-            quotes["body"]
-                .as_str()
-                .is_some_and(|b| b.starts_with("\"\"\""))
-        );
-        let controls = ok(
-            &c,
-            "get_email",
-            json!({"id": mail.controls.id, "max_body_chars": max}),
-        )
-        .await;
-        assert_eq!(controls["subject"], "bomb-controls");
-    }
+    let quotes = ok(&c, "get_email", json!({"id": mail.quotes.id})).await;
+    assert_eq!(quotes["subject"], "bomb-quotes");
+    assert_eq!(quotes["body_truncated"], true);
+    assert!(
+        quotes["body"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("\"\"\""))
+    );
+    let controls = ok(&c, "get_email", json!({"id": mail.controls.id})).await;
+    assert_eq!(controls["subject"], "bomb-controls");
     let normal = ok(&c, "get_email", json!({"id": mail.normal.id})).await;
     assert_eq!(normal["body_truncated"], false);
     assert!(normal.get("too_large").is_none());

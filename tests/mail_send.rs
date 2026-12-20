@@ -883,8 +883,31 @@ async fn delete_racing_a_send_never_destroys_the_sent_message() {
     }
 }
 
+/// One set of rules on both sides: what create_draft takes, send_draft
+/// sends, also with no text at all and at the bounds of name and body.
+#[tokio::test]
+async fn what_create_draft_writes_can_be_sent() {
+    let (s, _mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let cases = [
+        ("Send: rules, no text", String::new()),
+        ("Send: rules, lines", "one\n\n\ttwo\n".to_string()),
+        (
+            "Send: rules, at the bound",
+            format!("{}\n\tend", "\"".repeat(29_995)),
+        ),
+    ];
+    for (subject, body) in cases {
+        let to = json!([{"email": "bob@example.com", "name": "\"".repeat(64)}]);
+        let id = draft(&writer, json!({"to": to, "subject": subject, "body": body})).await;
+        ok(&sender, "send_draft", json!({"id": id})).await;
+        assert_eq!(bob_has(s, subject, 1, 5).await, 1, "{subject}");
+    }
+}
+
 /// I2: a draft from another mail client with characters get_email strips
-/// is not sent: the reviewer would approve something else than what goes out.
+/// is not sent: the reviewer would approve something else than what goes
+/// out. create_draft would not have written it either.
 #[tokio::test]
 async fn foreign_draft_with_hidden_characters_is_not_sent() {
     let (s, mail) = stalwart().await;
@@ -931,13 +954,7 @@ async fn foreign_draft_with_hidden_characters_is_not_sent() {
         // The harness stored what this test means to test.
         let stored = s.email(&id, &["subject", "to", "preview"]).await;
         assert!(stored.to_string().contains(tag), "{what}: {stored}");
-        refused(
-            &sender,
-            "send_draft",
-            json!({"id": id}),
-            "hidden_characters",
-        )
-        .await;
+        refused(&sender, "send_draft", json!({"id": id}), "not_sendable").await;
         still_a_draft(s, mail, &id).await;
     }
     for subject in ["Send: hidden body", "Send: hidden name"] {
@@ -945,7 +962,8 @@ async fn foreign_draft_with_hidden_characters_is_not_sent() {
     }
 }
 
-/// M4: what get_email cannot show in full is not sent, whoever wrote it.
+/// M4: what get_email cannot show in full is not sent, whoever wrote it:
+/// a stored draft is held to the bounds of create_draft.
 #[tokio::test]
 async fn foreign_draft_too_large_to_review_is_not_sent() {
     let (s, mail) = stalwart().await;
@@ -989,7 +1007,7 @@ async fn foreign_draft_too_large_to_review_is_not_sent() {
             .await
             .id;
         let out = fails(&sender, "send_draft", json!({"id": id})).await;
-        assert_eq!(out["reason"], "too_large_to_review", "{what}: {out}");
+        assert_eq!(out["reason"], "not_sendable", "{what}: {out}");
         still_a_draft(s, mail, &id).await;
     }
     assert_eq!(bob_has(s, "Send: hidden tail", 1, 1).await, 0);
@@ -1064,7 +1082,7 @@ async fn only_a_single_plain_text_draft_is_sent() {
             )
             .await
             .id;
-        refused(&sender, "send_draft", json!({"id": id}), "not_plain_text").await;
+        refused(&sender, "send_draft", json!({"id": id}), "not_sendable").await;
         still_a_draft(s, mail, &id).await;
         assert_eq!(bob_has(s, subject, 1, 1).await, 0, "{subject}");
     }
@@ -1108,13 +1126,8 @@ async fn draft_too_large_to_read_is_not_sent() {
     let shown = ok(&sender, "get_email", json!({"id": id})).await;
     assert_eq!(shown["too_large"], true);
     assert_eq!(shown["body_truncated"], true);
-    refused(
-        &sender,
-        "send_draft",
-        json!({"id": id}),
-        "not_plain_text", // refused for its shape (3b f) before its size is looked at
-    )
-    .await;
+    // Refused for its shape (3b f) before its size is looked at.
+    refused(&sender, "send_draft", json!({"id": id}), "not_sendable").await;
     still_a_draft(s, mail, &id).await;
     assert_eq!(bob_has(s, "Send: a thousand parts", 1, 1).await, 0);
 }

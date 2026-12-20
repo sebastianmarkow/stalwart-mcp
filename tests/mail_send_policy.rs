@@ -64,6 +64,8 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
             let mut email = state.draft.clone();
             email["id"] = json!(DRAFT);
             email["bodyStructure"] = json!({"partId": "1", "type": "text/plain", "subParts": null});
+            email["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+            email["bodyValues"] = json!({"1": {"value": "Noon?\n", "isTruncated": false}});
             email["attachments"] = json!([]);
             email["mailboxIds"] = if state.moved {
                 json!({"ms": true})
@@ -253,8 +255,9 @@ async fn star_allows_any_recipient_only_when_written() {
 
 #[tokio::test]
 async fn nothing_reaches_stalwart_before_every_check_passed() {
-    // Not configured, a recipient outside the list, an unusable address, a
-    // foreign sender, no recipients, too many: no submission is attempted.
+    // Not configured, a recipient outside the list, an address or a count
+    // create_draft would not have written, a foreign sender, no
+    // recipients: no submission is attempted.
     let (state, c, _server) = connect("").await;
     let (_, out) = send(&c).await;
     assert_eq!(out["reason"], "send_not_configured");
@@ -271,14 +274,14 @@ async fn nothing_reaches_stalwart_before_every_check_passed() {
         ),
         (
             json!([{"name": null, "email": "bob@example.com"}, {"name": "a group", "email": null}]),
-            "recipient_not_allowed",
+            "not_sendable",
         ),
         (
             json!([{"name": null, "email": "bob@example.com\r\nRCPT TO:<eve@example.org>"}]),
-            "recipient_not_allowed",
+            "not_sendable",
         ),
         (json!([]), "no_recipients"),
-        (json!(many), "too_many_recipients"),
+        (json!(many), "not_sendable"),
     ];
     for (to, reason) in cases {
         set(&state, |s| s.draft["to"] = to.clone());
@@ -387,7 +390,13 @@ async fn sent_draft_that_cannot_be_moved_is_reported() {
     // The server remembers what it sent: the same draft is not sent twice.
     let (err, out) = send(&c).await;
     assert!(err, "{out}");
-    assert_eq!(out["reason"], "already_sent");
+    assert_eq!(out["reason"], "not_a_draft");
+    assert!(
+        out["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("sent already")),
+        "{out}"
+    );
     assert_eq!(state.lock().unwrap().submissions.len(), 1);
 }
 

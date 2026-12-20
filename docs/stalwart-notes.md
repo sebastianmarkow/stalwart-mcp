@@ -270,7 +270,7 @@ without `Email/import` or `Email/set`.
   `bodyStructure` and keeps, within one `multipart/alternative`, only the
   last branch of the kind in use. Parts outside an alternative are all read. A draft
   that is not one plain text part (a second version, HTML, an attachment)
-  is not sent at all (`not_plain_text`) [T]. Stalwart turns HTML
+  is not sent at all (`not_sendable`) [T]. Stalwart turns HTML
   into text only for `preview` (at most 256 characters), and that preview
   includes text hidden with CSS (`display:none`) [O]. stalwart-mcp therefore
   does not pass that preview on: `search_emails` fetches the first 32,768
@@ -300,7 +300,10 @@ without `Email/import` or `Email/set`.
   for alone, and one that is too large by itself is marked `too_large:
   true`, at worst as an entry of nothing but its id
   [T, against a stand-in]. The same holds for drafts; `send_draft` refuses a
-  draft whose text was not read whole (`too_large_to_review`) [T].
+  draft whose text was not read whole (`not_sendable`) [T]. `send_draft`
+  checks a stored draft with the function `create_draft` checks its input
+  with (`check_text` in `src/tools/mail_write.rs`); body values arrive with
+  LF line ends, so a draft another mail client wrote with CRLF passes [T].
 - Converting a message to text runs on a thread for blocking work, not on
   a runtime thread, and one call converts at most the 4 MiB it asked for,
   as long as Stalwart honours `maxBodyValueBytes` (it does [T]); behind

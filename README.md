@@ -78,16 +78,17 @@ mail and prepares drafts, one with `send` reviews the drafts and sends them.
   exactly the recipients it checked. Each send writes one audit log line
   (client, draft id, submission id, number of recipients) and each refusal
   for the allowlist or the cap a warning; neither holds addresses or subjects.
-- **What is sent is what could be reviewed:** `send_draft` sends only a
-  draft that is one plain text. It refuses one with an HTML version or an
-  attachment (the recipient would get parts `get_email` does not show), one
-  that `get_email` could not show in full (text, subject or recipients cut),
-  and one with characters a reader cannot see (zero-width and bidirectional
-  controls, tag characters, stray variation selectors, piles of combining
-  marks; emoji with their selector and joiners are fine), whoever wrote the
-  draft. `create_draft` writes nothing else: plain text, a body of at most
-  30,000 characters, names of at most 64, and every result says how many
-  recipients a message has.
+- **What is sent is what could be reviewed:** `send_draft` holds a stored
+  draft to the rules `create_draft` holds its input to, whoever wrote the
+  draft: one plain text (no HTML version, no attachment: the recipient would
+  get parts `get_email` does not show), at most 50 recipients, names of at
+  most 64 characters, a subject of at most 1,000 and a body of at most
+  30,000, and no character a reader cannot see (zero-width and
+  bidirectional controls, tag characters, stray variation selectors, piles
+  of combining marks; emoji with their selector and joiners are fine).
+  Anything else is refused as `not_sendable`, with the rule it breaks.
+  `get_email` returns the first 30,000 characters of a body, so it shows
+  every draft that can be sent in full.
 - **Drafts stay drafts:** `create_draft` writes into the Drafts mailbox only,
   `delete_draft` destroys nothing but drafts, and `update_email` neither
   changes drafts nor moves anything into Drafts.
