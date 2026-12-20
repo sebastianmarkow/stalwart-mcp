@@ -328,10 +328,14 @@ is what each key can do:
   `items` (the entries of a list or search result, when it has one), `params`
   (the names of the arguments given, sorted, never their values) and, for
   `send_draft`, `confirmation` (`asked`, `confirmed`, `declined` or
-  `not_available`). Never logged: argument values, ids, addresses, subjects,
-  bodies, summaries, keys, passwords or confirmation states. The server keeps
-  no conversation, so calls can be put in order only per key and by time.
-  Example, as text:
+  `not_available`). The usage line never has argument values, ids, addresses,
+  subjects, bodies, summaries, keys or passwords. The server keeps no
+  conversation, so calls can be put in order only per key and by time.
+  Other lines are audit and warning lines: those for writes, for a send
+  asked for and for a mail sent carry opaque ids (the item, the draft, the
+  submission), which tie a send to its draft, and a few warnings carry an
+  event's UID or href. They never carry content: no addresses, subjects,
+  bodies, summaries, keys or passwords. Example, as text:
 
   ```
   INFO stalwart_mcp::mcp: tool call client="claude-ai" tool="search_emails" outcome="ok" duration_ms=212 result_bytes=18304 truncated=false items=25 params="from,text"
