@@ -105,7 +105,7 @@ static CONTAINERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 extern "C" fn remove_containers() {
     if let Ok(ids) = CONTAINERS.lock() {
         for id in ids.iter() {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
     }
 }
@@ -692,7 +692,7 @@ impl TestStalwart {
 impl Drop for TestStalwart {
     fn drop(&mut self) {
         let _ = Command::new("docker")
-            .args(["rm", "-f", &self.container])
+            .args(["rm", "-f", "-v", &self.container])
             .output();
         if let Ok(mut ids) = CONTAINERS.lock() {
             ids.retain(|id| id != &self.container);
