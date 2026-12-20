@@ -872,6 +872,53 @@ async fn idempotency_key_is_scoped_by_kind() {
     assert_eq!(t["kind"], "task");
 }
 
+/// An event in a named time zone carries that zone's own rules (the
+/// RRULE of its daylight-saving changes). They do not make it a series.
+#[tokio::test]
+async fn delete_zoned_single_event_needs_no_whole_series() {
+    let (_srv, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let e = ok(
+        &c,
+        "create_event",
+        json!({"collection_id": work, "summary": "Zoned once", "start": "2027-06-01T10:00",
+            "time_zone": "Europe/Berlin"}),
+    )
+    .await;
+    assert_eq!(e["recurrence_rule"], Value::Null);
+    let raw = ok(&c, "get_item", json!({"id": e["id"], "raw": true})).await;
+    let text = raw["raw"].as_str().unwrap();
+    assert!(
+        text.contains("BEGIN:VTIMEZONE") && text.contains("RRULE"),
+        "the zone's rules are stored with the event: {text}"
+    );
+    let out = ok(&c, "delete_item", json!({"id": e["id"], "etag": e["etag"]})).await;
+    assert_eq!(out["deleted"], e["id"]);
+}
+
+/// The same event as a series is still refused without the flag.
+#[tokio::test]
+async fn delete_zoned_series_needs_whole_series() {
+    let (_srv, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let e = ok(
+        &c,
+        "create_event",
+        json!({"collection_id": work, "summary": "Zoned weekly", "start": "2027-06-02T10:00",
+            "time_zone": "Europe/Berlin", "recurrence_rule": "FREQ=WEEKLY;COUNT=4"}),
+    )
+    .await;
+    let (err, out) = call(&c, "delete_item", json!({"id": e["id"], "etag": e["etag"]})).await;
+    assert!(err, "{out}");
+    assert_eq!(out["reason"], "recurring_series");
+    ok(
+        &c,
+        "delete_item",
+        json!({"id": e["id"], "etag": e["etag"], "whole_series": true}),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn delete_rdate_series_needs_whole_series() {
     let s = stalwart().await;

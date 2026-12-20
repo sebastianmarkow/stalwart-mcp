@@ -544,9 +544,13 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
             "this item has attendees; delete it in a calendar app so they are told about it",
         ));
     }
+    // Of the events and tasks themselves: a time zone stored with an item
+    // has rules of its own (its daylight-saving changes), which make no
+    // series.
     let recurring = cal.components.iter().any(|c| {
-        c.has_property(&calcard::icalendar::ICalendarProperty::Rrule)
-            || c.has_property(&calcard::icalendar::ICalendarProperty::Rdate)
+        use calcard::icalendar::{ICalendarComponentType as Type, ICalendarProperty as Prop};
+        matches!(c.component_type, Type::VEvent | Type::VTodo)
+            && (c.has_property(&Prop::Rrule) || c.has_property(&Prop::Rdate))
     });
     if recurring && !a.whole_series {
         return Err(ToolError::refused(

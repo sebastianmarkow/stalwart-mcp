@@ -392,7 +392,7 @@ async fn read_side_cannot_delete() {
     ok(
         &k.planner,
         "delete_item",
-        json!({"id": event_id, "etag": event_etag, "whole_series": true}),
+        json!({"id": event_id, "etag": event_etag}),
     )
     .await;
 }
@@ -508,7 +508,7 @@ async fn each_key_works_on_its_own_side() {
     ok(
         &k.calendar,
         "delete_item",
-        json!({"id": id, "etag": changed["etag"], "whole_series": true}),
+        json!({"id": id, "etag": changed["etag"]}),
     )
     .await;
 }
