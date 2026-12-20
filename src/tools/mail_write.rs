@@ -72,7 +72,7 @@ pub fn specs() -> Vec<ToolSpec> {
                  original's; it quotes nothing and addresses nobody by itself, so name the \
                  recipients. Every call writes a draft: repeating a call makes a second draft, \
                  so after an error look in Drafts (search_emails) before calling again. Returns \
-                 the draft as get_email does. ",
+                 the draft as get_email does. Counts toward the key's writes per day. ",
                 untrusted!()
             ),
             input_schema: schema::<CreateDraftArgs>(),
@@ -107,9 +107,9 @@ pub fn specs() -> Vec<ToolSpec> {
                  from list_mailboxes) or to the trash (move_to_trash). A move takes the \
                  message out of every mailbox it was in; nothing is deleted, and a message in \
                  the trash can be moved back while the mail server keeps it there. A move into \
-                 the trash or into Junk (however it is named) counts toward the key's \
-                 deletions per day. Give at least one \
-                 change. Drafts are not changed here (is_draft; use delete_draft), and \
+                 the trash or into Junk (however it is named) also counts toward the key's \
+                 deletions per day. Counts toward the key's writes per day. Give at least \
+                 one change. Drafts are not changed here (is_draft; use delete_draft), and \
                  nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
                  message's id, mailbox_ids, unread and flagged after the change. ",
                 untrusted!()

@@ -555,6 +555,20 @@ mod tests {
         }
     }
 
+    /// A tool that takes from a daily count says so where the agent reads
+    /// it.
+    #[test]
+    fn budgeted_tools_name_their_daily_count() {
+        for spec in specs() {
+            let named = match spec.budget {
+                Some(Budget::Write) => "Counts toward the key's writes per day.",
+                Some(Budget::Delete) => "Counts toward the key's deletions per day.",
+                None => continue,
+            };
+            assert!(spec.description.contains(named), "{}", spec.name);
+        }
+    }
+
     #[test]
     fn each_mail_level_sees_its_tools() {
         let see = |mail| see(levels(), Read, mail);

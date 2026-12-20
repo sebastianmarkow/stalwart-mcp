@@ -131,8 +131,8 @@ pub fn specs() -> Vec<ToolSpec> {
                  reading it sees; it is reduced to text: no markup, link targets are lost; \
                  elements hidden by an inline style are left out, other hidden text is not \
                  detected; a plain-text version next to it is not shown), \"plain\" (a \
-                 message of plain text only) or \"none\". When body_truncated is true the body was \
-                 longer than max_body_chars. A message whose text is too large to be read \
+                 message of plain text only) or \"none\". body_truncated is true when the body was cut \
+                 (longer than max_body_chars, or cut by the server). A message whose text is too large to be read \
                  (very many parts) has too_large: true and an empty body. ",
                 untrusted!()
             ),

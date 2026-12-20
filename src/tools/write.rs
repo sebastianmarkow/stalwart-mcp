@@ -157,7 +157,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 conflict means it changed since. Refused for items with attendees \
                 (has_attendees), for recurring items without whole_series: true \
                 (recurring_series), and for items too large to return \
-                (too_large_to_return).",
+                (too_large_to_return). Counts toward the key's deletions per day.",
             input_schema: schema::<DeleteArgs>(),
             scope: Scope::Either(Level::Write),
             mail: crate::config::MailAccess::None,
@@ -176,7 +176,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 (series_has_exceptions; get_item shows them as overrides and exdates), for time \
                 changes to a recurring event without whole_series: true (recurring_series), \
                 and for alarm changes when an existing alarm is not a simple reminder. \
-                Everything else stored in the event is kept as it is.",
+                Everything else stored in the event is kept as it is. Counts toward the key's \
+                writes per day.",
             input_schema: schema::<UpdateEventArgs>(),
             scope: Scope::Calendar(Level::Write),
             mail: crate::config::MailAccess::None,
@@ -190,7 +191,8 @@ pub fn specs() -> Vec<ToolSpec> {
             description: "Change fields of a task, e.g. status completed to tick it off. Omitted \
                 or null fields stay as they are; clear lists fields to remove. Pass the etag from \
                 your read; a conflict means it changed since. Refused for tasks with attendees \
-                and for completing a recurring task (recurring_task).",
+                and for completing a recurring task (recurring_task). Counts toward the key's \
+                writes per day.",
             input_schema: schema::<UpdateTaskArgs>(),
             scope: Scope::Tasks(Level::Write),
             mail: crate::config::MailAccess::None,
@@ -205,7 +207,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 recurring events keep their local time across daylight-saving changes. New \
                 events never have attendees. Returns the event as get_item does, plus \
                 collection_name and existing (true when an identical create had already \
-                happened, e.g. on a retry).",
+                happened, e.g. on a retry). Counts toward the key's writes per day.",
             input_schema: schema::<CreateEventArgs>(),
             scope: Scope::Calendar(Level::Write),
             mail: crate::config::MailAccess::None,
@@ -218,7 +220,8 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "Create a task",
             description: "Create a task (to-do). Use this for reminders to do something; tasks \
                 have no alarm. Returns the task as get_item does, plus collection_name and \
-                existing (true when an identical create had already happened).",
+                existing (true when an identical create had already happened). Counts toward \
+                the key's writes per day.",
             input_schema: schema::<CreateTaskArgs>(),
             scope: Scope::Tasks(Level::Write),
             mail: crate::config::MailAccess::None,

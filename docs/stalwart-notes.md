@@ -301,8 +301,9 @@ without `Email/import` or `Email/set`.
   [T, against a stand-in]. The same holds for drafts; `send_draft` refuses a
   draft whose text was not read whole (`too_large_to_review`) [T].
 - Converting a message to text runs on a thread for blocking work, not on
-  a runtime thread, and one call converts at most the 4 MiB it asked for
-  [T]. The share is equal for every value of the call. With at most 20
+  a runtime thread, and one call converts at most the 4 MiB it asked for,
+  as long as Stalwart honours `maxBodyValueBytes` (it does [T]); behind
+  that stands the 32 MiB cap on an answer. The share is equal for every value of the call. With at most 20
   parts per message, a value on a full page of 100 messages gets at least
   about 2 KB and one in a thread of 50 about 4 KB, and that only when every
   message has 20 parts: one message of many parts cannot shorten what is
@@ -528,7 +529,7 @@ shared by every credential and protocol of the account [T]. A request over the
 limit gets `400` `application/problem+json` with
 `{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}`
 [T]. A slot is held while a request body uploads [R]. stalwart-mcp sends at
-most 2 requests at once, holds no slot while backing off, and retries a refused
+most 3 requests at once (2 over CalDAV, 1 over JMAP), holds no slot while backing off, and retries a refused
 one (50 ms doubling to 1.6 s, with jitter). Separately, 1000 authenticated HTTP
 requests per minute per account are allowed; more get 429 [R]. stalwart-mcp
 does not limit its calls per minute: a tool call is several requests, so a
