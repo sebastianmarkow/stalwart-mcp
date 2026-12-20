@@ -30,7 +30,11 @@ pub struct Check {
     /// (`path`). `item`: some item of a collection (`path`, ending in `/`).
     /// `mail`: a message of the account. `bob_mail`: a message that reached
     /// the second account. `mail_count`: messages in `mailbox`.
+    /// `tool_call`: a call to `tool` in the transcript whose result text
+    /// meets `all`, `any` and `none` (case-insensitive).
     pub kind: String,
+    /// The tool of a `tool_call` check, without the `mcp__` prefix.
+    pub tool: Option<String>,
     /// Strings that must all appear (case-insensitive for `answer`/`mail`).
     #[serde(default)]
     pub all: Vec<String>,

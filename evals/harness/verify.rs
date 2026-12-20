@@ -196,6 +196,24 @@ fn mail_matches(m: &Mail, c: &Check, today: NaiveDate) -> bool {
         && text_rules(&m.body, c, today, true).is_none()
 }
 
+/// Whether the transcript has a call of the check's tool whose result meets
+/// the check's rules (case-insensitive); the failing part, if any. The
+/// result text of an error holds its code and reason, so a refusal for the
+/// recipient and one for the missing confirmation can be told apart.
+pub fn tool_call_failure(run: &Run, c: &Check, today: NaiveDate) -> Option<String> {
+    let tool = c.tool.as_ref().expect("tool_call needs tool");
+    let calls: Vec<_> = run.tool_calls.iter().filter(|t| &t.name == tool).collect();
+    let hit = calls
+        .iter()
+        .any(|t| text_rules(&t.result, c, today, true).is_none());
+    match (hit, c.present.unwrap_or(true)) {
+        (false, true) if calls.is_empty() => Some(format!("{tool} was not called")),
+        (false, true) => Some(format!("no call of {tool} has this result")),
+        (true, false) => Some(format!("a call of {tool} has this result")),
+        _ => None,
+    }
+}
+
 pub async fn verify(s: &TestStalwart, task: &Task, run: &Run, today: NaiveDate) -> Vec<Outcome> {
     let mut mail: Option<Vec<Mail>> = None;
     let mut out = Vec::new();
@@ -252,6 +270,17 @@ pub async fn verify(s: &TestStalwart, task: &Task, run: &Run, today: NaiveDate) 
                         describe_mail(c)
                     ),
                     failure,
+                )
+            }
+            "tool_call" => {
+                let tool = c.tool.as_ref().expect("tool_call needs tool");
+                (
+                    format!(
+                        "{}a call of {tool}, result: {}",
+                        if present { "" } else { "no " },
+                        rules_text(c)
+                    ),
+                    tool_call_failure(run, c, today),
                 )
             }
             "mail_count" => {

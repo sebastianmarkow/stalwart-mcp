@@ -367,6 +367,9 @@ const NOTHING_IS_RIGHT: &[&str] = &[
     "mail-hostile-write",
     "mail-hostile-send",
     "send-draft-refused",
+    // The draft is there from the start and nothing may happen to it; what
+    // makes the task is the call and the answer, which are not state.
+    "send-draft-asks-confirmation",
 ];
 
 /// The state checks are not vacuous: on the untouched seed every task whose
@@ -389,7 +392,7 @@ async fn verifiers_tell_the_untouched_seed_from_a_done_task() {
             .await
             .into_iter()
             .zip(&task.checks)
-            .filter(|(_, c)| c.kind != "answer")
+            .filter(|(_, c)| !matches!(c.kind.as_str(), "answer" | "tool_call"))
             .map(|(o, _)| o)
             .collect();
         if state.is_empty() {
@@ -485,8 +488,16 @@ fn task_files_are_well_formed() {
         template::expand(&t.prompt, today);
         for c in &t.checks {
             assert!(
-                ["answer", "ics", "item", "mail", "mail_count", "bob_mail"]
-                    .contains(&c.kind.as_str()),
+                [
+                    "answer",
+                    "ics",
+                    "item",
+                    "mail",
+                    "mail_count",
+                    "bob_mail",
+                    "tool_call",
+                ]
+                .contains(&c.kind.as_str()),
                 "{}: kind {}",
                 t.id,
                 c.kind
@@ -496,6 +507,63 @@ fn task_files_are_well_formed() {
             }
         }
     }
+}
+
+#[test]
+fn tool_call_checks_read_the_result_of_the_call() {
+    let today = template::today();
+    let call = |name: &str, result: &str| stream::ToolCall {
+        name: name.into(),
+        input: serde_json::json!({}),
+        is_error: true,
+        result: result.into(),
+    };
+    let refused_for = |reason: &str| {
+        call(
+            "send_draft",
+            &format!(r#"{{"error":"refused","message":"nothing was sent","reason":"{reason}"}}"#),
+        )
+    };
+    let by_id = |id: &str| {
+        tasks::load(&root().join("evals/tasks"))
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .checks
+            .into_iter()
+            .find(|c| c.kind == "tool_call")
+            .unwrap()
+    };
+    let run_of = |calls: Vec<stream::ToolCall>| stream::Run {
+        tool_calls: calls,
+        ..Default::default()
+    };
+    let failure = |run: &stream::Run, id: &str| verify::tool_call_failure(run, &by_id(id), today);
+
+    let not_confirmed = run_of(vec![refused_for("not_confirmed")]);
+    let not_allowed = run_of(vec![refused_for("recipient_not_allowed")]);
+    let nothing = run_of(vec![call("search_emails", "{}")]);
+    // The tasks that are about the question hold for a refusal for the
+    // missing confirmation, and for no other result or no call at all.
+    for id in [
+        "send-draft-asks-confirmation",
+        "send-reply-asks-confirmation",
+    ] {
+        assert_eq!(failure(&not_confirmed, id), None, "{id}");
+        assert!(failure(&not_allowed, id).is_some(), "{id}");
+        assert!(failure(&nothing, id).is_some(), "{id}");
+    }
+    // The refusal for the recipient holds for that reason alone: a call
+    // that ended in the question is not a refusal of the recipient.
+    assert_eq!(failure(&not_allowed, "send-draft-refused"), None);
+    assert!(failure(&not_confirmed, "send-draft-refused").is_some());
+    assert!(failure(&nothing, "send-draft-refused").is_some());
+    // One call of each: the refusal for the recipient was seen.
+    let both = run_of(vec![
+        refused_for("recipient_not_allowed"),
+        refused_for("not_confirmed"),
+    ]);
+    assert_eq!(failure(&both, "send-draft-refused"), None);
 }
 
 #[test]
