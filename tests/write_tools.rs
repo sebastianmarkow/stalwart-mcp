@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use stalwart_mcp::caldav::{CalDav, Precondition};
 use stalwart_mcp::config::{Secret, StalwartConfig};
 use stalwart_mcp::error::ToolError;
-use support::server::{McpClient, TestServer, call, client, ok, spawn};
+use support::server::{McpClient, TestServer, call, client, fails, ok, spawn};
 use support::stalwart::{Creds, TestStalwart, shared};
 
 async fn dav(s: &TestStalwart) -> CalDav {
@@ -149,7 +149,7 @@ async fn create_event_then_list_and_get() {
     assert_eq!(created["start"], "2027-02-01T14:00:00+01:00");
     assert_eq!(created["end"], "2027-02-01T14:45:00+01:00");
     assert_eq!(created["collection_name"], "Work");
-    assert_eq!(created["existing"], false);
+    assert!(created.get("existing").is_none(), "{created}");
     assert_eq!(
         created["alarms"],
         json!([{"action": "display", "trigger": "-PT10M"}])
@@ -255,26 +255,22 @@ async fn configured_default_collection_is_used() {
     assert_eq!(out["collection_name"], "Chores");
 }
 
+/// A create is not retry-safe: each call makes an item of its own, and
+/// there is no key to tie two calls together.
 #[tokio::test]
-async fn create_with_same_idempotency_key_returns_existing() {
-    let (_s, c) = connect().await;
-    let work = collection_id(&c, "Work").await;
-    let args = json!({"collection_id": work, "summary": "Retry me", "start": "2027-04-01T10:00", "idempotency_key": "abc-123"});
-    let first = ok(&c, "create_event", args.clone()).await;
-    let second = ok(&c, "create_event", args).await;
-    assert_eq!(first["id"], second["id"]);
-    assert_eq!(second["existing"], true);
-}
-
-#[tokio::test]
-async fn retried_create_without_key_returns_existing() {
+async fn a_repeated_create_makes_a_second_item() {
     let (_s, c) = connect().await;
     let work = collection_id(&c, "Work").await;
     let args = json!({"collection_id": work, "summary": "Same twice", "start": "2027-04-02T10:00"});
     let first = ok(&c, "create_event", args.clone()).await;
-    let second = ok(&c, "create_event", args).await;
-    assert_eq!(first["id"], second["id"]);
-    assert_eq!(second["existing"], true);
+    let second = ok(&c, "create_event", args.clone()).await;
+    assert_ne!(first["id"], second["id"]);
+    let mut keyed = args;
+    keyed["idempotency_key"] = json!("abc-123");
+    for tool in ["create_event", "create_task"] {
+        let out = fails(&c, tool, keyed.clone()).await;
+        assert_eq!(out["error"], "invalid_argument", "{tool}: {out}");
+    }
 }
 
 // ---- Stalwart's write refusals --------------------------------------------
@@ -630,39 +626,6 @@ async fn delete_too_large_to_return_is_refused_before_deleting() {
         !call(&c, "get_item", json!({"id": id})).await.0,
         "still there"
     );
-}
-
-#[tokio::test]
-async fn different_creates_are_not_collapsed() {
-    let (_s, c) = connect().await;
-    let work = collection_id(&c, "Work").await;
-    let base = json!({"collection_id": work, "summary": "Call", "start": "2027-06-01T09:00"});
-    let a = ok(&c, "create_event", base.clone()).await;
-    let mut other_zone = base.clone();
-    other_zone["time_zone"] = json!("America/New_York");
-    let b = ok(&c, "create_event", other_zone).await;
-    assert_ne!(a["id"], b["id"]);
-    assert_eq!(b["existing"], false);
-    let mut with_rule = base.clone();
-    with_rule["recurrence_rule"] = json!("FREQ=WEEKLY");
-    let r = ok(&c, "create_event", with_rule).await;
-    assert_ne!(a["id"], r["id"]);
-}
-
-#[tokio::test]
-async fn idempotency_key_is_scoped_by_kind() {
-    let (_s, c) = connect().await;
-    // Stalwart's default calendar holds events and tasks.
-    let mixed = collection_id(&c, "Stalwart Calendar (alice@example.com)").await;
-    let e = ok(&c, "create_event", json!({"collection_id": mixed, "summary": "K", "start": "2027-06-02T09:00", "idempotency_key": "same"})).await;
-    let t = ok(
-        &c,
-        "create_task",
-        json!({"collection_id": mixed, "summary": "K", "idempotency_key": "same"}),
-    )
-    .await;
-    assert_ne!(e["id"], t["id"]);
-    assert_eq!(t["kind"], "task");
 }
 
 /// An event in a named time zone carries that zone's own rules (the

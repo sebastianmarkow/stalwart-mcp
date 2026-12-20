@@ -7,7 +7,7 @@
 //! - `Stored::check`: whether the key may read or change the event or
 //!   task a call names. Only the stored object says which of the two it
 //!   is, so this is asked once it is read, before anything else is said
-//!   about it.
+//!   about it. What a key has no level for is not there for it.
 //! - `collections::shown`: which calendars and task lists a key sees.
 //! - `mail::search_emails` and `mail::get_email`: a key of the mail level
 //!   `send` gets drafts and nothing else.
@@ -47,9 +47,6 @@ pub struct Ctx {
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
-    /// Keys the names of created events and tasks (see
-    /// `write::item_name_key`).
-    pub(crate) item_name_key: [u8; 32],
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
     pub(crate) sending: tokio::sync::Mutex<mail_send::Sends>,
@@ -57,8 +54,8 @@ pub struct Ctx {
 
 /// Who calls a tool: the client's name (for the audit log) and its key's
 /// levels. Tools that take the id of an item check the stored item
-/// against the calendar and tasks levels; some mail tools do less for a
-/// `send` key.
+/// against the calendar and tasks levels (`Stored::check`); some mail
+/// tools do less for a `send` key.
 #[derive(Clone, Copy, Debug)]
 pub struct Caller<'a> {
     pub name: &'a str,
@@ -209,7 +206,6 @@ impl Ctx {
         clock: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static,
     ) -> Ctx {
         Ctx {
-            item_name_key: write::item_name_key(cfg.stalwart.password.expose()),
             cfg,
             clock: Box::new(clock),
             deletes: Default::default(),
@@ -404,15 +400,25 @@ impl Stored {
     /// Whether `caller` may read the object (`need` read) or change it
     /// (`need` write). To be asked before anything of the object is
     /// returned or changed, and before anything else is said about it.
+    ///
+    /// An object of a side the key has no level for is `NotFound`, as an
+    /// id that does not exist is: the key learns nothing about it, not
+    /// even that it is there. A key that may read it and not change it is
+    /// told so.
     pub(crate) fn check(&self, caller: Caller<'_>, need: Level) -> Result<(), ToolError> {
-        let calendar = || side(caller.calendar, need, ToolError::CalendarNotEnabled);
-        let tasks = || side(caller.tasks, need, ToolError::TasksNotEnabled);
-        let refused = match self.kind() {
-            Some(Comp::Event) => calendar(),
-            Some(Comp::Task) => tasks(),
-            None => calendar().or_else(tasks),
+        let (calendar, tasks) = (caller.calendar, caller.tasks);
+        let levels: &[Level] = match self.kind() {
+            Some(Comp::Event) => &[calendar],
+            Some(Comp::Task) => &[tasks],
+            None => &[calendar, tasks],
         };
-        refused.map_or(Ok(()), Err)
+        if levels.contains(&Level::None) {
+            Err(ToolError::NotFound)
+        } else if levels.iter().any(|have| *have < need) {
+            Err(ToolError::ReadOnlyKey)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1228,17 +1234,17 @@ mod tests {
     }
 
     /// An event, with its time zone, alarm and a moved occurrence, is an
-    /// event and nothing else.
+    /// event and nothing else. Without a calendar level it is not there.
     #[test]
     fn a_stored_event_needs_the_calendar_level() {
         let event = object(&format!("{ZONE}{EVENT}"));
         assert_eq!(Stored::of(&event).kind(), Some(Comp::Event));
         for tasks in ALL {
             for (need, calendar, expected) in [
-                (Read, No, Err(ToolError::CalendarNotEnabled)),
+                (Read, No, Err(ToolError::NotFound)),
                 (Read, Read, Ok(())),
                 (Read, Write, Ok(())),
-                (Write, No, Err(ToolError::CalendarNotEnabled)),
+                (Write, No, Err(ToolError::NotFound)),
                 (Write, Read, Err(ToolError::ReadOnlyKey)),
                 (Write, Write, Ok(())),
             ] {
@@ -1257,10 +1263,10 @@ mod tests {
         assert_eq!(Stored::of(&task).kind(), Some(Comp::Task));
         for calendar in ALL {
             for (need, tasks, expected) in [
-                (Read, No, Err(ToolError::TasksNotEnabled)),
+                (Read, No, Err(ToolError::NotFound)),
                 (Read, Read, Ok(())),
                 (Read, Write, Ok(())),
-                (Write, No, Err(ToolError::TasksNotEnabled)),
+                (Write, No, Err(ToolError::NotFound)),
                 (Write, Read, Err(ToolError::ReadOnlyKey)),
                 (Write, Write, Ok(())),
             ] {
@@ -1294,12 +1300,18 @@ mod tests {
                 assert_eq!(check(&text, Write, Write, need), Ok(()), "{text:?}");
                 assert_eq!(
                     check(&text, No, Write, need),
-                    Err(ToolError::CalendarNotEnabled),
+                    Err(ToolError::NotFound),
                     "{text:?}"
                 );
                 assert_eq!(
                     check(&text, Write, No, need),
-                    Err(ToolError::TasksNotEnabled),
+                    Err(ToolError::NotFound),
+                    "{text:?}"
+                );
+                // The side without a level decides, whichever it is.
+                assert_eq!(
+                    check(&text, Read, No, need),
+                    Err(ToolError::NotFound),
                     "{text:?}"
                 );
             }

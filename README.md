@@ -31,9 +31,10 @@ The calendar and the tasks level are apart: a key with `tasks = "write"` and
 no calendar level manages task lists and never sees an event, and the other
 way round. `list_collections`, `get_item` and `delete_item` work for both
 kinds, so they look at what is stored: a key gets, changes and deletes only
-items of a kind it has the level for (`calendar_not_enabled` or
-`tasks_not_enabled` otherwise, `read_only_key` where it may only read), and
-`list_collections` shows it only the collections that hold such items. A
+items of a kind it has the level for. Anything else is `not_found` for it,
+as an id that does not exist is (`read_only_key` where it may read and not
+change), and `list_collections` shows it only the collections that hold
+such items. A
 calendar that holds events and tasks appears for a tasks key as holding
 tasks. Tasks are mostly your own notes, while calendars carry other
 people's invitations: a tasks key reads far less text written by strangers.
@@ -292,11 +293,9 @@ is what each key can do:
 - **`send_draft` cannot see the user.** It asks the agent to show the draft
   and get a yes first, but only your client can enforce that: set the tool
   to ask before each use.
-- Repeating a `create_event` or `create_task` call returns the item it made
-  (`existing: true`): the item's id is derived from the request and a server
-  secret, so it cannot be worked out from the request alone. The secret is
-  derived from the Stalwart app password: after the password is rotated, a
-  repeated call from before makes a second item.
+- Repeating a `create_event` or `create_task` call makes a second item:
+  each gets a random id. After an error an agent has to look before it
+  calls again.
 - Repeating a `create_draft` call writes a second draft: each draft gets a
   random `Message-ID` and none is looked for first. After an error, look in
   Drafts before calling again; a draft too many is deleted with

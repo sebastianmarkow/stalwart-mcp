@@ -273,6 +273,19 @@ fn assert_silent(out: &Value, summary: &str) {
     assert_eq!(fields, ["error", "message"], "{out}");
 }
 
+/// What `c` gets for a call that names an item its levels do not reach:
+/// `not_found`, and word for word what an id that does not exist gets.
+async fn not_there(c: &McpClient, tool: &str, args: Value) -> Value {
+    use base64::Engine;
+    let out = refused(c, tool, args.clone()).await;
+    assert_eq!(out["error"], "not_found", "{tool}: {out}");
+    let mut missing = args;
+    missing["id"] =
+        json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/no-such-item.ics"));
+    assert_eq!(out, refused(c, tool, missing).await, "{tool}");
+    out
+}
+
 #[tokio::test]
 async fn tasks_key_cannot_read_an_event() {
     let k = keys().await;
@@ -282,8 +295,7 @@ async fn tasks_key_cannot_read_an_event() {
         json!({"id": id, "raw": true}),
         json!({"id": id, "raw": false, "time_zone": "UTC"}),
     ] {
-        let out = refused(&k.tasks, "get_item", args).await;
-        assert_eq!(out["error"], "calendar_not_enabled", "{out}");
+        let out = not_there(&k.tasks, "get_item", args).await;
         assert_silent(&out, "Salary talk");
     }
 }
@@ -299,8 +311,7 @@ async fn tasks_key_cannot_delete_an_event() {
         json!({"id": id, "etag": "\"guess\""}),
         json!({"id": id, "etag": etag, "whole_series": true}),
     ] {
-        let out = refused(&k.tasks, "delete_item", args).await;
-        assert_eq!(out["error"], "calendar_not_enabled", "{out}");
+        let out = not_there(&k.tasks, "delete_item", args).await;
         assert_silent(&out, "Board meeting");
     }
     let now = current(&k, &id).await;
@@ -313,16 +324,14 @@ async fn calendar_key_cannot_read_or_delete_a_task() {
     let k = keys().await;
     let (id, etag) = task(&k, "Call the lawyer").await;
     for args in [json!({"id": id}), json!({"id": id, "raw": true})] {
-        let out = refused(&k.calendar, "get_item", args).await;
-        assert_eq!(out["error"], "tasks_not_enabled", "{out}");
+        let out = not_there(&k.calendar, "get_item", args).await;
         assert_silent(&out, "Call the lawyer");
     }
     for args in [
         json!({"id": id, "etag": etag}),
         json!({"id": id, "etag": "\"guess\""}),
     ] {
-        let out = refused(&k.calendar, "delete_item", args).await;
-        assert_eq!(out["error"], "tasks_not_enabled", "{out}");
+        let out = not_there(&k.calendar, "delete_item", args).await;
         assert_silent(&out, "Call the lawyer");
     }
     let now = current(&k, &id).await;
@@ -334,19 +343,15 @@ async fn calendar_key_cannot_read_or_delete_a_task() {
 async fn update_task_on_an_event_is_refused() {
     let k = keys().await;
     let (id, etag) = event(&k, "Offsite").await;
-    // Whatever the key's levels: the full key, and the key that has no
-    // calendar level (which must not learn or change anything either).
-    for c in [&k.full, &k.tasks] {
-        for etag in [etag.as_str(), "\"guess\""] {
-            let out = refused(
-                c,
-                "update_task",
-                json!({"id": id, "etag": etag, "summary": "Hijacked", "status": "completed"}),
-            )
-            .await;
-            assert_eq!(out["error"], "invalid_argument", "{out}");
-            assert_silent(&out, "Offsite");
-        }
+    // The full key is told which tool the id is for. The key without a
+    // calendar level learns nothing: for it the event is not there.
+    for etag in [etag.as_str(), "\"guess\""] {
+        let args = json!({"id": id, "etag": etag, "summary": "Hijacked", "status": "completed"});
+        let out = refused(&k.full, "update_task", args.clone()).await;
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+        assert_silent(&out, "Offsite");
+        let out = not_there(&k.tasks, "update_task", args).await;
+        assert_silent(&out, "Offsite");
     }
     let now = current(&k, &id).await;
     assert_eq!(now["summary"], "Offsite");
@@ -357,17 +362,13 @@ async fn update_task_on_an_event_is_refused() {
 async fn update_event_on_a_task_is_refused() {
     let k = keys().await;
     let (id, etag) = task(&k, "Renew passport").await;
-    for c in [&k.full, &k.calendar] {
-        for etag in [etag.as_str(), "\"guess\""] {
-            let out = refused(
-                c,
-                "update_event",
-                json!({"id": id, "etag": etag, "summary": "Hijacked"}),
-            )
-            .await;
-            assert_eq!(out["error"], "invalid_argument", "{out}");
-            assert_silent(&out, "Renew passport");
-        }
+    for etag in [etag.as_str(), "\"guess\""] {
+        let args = json!({"id": id, "etag": etag, "summary": "Hijacked"});
+        let out = refused(&k.full, "update_event", args.clone()).await;
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+        assert_silent(&out, "Renew passport");
+        let out = not_there(&k.calendar, "update_event", args).await;
+        assert_silent(&out, "Renew passport");
     }
     let now = current(&k, &id).await;
     assert_eq!(now["summary"], "Renew passport");
@@ -432,13 +433,12 @@ async fn refused_delete_gives_the_count_back() {
     let (event_id, event_etag) = event(&k, "Not yours").await;
     let (task_id, task_etag) = task(&k, "Yours").await;
     for _ in 0..3 {
-        let out = refused(
+        not_there(
             &k.tasks,
             "delete_item",
             json!({"id": event_id, "etag": event_etag}),
         )
         .await;
-        assert_eq!(out["error"], "calendar_not_enabled", "{out}");
     }
     // The one deletion of the day is still there.
     ok(
@@ -587,40 +587,32 @@ async fn a_hidden_collection_is_not_found() {
     );
 }
 
-/// The id of a created item cannot be worked out from the request: it is
-/// keyed with a secret of the server. Otherwise a key without the calendar
-/// level could confirm a guessed event (`calendar_not_enabled` for the
-/// right guess, `not_found` for a wrong one).
+/// A created item gets a random id: a second, identical create makes a
+/// second item, and nothing of the request is in the id.
 #[tokio::test]
-async fn a_created_items_id_cannot_be_guessed_from_the_request() {
+async fn a_created_item_gets_a_random_id() {
     use base64::Engine;
-    use sha2::Digest;
-    let s = stalwart().await;
     let k = keys().await;
     let default = collection_id(&k.full, DEFAULT).await;
     let request =
         json!({"collection_id": default, "summary": "Dentist", "start": "2027-05-05T09:00"});
-    let created = ok(&k.full, "create_event", request.clone()).await;
-    // The name an unkeyed hash of the request gives.
-    let canonical = r#"{"start":"2027-05-05T09:00","summary":"Dentist"}"#;
-    let naive = sha2::Sha256::digest(
-        format!("event\n{}default/\nrequest\n{canonical}", s.calendar_home()).as_bytes(),
-    );
-    let hex: String = naive[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let guess =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("default/{hex}.ics"));
-    assert_ne!(created["id"], guess);
-    let out = refused(&k.tasks, "get_item", json!({"id": guess})).await;
-    assert_eq!(out["error"], "not_found", "{out}");
-    // A retry of the request still finds the item it made, also from
-    // another server process on the same Stalwart account.
-    let again = ok(&k.full, "create_event", request.clone()).await;
-    assert_eq!(again["id"], created["id"]);
-    assert_eq!(again["existing"], true);
-    let other = keys().await;
-    let third = ok(&other.full, "create_event", request).await;
-    assert_eq!(third["id"], created["id"]);
-    assert_eq!(third["existing"], true);
+    let first = ok(&k.full, "create_event", request.clone()).await;
+    let second = ok(&k.full, "create_event", request).await;
+    assert_ne!(first["id"], second["id"]);
+    for created in [&first, &second] {
+        assert!(created.get("existing").is_none(), "{created}");
+        let id = created["id"].as_str().unwrap();
+        let path = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(id)
+            .unwrap();
+        let name = String::from_utf8(path).unwrap();
+        let name = name
+            .strip_prefix("default/")
+            .and_then(|n| n.strip_suffix(".ics"))
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(name.len(), 32, "128 bits as hex: {name}");
+        assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    }
 }
 
 /// Stalwart stores objects that are neither an event nor a task (a
@@ -646,15 +638,10 @@ async fn an_item_of_neither_side_needs_both() {
     assert_eq!(status, 201, "{body}");
     let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/journal-1.ics");
     let etag = etag.unwrap_or_default();
-    for (c, error) in [
-        (&k.tasks, "calendar_not_enabled"),
-        (&k.calendar, "tasks_not_enabled"),
-    ] {
-        let out = refused(c, "get_item", json!({"id": id, "raw": true})).await;
-        assert_eq!(out["error"], error, "{out}");
+    for c in [&k.tasks, &k.calendar] {
+        let out = not_there(c, "get_item", json!({"id": id, "raw": true})).await;
         assert_silent(&out, "Dear diary");
-        let out = refused(c, "delete_item", json!({"id": id, "etag": etag})).await;
-        assert_eq!(out["error"], error, "{out}");
+        let out = not_there(c, "delete_item", json!({"id": id, "etag": etag})).await;
         assert_silent(&out, "Dear diary");
     }
     // The planner has both sides, but tasks only to read.
@@ -791,33 +778,22 @@ async fn an_item_that_changes_kind_changes_sides() {
     // A task: the tasks key reads it and holds its etag.
     let held = ok(&k.tasks, "get_item", json!({"id": id})).await;
     assert_eq!(held["kind"], "task");
-    let out = refused(&k.calendar, "get_item", json!({"id": id})).await;
-    assert_eq!(out["error"], "tasks_not_enabled", "{out}");
+    not_there(&k.calendar, "get_item", json!({"id": id})).await;
 
     // The same name and UID, now an event.
     put(as_event).await;
     let now = current(&k, &id).await;
     assert_eq!(now["kind"], "event");
     for etag in [&held["etag"], &now["etag"]] {
-        for (tool, args, error) in [
-            (
-                "get_item",
-                json!({"id": id, "raw": true}),
-                "calendar_not_enabled",
-            ),
-            (
-                "delete_item",
-                json!({"id": id, "etag": etag}),
-                "calendar_not_enabled",
-            ),
+        for (tool, args) in [
+            ("get_item", json!({"id": id, "raw": true})),
+            ("delete_item", json!({"id": id, "etag": etag})),
             (
                 "update_task",
                 json!({"id": id, "etag": etag, "status": "completed"}),
-                "invalid_argument",
             ),
         ] {
-            let out = refused(&k.tasks, tool, args).await;
-            assert_eq!(out["error"], error, "{tool}: {out}");
+            let out = not_there(&k.tasks, tool, args).await;
             assert_silent(&out, "Flip as event");
         }
     }
@@ -834,21 +810,15 @@ async fn an_item_that_changes_kind_changes_sides() {
          END:VTODO\r\n",
     ))
     .await;
-    for (tool, args, error) in [
-        ("get_item", json!({"id": id}), "tasks_not_enabled"),
-        (
-            "delete_item",
-            json!({"id": id, "etag": seen["etag"]}),
-            "tasks_not_enabled",
-        ),
+    for (tool, args) in [
+        ("get_item", json!({"id": id})),
+        ("delete_item", json!({"id": id, "etag": seen["etag"]})),
         (
             "update_event",
             json!({"id": id, "etag": seen["etag"], "summary": "Hijacked"}),
-            "invalid_argument",
         ),
     ] {
-        let out = refused(&k.calendar, tool, args).await;
-        assert_eq!(out["error"], error, "{tool}: {out}");
+        let out = not_there(&k.calendar, tool, args).await;
         assert_silent(&out, "Flip back");
     }
     assert_eq!(current(&k, &id).await["summary"], "Flip back");

@@ -1,7 +1,6 @@
 //! Write tools: create, update and delete events and tasks.
 
 use serde_json::Value;
-use sha2::Digest;
 
 use super::{Caller, Ctx, Hints, Scope, Stored, ToolSpec, parse};
 use crate::caldav::{Comp, Precondition, RawCollection, RawItem};
@@ -120,9 +119,6 @@ struct CreateEventArgs {
     recurrence_rule: Option<String>,
     /// Reminders as minutes before the start, e.g. [15].
     alarms: Option<Vec<u32>>,
-    /// Any string unique to this request; repeating a create with the same
-    /// key returns the item created the first time.
-    idempotency_key: Option<String>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -142,8 +138,6 @@ struct CreateTaskArgs {
     /// 1 (highest) to 9 (lowest).
     priority: Option<u8>,
     description: Option<String>,
-    /// Same as for create_event.
-    idempotency_key: Option<String>,
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -186,7 +180,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Create an event",
             "Create a calendar event. Times are stored in a named time zone, so a \
                 recurring event keeps its local time across daylight-saving changes. A new \
-                event has no attendees.",
+                event has no attendees. Every call creates one: after an error, look with \
+                list_events before calling again.",
             Scope::Calendar(Level::Write),
             CREATE,
         )
@@ -195,7 +190,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "create_task",
             "Create a task",
             "Create a task (to-do). Use it for reminders to do something; a task has \
-                no alarm.",
+                no alarm. Every call creates one: after an error, look with list_tasks before \
+                calling again.",
             Scope::Tasks(Level::Write),
             CREATE,
         )
@@ -284,79 +280,42 @@ async fn target(
     Ok(c.clone())
 }
 
-/// The secret the names of created items are keyed with, from the
-/// Stalwart app password: stable across restarts, new when the password is
-/// rotated. Never logged.
-pub(crate) fn item_name_key(app_password: &str) -> [u8; 32] {
-    sha2::Sha256::digest(format!("stalwart-mcp item resource name v1\n{app_password}").as_bytes())
-        .into()
+/// The resource name of a new item: 128 random bits. The name is the
+/// item's id, so it says nothing about the item.
+fn resource_name() -> String {
+    format!("{}.ics", crate::keys::hex(&rand::random::<[u8; 16]>()))
 }
 
-/// The resource name of a new item: stable for retries of the same
-/// request, and keyed with a secret of the server. The name is the item's
-/// id, and an id answers differently when it exists (`get_item` by a key
-/// without the level for it: the missing level, otherwise `not_found`), so
-/// a name anyone could work out from a request would let such a key
-/// confirm a guessed event or task.
-fn resource_name(secret: &[u8; 32], request: &str) -> String {
-    let mac = crate::keys::hmac_sha256(secret, request.as_bytes());
-    format!("{}.ics", crate::keys::hex(&mac[..16]))
-}
-
+/// Stores a new item under a name of its own and returns it as get_item
+/// does. A create is not retry-safe: a second call makes a second item.
 async fn store_new(
     ctx: &Ctx,
     caller: Caller<'_>,
     collection: &RawCollection,
-    name: &str,
     ics: &str,
     tz: chrono_tz::Tz,
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
-    let href = format!("{}{name}", collection.href);
+    let href = format!("{}{}", collection.href, resource_name());
     let id = ids::encode(dav.home(), &href)?;
-    let existing = match dav.put(&href, ics, Precondition::IfNoneMatch).await {
-        Ok(_) => false,
-        Err(ToolError::Conflict) => true,
-        Err(e) => return Err(e),
-    };
-    tracing::info!(item = %id, existing, "created");
+    // Never over an item that is there: a name taken (one chance in 2^128)
+    // is an error, not an overwrite.
+    dav.put(&href, ics, Precondition::IfNoneMatch)
+        .await
+        .map_err(|e| match e {
+            ToolError::Conflict => ToolError::Upstream,
+            other => other,
+        })?;
+    tracing::info!(item = %id, "created");
     let mut out = super::item::item_json(ctx, caller, &id, false, tz).await?;
     out["collection_name"] = serde_json::json!(collection.name);
-    out["existing"] = serde_json::json!(existing);
     Ok(out)
 }
 
-/// What identifies a create for retries: the explicit key, or the whole
-/// request (keys sorted, nulls dropped), scoped by kind and collection.
-fn create_key(kind: Comp, collection_href: &str, explicit: Option<&str>, args: &Value) -> String {
-    let kind = kind.name();
-    if let Some(key) = explicit {
-        return format!("{kind}\n{collection_href}\nkey\n{key}");
-    }
-    let canonical: std::collections::BTreeMap<&String, &Value> = match args {
-        Value::Object(map) => map
-            .iter()
-            .filter(|(k, v)| !v.is_null() && k.as_str() != "collection_id")
-            .collect(),
-        _ => Default::default(),
-    };
-    format!(
-        "{kind}\n{collection_href}\nrequest\n{}",
-        serde_json::to_string(&canonical).unwrap_or_default()
-    )
-}
-
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
-    let raw = args.clone();
     let a: CreateEventArgs = parse(args)?;
     let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Event).await?;
     let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let key = create_key(
-        Comp::Event,
-        &collection.href,
-        a.idempotency_key.as_deref(),
-        &raw,
-    );
     let input = EventInput {
         summary: Some(a.summary),
         start: Some(a.start),
@@ -370,21 +329,13 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
         clear: Vec::new(),
     };
     let ics = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    let name = resource_name(&ctx.item_name_key, &key);
-    store_new(ctx, caller, &collection, &name, &ics, tz).await
+    store_new(ctx, caller, &collection, &ics, tz).await
 }
 
 pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
-    let raw = args.clone();
     let a: CreateTaskArgs = parse(args)?;
     let collection = target(ctx, caller, a.collection_id.as_deref(), Comp::Task).await?;
     let tz = crate::time::parse_tz(a.time_zone.as_deref(), ctx.cfg.default_timezone)?;
-    let key = create_key(
-        Comp::Task,
-        &collection.href,
-        a.idempotency_key.as_deref(),
-        &raw,
-    );
     let input = TaskInput {
         summary: Some(a.summary),
         due: a.due,
@@ -397,28 +348,16 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         clear: Vec::new(),
     };
     let ics = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    let name = resource_name(&ctx.item_name_key, &key);
-    store_new(ctx, caller, &collection, &name, &ics, tz).await
-}
-
-/// Refuses a change that names no etag: before anything is read.
-fn required_etag(etag: &str) -> Result<(), ToolError> {
-    if etag.trim().is_empty() {
-        return Err(ToolError::invalid(
-            "etag is required: pass the etag from your read",
-        ));
-    }
-    Ok(())
+    store_new(ctx, caller, &collection, &ics, tz).await
 }
 
 /// The stored item `id`, for a change based on `etag` by a tool for items
-/// of `kind` (either kind when none): read, and checked in this order.
+/// of `kind` (either kind when none).
 ///
-/// The key's level for the item comes before the etag is compared and
-/// before any other refusal: a key without the level is told the level it
-/// lacks, which says that the id exists and of which kind it is, and
-/// nothing else (not whether its etag was right, nor that the item has
-/// attendees or recurs).
+/// The key's level for what is stored comes first, before the etag is
+/// compared and before any other refusal: an item of a side the key has
+/// no level for is `not_found` (`Stored::check`), whatever its etag, its
+/// kind or its attendees.
 async fn load_for_change(
     ctx: &Ctx,
     caller: Caller<'_>,
@@ -426,15 +365,20 @@ async fn load_for_change(
     id: &str,
     etag: &str,
 ) -> Result<RawItem, ToolError> {
+    if etag.trim().is_empty() {
+        return Err(ToolError::invalid(
+            "etag is required: pass the etag from your read",
+        ));
+    }
     let dav = ctx.dav().await?;
     let href = ids::decode(dav.home(), id)?;
     // A collection: changing it would change a whole calendar.
     if href.ends_with('/') {
         return Err(ToolError::InvalidId);
     }
-    required_etag(etag)?;
     let current = dav.get(&href).await?;
     let stored = Stored::of(&current.ical);
+    stored.check(caller, Level::Write)?;
     if let Some(kind) = kind
         && !stored.holds(kind)
         && stored.holds(kind.other())
@@ -444,7 +388,6 @@ async fn load_for_change(
             Comp::Task => "this id is an event; use update_event",
         }));
     }
-    stored.check(caller, Level::Write)?;
     if current.etag.trim().is_empty() {
         return Err(ToolError::refused(
             "no_etag",
@@ -528,8 +471,6 @@ pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 
 pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
-    // delete_item asks for the etag before it asks Stalwart for anything.
-    required_etag(&a.etag)?;
     let current = load_for_change(ctx, caller, None, &a.id, &a.etag).await?;
     let cal = ical::parse(&current.ical).ok_or(ToolError::Upstream)?;
     if cal.components.iter().any(ical::has_attendees) {
@@ -598,37 +539,11 @@ mod tests {
     }
 
     #[test]
-    fn item_name_key_is_derived_from_the_password_and_differs_from_it() {
-        let key = item_name_key("s3cret-value");
-        assert_eq!(key, item_name_key("s3cret-value"), "stable across restarts");
-        assert_ne!(key, item_name_key("another-value"), "changes on rotation");
-        assert_ne!(key[..], sha2::Sha256::digest(b"s3cret-value")[..]);
-    }
-
-    /// The name is the same for the same request and cannot be worked out
-    /// without the secret.
-    #[test]
-    fn resource_names_are_keyed() {
-        let secret = item_name_key("s3cret-value");
-        let request = create_key(
-            Comp::Event,
-            "/dav/cal/alice%40example.com/default/",
-            None,
-            &serde_json::json!({"summary": "Dentist", "start": "2027-05-05T09:00"}),
-        );
-        let name = resource_name(&secret, &request);
-        assert_eq!(name, resource_name(&secret, &request), "a retry finds it");
-        assert_ne!(
-            name,
-            resource_name(&item_name_key("another-value"), &request)
-        );
-        let unkeyed = crate::keys::hex(&sha2::Sha256::digest(request.as_bytes())[..16]);
-        assert_ne!(name, format!("{unkeyed}.ics"));
-        assert_eq!(name.len(), 32 + ".ics".len());
-        assert!(
-            name.trim_end_matches(".ics")
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-        );
+    fn resource_names_are_random() {
+        let name = resource_name();
+        assert_ne!(name, resource_name());
+        let hex = name.strip_suffix(".ics").expect("an .ics name");
+        assert_eq!(hex.len(), 32, "128 bits");
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }
