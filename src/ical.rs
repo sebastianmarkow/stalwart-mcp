@@ -111,18 +111,8 @@ pub struct Occurrence<'a> {
     pub recurrence_id: Option<String>,
 }
 
-/// Occurrences of the events in `ical` that overlap `[from, to)`. Floating
-/// and all-day times are read in `tz`.
-pub fn event_occurrences<'a>(
-    ical: &'a ICalendar,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    tz: chrono_tz::Tz,
-) -> (Vec<Occurrence<'a>>, bool) {
-    event_occurrences_capped(ical, from, to, tz, MAX_OCCURRENCES)
-}
-
-/// As `event_occurrences` with an explicit cap on generated occurrences.
+/// Occurrences of the events in `ical` that overlap `[from, to)`, with a
+/// cap on generated occurrences. Floating and all-day times are read in `tz`.
 /// The flag is true when the cap may have cut occurrences in the range.
 pub fn event_occurrences_capped<'a>(
     ical: &'a ICalendar,
@@ -408,6 +398,15 @@ pub fn parse(ical: &str) -> Option<ICalendar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event_occurrences<'a>(
+        ical: &'a ICalendar,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        tz: chrono_tz::Tz,
+    ) -> (Vec<Occurrence<'a>>, bool) {
+        event_occurrences_capped(ical, from, to, tz, MAX_OCCURRENCES)
+    }
 
     #[test]
     fn text_drops_invisible_characters() {

@@ -691,8 +691,6 @@ fn stored_when(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Whe
     }
 }
 
-/// The zone of a stored date-time property, if it names an IANA zone or is
-/// UTC.
 /// The zone of a stored date-time property: UTC, an IANA name, or a name the
 /// calendar's own definitions resolve (e.g. Windows names).
 fn stored_zone(
@@ -742,8 +740,6 @@ fn span(start: When, end: When) -> Option<TimeDelta> {
     }
 }
 
-/// True when every alarm of `comp` is a relative DISPLAY or AUDIO alarm,
-/// i.e. one the `alarms: [minutes]` input can express.
 /// True when every alarm of the main component is a relative DISPLAY or
 /// AUDIO alarm, i.e. one the `alarms: [minutes]` input can express.
 fn alarms_replaceable(cal: &ICalendar, master_idx: usize) -> bool {

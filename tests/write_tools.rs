@@ -818,7 +818,7 @@ async fn protocol_2026_07_28_lists_and_calls() {
     assert_eq!(support::server::tool_names(&reader).await.len(), 4);
 }
 
-// ---- final-review fixes ------------------------------------------------------
+// ---- guards on what is stored -----------------------------------------------
 
 #[tokio::test]
 async fn delete_too_large_to_return_is_refused_before_deleting() {
@@ -949,7 +949,7 @@ async fn empty_etag_is_invalid_argument() {
     }
 }
 
-// ---- security review fixes -------------------------------------------------
+// ---- stand-in upstream -----------------------------------------------------
 
 /// A stand-in for Stalwart: answers every request with `respond` and counts hits.
 async fn stub(

@@ -69,7 +69,8 @@ enum Kind {
 const XML: &str = "application/xml; charset=utf-8";
 const ICALENDAR: &str = "text/calendar; charset=utf-8";
 
-pub use crate::upstream::{AUTH_FAILURE_PAUSE, AuthLatch};
+// Named here by callers that build a client with a latch of their own.
+pub use crate::upstream::AuthLatch;
 
 pub struct CalDav {
     http: reqwest::Client,
@@ -242,9 +243,8 @@ impl CalDav {
             Comp::Event => "VEVENT",
             Comp::Task => "VTODO",
         };
-        let time_range = filter;
         let body = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{time_range}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
+            r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="{name}">{filter}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
         );
         let (status, text, _) = self
             .send(

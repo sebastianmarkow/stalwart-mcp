@@ -463,7 +463,7 @@ async fn unknown_tool_names_are_not_logged() {
     assert!(logs.contains("tool=\"unknown\""), "logged as unknown");
 }
 
-/// 3b d: a deletion whose outcome is unknown (no answer, a timeout) stays
+/// A deletion whose outcome is unknown (no answer, a timeout) stays
 /// counted: Stalwart may have carried it out.
 #[tokio::test]
 async fn delete_without_an_answer_stays_counted() {
@@ -478,7 +478,7 @@ async fn delete_without_an_answer_stays_counted() {
     assert!(!state.lock().unwrap().destroyed);
 }
 
-/// 3b d: an error that says nothing happened gives the deletion back.
+/// An error that says nothing happened gives the deletion back.
 #[tokio::test]
 async fn delete_that_changed_nothing_is_given_back() {
     let (state, c, _server) = connect("limits = { deletes_per_day = 1 }").await;

@@ -15,10 +15,11 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use crate::caldav::{AuthLatch, CalDav, Comp};
+use crate::caldav::{CalDav, Comp};
 use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::jmap::Jmap;
+use crate::upstream::AuthLatch;
 
 /// Shared state of all tool calls: configuration and the CalDAV and JMAP
 /// clients, each connected on first use and retried after a failed
@@ -638,7 +639,7 @@ mod tests {
         ]
     }
 
-    /// 3b d: which errors give a deletion back.
+    /// Which errors give a deletion back.
     #[test]
     fn only_errors_that_changed_nothing_give_a_count_back() {
         for nothing in [

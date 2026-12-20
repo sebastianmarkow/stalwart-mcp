@@ -7,10 +7,9 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use crate::caldav::AuthLatch;
 use crate::config::{Secret, StalwartConfig};
 use crate::error::ToolError;
-use crate::upstream::read_capped;
+use crate::upstream::{AuthLatch, read_capped};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -98,13 +97,8 @@ pub type MailboxRoles = Arc<Vec<(String, Option<String>)>>;
 const ROLES_KEPT: Duration = Duration::from_secs(60);
 
 impl Jmap {
-    /// Reads the session of the configured account.
-    pub async fn connect(cfg: &StalwartConfig) -> Result<Jmap, ToolError> {
-        Jmap::connect_with(cfg, Arc::new(AuthLatch::default())).await
-    }
-
-    /// As `connect`, sharing `latch` with the caller: while it is tripped
-    /// no request is sent.
+    /// Reads the session of the configured account. The latch is shared
+    /// with the caller: while it is tripped no request is sent.
     pub async fn connect_with(
         cfg: &StalwartConfig,
         latch: Arc<AuthLatch>,
@@ -604,7 +598,7 @@ mod tests {
             boxes.to_string(),
         )
         .await;
-        let jmap = Jmap::connect(&cfg).await.unwrap();
+        let jmap = Jmap::connect_with(&cfg, Arc::default()).await.unwrap();
         for _ in 0..3 {
             let roles = jmap.mailbox_roles().await.unwrap();
             assert_eq!(
@@ -629,7 +623,7 @@ mod tests {
         let mut huge = session("/jmap/");
         huge["padding"] = json!("x".repeat(crate::upstream::MAX_RESPONSE_BYTES));
         let (cfg, _hits) = stand_in_with(StatusCode::OK, huge.to_string(), String::new()).await;
-        let r = Jmap::connect(&cfg).await;
+        let r = Jmap::connect_with(&cfg, Arc::default()).await;
         assert_eq!(r.err(), Some(ToolError::UpstreamTooLarge));
     }
 
@@ -654,7 +648,7 @@ mod tests {
             url: url::Url::parse(&format!("http://{addr}")).unwrap(),
             ..other
         };
-        let r = Jmap::connect(&cfg).await;
+        let r = Jmap::connect_with(&cfg, Arc::default()).await;
         assert_eq!(r.err(), Some(ToolError::Upstream));
         assert_eq!(other_hits.load(Ordering::SeqCst), 0, "no request followed");
     }
@@ -662,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn server_error_is_upstream() {
         let (cfg, _hits) = stand_in(StatusCode::INTERNAL_SERVER_ERROR).await;
-        let r = Jmap::connect(&cfg).await;
+        let r = Jmap::connect_with(&cfg, Arc::default()).await;
         assert_eq!(r.err(), Some(ToolError::Upstream));
     }
 }

@@ -254,7 +254,7 @@ async fn key_without_mail_does_not_list_mail_tools() {
 
 #[tokio::test]
 async fn key_without_mail_is_forbidden() {
-    // Review Focus 1: refused by name, and nothing reaches Stalwart.
+    // Refused by name, and nothing reaches Stalwart.
     use std::sync::atomic::Ordering;
     let (url, hits) = stand_in(200).await;
     let server = spawn(&url, "alice@example.com", "x", "").await;
@@ -575,7 +575,6 @@ async fn filter_has_attachment() {
 
 #[tokio::test]
 async fn html_only_preview_has_no_tags() {
-    // Review Focus 3, preview part.
     let (_s, c) = connect().await;
     let e = entry(&c, "html-only").await;
     let preview = e["preview"].as_str().unwrap();
@@ -791,7 +790,6 @@ async fn alternative_message_is_read_from_its_html_side() {
 
 #[tokio::test]
 async fn html_only_message_is_text() {
-    // Review Focus 3.
     let (_s, c) = connect().await;
     let out = email(&c, "html-only").await;
     assert_eq!(out["body_source"], "html");
@@ -837,7 +835,6 @@ async fn attachment_is_metadata_only() {
 
 #[tokio::test]
 async fn huge_body_is_cut() {
-    // Review Focus 4.
     let (_, mail) = stalwart().await;
     let (_s, c) = connect().await;
     let id = &mail.emails["huge"].id;
@@ -1000,7 +997,6 @@ async fn email_id_is_not_a_thread_id() {
 
 #[tokio::test]
 async fn logs_hold_no_mail_content() {
-    // Review Focus 5.
     let (st, mail) = stalwart().await;
     let (server, c) = connect().await;
     let inbox = st.mailbox_id("inbox").await;

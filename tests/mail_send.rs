@@ -706,7 +706,7 @@ async fn send_key_deletes_a_draft_and_nothing_else() {
 
 // ---- logs -------------------------------------------------------------------
 
-/// Review Focus 5: no address, subject or body of a draft or a sent mail,
+/// No address, subject or body of a draft or a sent mail,
 /// no argument and no key reaches the log, whether the call succeeds or not.
 #[tokio::test]
 async fn logs_hold_no_mail_content() {
