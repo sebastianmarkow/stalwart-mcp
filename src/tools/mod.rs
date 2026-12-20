@@ -446,12 +446,18 @@ pub(crate) const CALENDAR_CONTENT_WARNING: &str =
 /// 150,000 characters per tool result.
 pub const RESULT_BUDGET_CHARS: usize = 100_000;
 
+/// The same budget where the bytes of a result are counted instead (`fit`,
+/// the raw text of an item). A character takes at least one byte, so
+/// counting bytes is the stricter of the two.
+pub const RESULT_BUDGET_BYTES: usize = RESULT_BUDGET_CHARS;
+
 /// Kept free of the budget for the fields around a list (the content
 /// warning, counts, flags), so the whole result stays within the budget.
-pub(crate) const LIST_RESERVE_CHARS: usize = 2_000;
+pub(crate) const LIST_RESERVE_BYTES: usize = 2_000;
 
 /// Keeps items in order while both the count and the serialised size of the
-/// list stay within bounds. The flag says whether anything was left out.
+/// list, in bytes, stay within bounds. The flag says whether anything was
+/// left out.
 pub(crate) fn fit(items: Vec<Value>, limit: usize) -> (Vec<Value>, bool) {
     let total = items.len();
     // The brackets; each item counts with its comma.
@@ -459,7 +465,7 @@ pub(crate) fn fit(items: Vec<Value>, limit: usize) -> (Vec<Value>, bool) {
     let mut kept = Vec::new();
     for item in items {
         let len = item.to_string().len() + 1;
-        if kept.len() == limit || size + len > RESULT_BUDGET_CHARS - LIST_RESERVE_CHARS {
+        if kept.len() == limit || size + len > RESULT_BUDGET_BYTES - LIST_RESERVE_BYTES {
             break;
         }
         size += len;
@@ -1089,7 +1095,7 @@ mod tests {
             .collect();
         let (kept, truncated) = fit(items, 500);
         let size: usize = kept.iter().map(|v| v.to_string().len()).sum();
-        assert!(size <= RESULT_BUDGET_CHARS, "{size}");
+        assert!(size <= RESULT_BUDGET_BYTES, "{size}");
         assert!(kept.len() < 300 && !kept.is_empty());
         assert!(truncated);
     }
@@ -1102,10 +1108,10 @@ mod tests {
         let (kept, _) = fit(items, 500);
         let list = Value::Array(kept).to_string().len();
         assert!(
-            list + LIST_RESERVE_CHARS <= RESULT_BUDGET_CHARS,
+            list + LIST_RESERVE_BYTES <= RESULT_BUDGET_BYTES,
             "{list} leaves no room for the fields around the list"
         );
-        assert!(list > RESULT_BUDGET_CHARS - LIST_RESERVE_CHARS - 2000);
+        assert!(list > RESULT_BUDGET_BYTES - LIST_RESERVE_BYTES - 2000);
     }
 
     #[test]

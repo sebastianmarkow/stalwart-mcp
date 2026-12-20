@@ -1,5 +1,18 @@
 //! Mail as the tools return it: search entries, messages and threads, each
 //! cut to fit the result budget.
+//!
+//! The budgets, in characters of the written JSON (a quote, a line break or
+//! a control character takes more than one) unless they say bytes:
+//!
+//! | What | Bound |
+//! |---|---|
+//! | a list of entries (`fit`) | `RESULT_BUDGET_BYTES` less `LIST_RESERVE_BYTES`: 98,000 bytes |
+//! | one message of get_email | `RESULT_BUDGET_CHARS` less `BUDGET_RESERVE`: 99,000 |
+//! | its headers | 30 % of the message's budget; over that, the next of `LEVELS` |
+//! | its body | what the headers leave, less 100 for the body's own fields |
+//! | a body always shown whole | `ALWAYS_SHOWN_BODY_CHARS`: (99,000 x 70 % - 100) / 2 = 34,600 |
+//! | one message of a thread | `THREAD_MESSAGE_CHARS`, its body `THREAD_BODY_CHARS` |
+//! | one search entry | `SEARCH_ENTRY_CHARS`; over that, its short form |
 
 use serde_json::{Value, json};
 

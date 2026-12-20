@@ -574,7 +574,7 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
     }
     // The deleted text is the only undo; refuse before deleting if it could
     // not be returned.
-    if current.ical.len() > super::RESULT_BUDGET_CHARS {
+    if current.ical.len() > super::RESULT_BUDGET_BYTES {
         return Err(ToolError::refused(
             "too_large_to_return",
             "this item is too large to return its text as an undo; delete it in a calendar app",

@@ -42,11 +42,8 @@ const ITEM_DESCRIPTION_CHARS: usize = 20_000;
 /// The stored iCalendar text, or a warning when it would not fit in a tool
 /// result (large inline attachments).
 pub(crate) fn raw_field(text: String) -> (Option<String>, Option<String>) {
-    if text.len() > super::RESULT_BUDGET_CHARS {
-        let warning = format!(
-            "raw iCalendar is {} characters, too large to return",
-            text.len()
-        );
+    if text.len() > super::RESULT_BUDGET_BYTES {
+        let warning = format!("raw iCalendar is {} bytes, too large to return", text.len());
         (None, Some(warning))
     } else {
         (Some(text), None)
@@ -233,7 +230,7 @@ mod tests {
 
     #[test]
     fn oversized_raw_is_withheld_with_a_warning() {
-        let (raw, warning) = raw_field("x".repeat(super::super::RESULT_BUDGET_CHARS + 1));
+        let (raw, warning) = raw_field("x".repeat(super::super::RESULT_BUDGET_BYTES + 1));
         assert!(raw.is_none());
         assert!(warning.is_some_and(|w| w.contains("too large")));
         let (raw, warning) = raw_field("BEGIN:VCALENDAR".into());
