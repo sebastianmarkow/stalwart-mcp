@@ -18,6 +18,7 @@ use crate::config::{Config, KeyConfig};
 use crate::error::ToolError;
 use crate::tools::mail_confirm::{self, Answer, Question, Round};
 use crate::tools::{self, Caller, Ctx, Reply};
+use crate::usage;
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -49,8 +50,17 @@ fn key(context: &RequestContext<RoleServer>) -> Option<&KeyConfig> {
 
 pub fn result(r: Result<Value, ToolError>) -> CallToolResponse {
     match r {
-        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]).into(),
-        Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_json().to_string())]).into(),
+        Ok(v) => text_result(v.to_string(), false),
+        Err(e) => text_result(e.to_json().to_string(), true),
+    }
+}
+
+fn text_result(text: String, is_error: bool) -> CallToolResponse {
+    let content = vec![ContentBlock::text(text)];
+    if is_error {
+        CallToolResult::error(content).into()
+    } else {
+        CallToolResult::success(content).into()
     }
 }
 
@@ -91,7 +101,7 @@ fn round(request: &CallToolRequestParams, context: &RequestContext<RoleServer>) 
 /// The `input_required` result that asks the person to confirm a send:
 /// one form with the message and one optional boolean, and the state the
 /// client hands back with the answer.
-fn ask(question: Question) -> CallToolResponse {
+fn ask(question: &Question) -> CallToolResponse {
     // Optional and without a default: Claude treats a required boolean
     // differently from place to place, and only a tick is a yes.
     let tick = BooleanSchema::new().title(mail_confirm::FIELD_TITLE);
@@ -107,14 +117,14 @@ fn ask(question: Question) -> CallToolResponse {
     };
     let request = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
         meta: None,
-        message: question.message,
+        message: question.message.clone(),
         requested_schema,
     });
     let requests = [(
         mail_confirm::REQUEST.to_string(),
         InputRequest::Elicitation(request),
     )];
-    InputRequiredResult::new(Some(requests.into()), Some(question.state)).into()
+    InputRequiredResult::new(Some(requests.into()), Some(question.state.clone())).into()
 }
 
 impl ServerHandler for McpHandler {
@@ -166,8 +176,12 @@ impl ServerHandler for McpHandler {
         let tool = spec.map_or("unknown", |t| t.name);
         let budget = spec.and_then(|t| t.budget);
         let round = round(&request, &context);
+        let (can_ask, answered) = (round.can_ask, round.answer.is_some());
+        let arguments = request.arguments.unwrap_or_default();
+        let params = usage::params(spec, &arguments);
+        let started = std::time::Instant::now();
         let run = async {
-            let args = Value::Object(request.arguments.unwrap_or_default());
+            let args = Value::Object(arguments);
             let run = tools::call(&self.ctx, caller, &request.name, args, round);
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
@@ -182,12 +196,42 @@ impl ServerHandler for McpHandler {
             (None, Some(budget)) => self.ctx.counted(budget, name, run).await,
             (None, None) => run.await,
         };
-        tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");
-        Ok(match out {
-            Ok(Reply::Done(value)) => result(Ok(value)),
-            Ok(Reply::Ask(question)) => ask(question),
-            Err(e) => result(Err(e)),
-        })
+        // What goes out, as text, so the line can say how large it was.
+        let (response, bytes, truncated, items) = match &out {
+            Ok(Reply::Done(value)) => {
+                let (truncated, items) = usage::shape(value);
+                let text = value.to_string();
+                (
+                    text_result(text.clone(), false),
+                    text.len(),
+                    truncated,
+                    items,
+                )
+            }
+            Ok(Reply::Ask(question)) => {
+                let size = question.message.len() + question.state.len();
+                (ask(question), size, false, None)
+            }
+            Err(e) => {
+                let text = e.to_json().to_string();
+                (text_result(text.clone(), true), text.len(), false, None)
+            }
+        };
+        let (outcome, reason) = usage::outcome(&out);
+        tracing::info!(
+            client = name,
+            tool,
+            outcome,
+            reason,
+            duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            result_bytes = bytes,
+            truncated,
+            items,
+            params,
+            confirmation = usage::confirmation(tool, can_ask, answered, &out),
+            "tool call"
+        );
+        Ok(response)
     }
 }
 

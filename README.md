@@ -322,9 +322,25 @@ is what each key can do:
   stops calling it for 30 minutes; fix the password and restart. Each
   restart with a rejected password costs up to 3 failed logins again, so do
   not restart in a loop.
+- **Usage log:** every tool call writes one line, with no content of the
+  call: the key's name (`client`), `tool`, `outcome` (`ok`, or the error code,
+  and for a refusal its `reason`), `duration_ms`, `result_bytes`, `truncated`,
+  `items` (the entries of a list or search result, when it has one), `params`
+  (the names of the arguments given, sorted, never their values) and, for
+  `send_draft`, `confirmation` (`asked`, `confirmed`, `declined` or
+  `not_available`). Never logged: argument values, ids, addresses, subjects,
+  bodies, summaries, keys, passwords or confirmation states. The server keeps
+  no conversation, so calls can be put in order only per key and by time.
+  Example, as text:
+
+  ```
+  INFO stalwart_mcp::mcp: tool call client="claude-ai" tool="search_emails" outcome="ok" duration_ms=212 result_bytes=18304 truncated=false items=25 params="from,text"
+  ```
+
 - **Log format:** the log goes to standard output as text. Set
-  `log_format = "json"` for one JSON object per line, with the fields of each
-  event as keys (`jq 'select(.message == "tool call")'`).
+  `log_format = "json"` for one JSON object per line, for every line, with the
+  fields of each event as keys:
+  `jq 'select(.message == "tool call") | {client, tool, outcome, duration_ms}'`.
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.

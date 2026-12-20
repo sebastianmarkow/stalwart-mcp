@@ -4,7 +4,9 @@
 listen = "127.0.0.1:8080"
 
 # How the log is written: "text" (default), or "json" for one JSON object
-# per line (for jq and log shippers). Applies to every line.
+# per line (for jq and log shippers). Applies to every line, among them the
+# usage line of each tool call: client, tool, outcome, duration_ms,
+# result_bytes, truncated, items, params (names only), confirmation.
 # log_format = "json"
 
 # Time zone for tool inputs that name none.
