@@ -26,6 +26,65 @@ fn ics(uid: &str, summary: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn put_with_stale_etag_conflicts() {
+    let s = shared().await;
+    let d = dav(s).await;
+    let href = format!("{}default/put-stale.ics", d.home());
+    let etag = d
+        .put(&href, &ics("put-stale", "a"), Precondition::IfNoneMatch)
+        .await
+        .unwrap();
+    let newer = d
+        .put(
+            &href,
+            &ics("put-stale", "b"),
+            Precondition::IfMatch(etag.clone()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(newer, etag);
+    let stale = d
+        .put(&href, &ics("put-stale", "c"), Precondition::IfMatch(etag))
+        .await;
+    assert_eq!(stale, Err(ToolError::Conflict));
+    assert!(
+        d.get(&href).await.unwrap().ical.contains("SUMMARY:b"),
+        "stale write did not land"
+    );
+}
+
+#[tokio::test]
+async fn delete_with_stale_etag_conflicts() {
+    let s = shared().await;
+    let d = dav(s).await;
+    let href = format!("{}default/del-stale.ics", d.home());
+    d.put(&href, &ics("del-stale", "a"), Precondition::IfNoneMatch)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.delete(&href, "\"not-the-etag\"").await,
+        Err(ToolError::Conflict)
+    );
+    assert!(d.get(&href).await.is_ok(), "still there");
+}
+
+/// The client's own path check, below the id layer: a path the URL parser
+/// would rewrite (dot segments, also percent-encoded) is never sent.
+#[tokio::test]
+async fn client_refuses_paths_the_url_parser_would_rewrite() {
+    let s = shared().await;
+    let d = dav(s).await;
+    for rel in [
+        "default/../default/x.ics",
+        "default/%2e%2e/default/x.ics",
+        "default/./x.ics",
+    ] {
+        let r = d.get(&format!("{}{rel}", d.home())).await;
+        assert_eq!(r.err(), Some(ToolError::InvalidId), "{rel}");
+    }
+}
+
 // ---- tools ----------------------------------------------------------------
 
 static COLLECTIONS: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -891,4 +950,12 @@ async fn a_refused_write_gives_its_place_back() {
     let (err, out) = call(&c, "create_task", task("Budget used up", &chores)).await;
     assert!(err);
     assert_eq!(out["reason"], "write_limit_reached", "{out}");
+}
+
+#[tokio::test]
+async fn deleting_a_collection_is_refused_locally() {
+    let s = stalwart().await;
+    let d = dav(s).await;
+    let r = d.delete(&format!("{}work/", d.home()), "\"x\"").await;
+    assert_eq!(r, Err(ToolError::InvalidId));
 }
