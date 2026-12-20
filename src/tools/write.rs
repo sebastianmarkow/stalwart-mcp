@@ -163,6 +163,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
+            budget: Some(super::Budget::Delete),
         },
         ToolSpec {
             name: "update_event",
@@ -181,6 +182,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
+            budget: Some(super::Budget::Write),
         },
         ToolSpec {
             name: "update_task",
@@ -194,6 +196,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CHANGE,
+            budget: Some(super::Budget::Write),
         },
         ToolSpec {
             name: "create_event",
@@ -208,6 +211,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CREATE,
+            budget: Some(super::Budget::Write),
         },
         ToolSpec {
             name: "create_task",
@@ -220,6 +224,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: crate::config::MailAccess::None,
             send_key: false,
             hints: CREATE,
+            budget: Some(super::Budget::Write),
         },
     ]
 }

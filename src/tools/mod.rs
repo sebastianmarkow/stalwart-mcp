@@ -206,6 +206,9 @@ pub struct ToolSpec {
     /// limited to drafts then).
     pub send_key: bool,
     pub hints: Hints,
+    /// The daily count of the key a call takes from, if any
+    /// (`Ctx::counted`).
+    pub budget: Option<Budget>,
 }
 
 /// MCP tool annotations: what a call does to the user's data.
@@ -484,6 +487,7 @@ mod tests {
             mail: MailAccess::None,
             send_key: false,
             hints: Hints::READ,
+            budget: None,
         }
     }
 
@@ -520,6 +524,21 @@ mod tests {
     /// on both sides.
     fn see(specs: Vec<ToolSpec>, access: Level, mail: MailAccess) -> Vec<&'static str> {
         names(visible(specs, access, access, mail))
+    }
+
+    /// Every tool that changes data declares the daily count it takes
+    /// from; `send_draft` alone has a cap of its own instead.
+    #[test]
+    fn every_tool_that_changes_data_declares_its_budget() {
+        for spec in specs() {
+            let expected = match spec.name {
+                "delete_item" | "delete_draft" => Some(Budget::Delete),
+                "send_draft" => None,
+                _ if spec.hints.read_only => None,
+                _ => Some(Budget::Write),
+            };
+            assert_eq!(spec.budget, expected, "{}", spec.name);
+        }
     }
 
     #[test]

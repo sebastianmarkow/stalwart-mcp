@@ -16,24 +16,7 @@ use serde_json::Value;
 use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
 use crate::http::Client;
-use crate::tools::{self, Budget, Ctx};
-
-/// Tools whose calls count toward `limits.deletes_per_day`. `update_email`
-/// counts its moves into the trash and into Junk itself, on top of the
-/// write: only it knows where a mailbox id leads.
-const DELETE_TOOLS: &[&str] = &["delete_item", "delete_draft"];
-
-/// Tools whose calls count toward `limits.writes_per_day`: every tool that
-/// changes data and is neither a delete tool nor `send_draft`, which has a
-/// cap of its own.
-const WRITE_TOOLS: &[&str] = &[
-    "create_event",
-    "update_event",
-    "create_task",
-    "update_task",
-    "create_draft",
-    "update_email",
-];
+use crate::tools::{self, Ctx};
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -126,13 +109,7 @@ impl ServerHandler for McpHandler {
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
-        let budget = if DELETE_TOOLS.contains(&tool) {
-            Some(Budget::Delete)
-        } else if WRITE_TOOLS.contains(&tool) {
-            Some(Budget::Write)
-        } else {
-            None
-        };
+        let budget = spec.and_then(|t| t.budget);
         let run = async {
             let args = Value::Object(request.arguments.unwrap_or_default());
             let caller = tools::Caller {
@@ -174,23 +151,4 @@ pub fn service(cfg: Arc<Config>) -> StreamableHttpService<McpHandler, LocalSessi
         Arc::new(LocalSessionManager::default()),
         config,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every tool that changes data is counted: as a deletion, as a write,
-    /// or by `send_draft`'s own cap. A new write tool has to be put on one
-    /// of the lists.
-    #[test]
-    fn every_tool_that_changes_data_has_a_daily_count() {
-        for spec in tools::specs() {
-            let counted = DELETE_TOOLS.contains(&spec.name)
-                || WRITE_TOOLS.contains(&spec.name)
-                || spec.name == "send_draft";
-            assert_eq!(counted, !spec.hints.read_only, "{}", spec.name);
-        }
-        assert!(!DELETE_TOOLS.iter().any(|t| WRITE_TOOLS.contains(t)));
-    }
 }

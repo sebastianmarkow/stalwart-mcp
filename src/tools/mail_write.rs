@@ -80,6 +80,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: MailAccess::Write,
             send_key: false,
             hints: CREATE_DRAFT,
+            budget: Some(Budget::Write),
         },
         ToolSpec {
             name: "delete_draft",
@@ -95,6 +96,7 @@ pub fn specs() -> Vec<ToolSpec> {
             mail: MailAccess::Write,
             send_key: true,
             hints: DELETE_DRAFT,
+            budget: Some(Budget::Delete),
         },
         ToolSpec {
             name: "update_email",
@@ -116,7 +118,10 @@ pub fn specs() -> Vec<ToolSpec> {
             scope: super::Scope::Mail,
             mail: MailAccess::Write,
             send_key: false,
+            // A move into the trash or into Junk takes a deletion as well
+            // (`update_email`).
             hints: UPDATE_EMAIL,
+            budget: Some(Budget::Write),
         },
     ]
 }

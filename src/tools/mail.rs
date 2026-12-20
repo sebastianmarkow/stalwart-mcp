@@ -90,6 +90,7 @@ fn spec(
         mail: MailAccess::Read,
         send_key: matches!(name, "search_emails" | "get_email"),
         hints: MAIL_READ,
+        budget: None,
     }
 }
 

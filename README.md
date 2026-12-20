@@ -273,7 +273,8 @@ is what each key can do:
   whose outcome is unknown (a timeout, an upstream error) stays counted.
 - **Writes are counted** per key and day (`limits.writes_per_day`):
   `create_event`, `update_event`, `create_task`, `update_task`,
-  `create_draft` and `update_email`. An update replaces what was stored and
+  `create_draft` and `update_email` (a move into Trash or Junk costs one
+  write and one delete). An update replaces what was stored and
   Stalwart keeps no copy, so the count bounds how much a key can overwrite
   in a day. A call that changed nothing (bad input, a stale etag, a
   refusal) is not counted; one whose outcome is unknown stays counted. The

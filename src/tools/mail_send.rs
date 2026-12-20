@@ -47,6 +47,8 @@ pub fn spec() -> ToolSpec {
         mail: MailAccess::Send,
         send_key: true,
         hints: SEND,
+        // Sends have a cap of their own (`mail.send_limit_per_day`).
+        budget: None,
     }
 }
 

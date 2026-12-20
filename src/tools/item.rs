@@ -36,6 +36,7 @@ pub fn spec() -> ToolSpec {
         mail: crate::config::MailAccess::None,
         send_key: false,
         hints: super::Hints::READ,
+        budget: None,
     }
 }
 
