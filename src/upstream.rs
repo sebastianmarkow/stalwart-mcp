@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::config::StalwartConfig;
 use crate::error::ToolError;
 
 /// How long the server stops calling Stalwart after it rejected the app
@@ -125,6 +126,21 @@ impl Drop for Pass<'_> {
     }
 }
 
+/// The HTTP client both clients call Stalwart with: 30 seconds per request,
+/// the redirects `redirects` allows, and https only when Stalwart's URL is
+/// https (plain http is for tests, `stalwart.allow_insecure_http`).
+pub(crate) fn http_client(
+    cfg: &StalwartConfig,
+    redirects: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, ToolError> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(redirects)
+        .https_only(cfg.url.scheme() == "https")
+        .build()
+        .map_err(|_| ToolError::Upstream)
+}
+
 /// Whether a response with this status shows that Stalwart took the
 /// password. Server errors and its "too many requests" answers do not.
 pub(crate) fn answers_login(status: reqwest::StatusCode) -> bool {
@@ -159,6 +175,40 @@ mod tests {
     fn failed_logins_per_day_stay_far_below_the_ban() {
         let probes_per_day = 24 * 3600 / AUTH_FAILURE_PAUSE.as_secs();
         assert_eq!(probes_per_day, 48);
+    }
+
+    /// A client for an https Stalwart sends nothing over plain http,
+    /// whatever URL it is given; one for an http Stalwart (tests,
+    /// `allow_insecure_http`) does.
+    #[tokio::test]
+    async fn a_client_for_https_sends_nothing_over_plain_http() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let cfg = |url: &str| StalwartConfig {
+            url: url::Url::parse(url).unwrap(),
+            username: "alice@example.com".into(),
+            password: crate::config::Secret::new("app-password".into()),
+        };
+        let none = reqwest::redirect::Policy::none;
+        let strict = http_client(&cfg("https://mail.example.com"), none()).unwrap();
+        assert!(strict.get(&plain).send().await.is_err());
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "nothing was sent");
+        let lax = http_client(&cfg(&plain), none()).unwrap();
+        assert!(lax.get(&plain).send().await.is_ok());
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

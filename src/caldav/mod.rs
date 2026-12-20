@@ -149,12 +149,7 @@ impl CalDav {
                 attempt.follow()
             }
         });
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(redirects)
-            .https_only(cfg.url.scheme() == "https")
-            .build()
-            .map_err(|_| ToolError::Upstream)?;
+        let http = crate::upstream::http_client(cfg, redirects)?;
         let mut dav = CalDav {
             http,
             latch,
