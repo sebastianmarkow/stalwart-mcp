@@ -949,6 +949,42 @@ async fn task_notes_are_written_read_and_cleared() {
     assert_eq!(no_priority["priority"], Value::Null);
 }
 
+/// Progress is not an argument: completing a task stores 100 percent (as
+/// task apps expect), reopening it takes that away again.
+#[tokio::test]
+async fn completing_a_task_stores_its_progress_and_reopening_removes_it() {
+    let (_s, c) = connect().await;
+    let chores = collection_id(&c, "Chores").await;
+    let t = ok(&c, "create_task", task("Progress", &chores)).await;
+    let out = fails(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": t["etag"], "percent_complete": 40}),
+    )
+    .await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+    let done = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": t["etag"], "status": "completed"}),
+    )
+    .await;
+    let raw = ok(&c, "get_item", json!({"id": t["id"], "raw": true})).await;
+    let text = raw["raw"].as_str().unwrap();
+    assert!(text.contains("PERCENT-COMPLETE:100"), "{text}");
+    assert!(text.contains("COMPLETED:"), "{text}");
+    ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": done["etag"], "status": "needs-action"}),
+    )
+    .await;
+    let raw = ok(&c, "get_item", json!({"id": t["id"], "raw": true})).await;
+    let text = raw["raw"].as_str().unwrap();
+    assert!(!text.contains("PERCENT-COMPLETE"), "{text}");
+    assert!(!text.contains("COMPLETED:"), "{text}");
+}
+
 // ---- the daily write budget -------------------------------------------------
 
 fn task(summary: &str, chores: &str) -> Value {

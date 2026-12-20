@@ -179,8 +179,9 @@ Parameters, fields and errors
   was moved. Only the field of `list_events` goes. Cost: one field.
 - `get_item` works out `end` for an event stored with a length, so nothing
   is lost with `duration`.
-- `percent_complete` stays a parameter of `update_task` though no result
-  shows it any more: removing a parameter was not asked for. Worth a look.
+- `percent_complete` is no parameter of `update_task` either (removed
+  after the review): no result shows it. Completing still stores 100
+  percent, and reopening removes it.
 - `get_item` has `truncated` only with `raw: true`, true when the text was
   too large to return. `list_events` is `truncated` also when a series
   could not be expanded in full. The reason is no longer named.

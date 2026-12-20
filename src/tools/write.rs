@@ -85,8 +85,6 @@ struct UpdateTaskArgs {
     /// needs-action, in-process, completed or cancelled. Completing sets the
     /// completion time.
     status: Option<TaskStatus>,
-    /// 0 to 100.
-    percent_complete: Option<u8>,
 }
 
 /// An etag as Stalwart compares it: quoted and strong.
@@ -331,7 +329,6 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         priority: a.priority,
         description: a.description,
         status: Some(TaskStatus::NeedsAction),
-        percent_complete: None,
     };
     let ics = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
     store_new(ctx, caller, &collection, &ics).await
@@ -439,7 +436,6 @@ pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         priority: a.priority,
         description: a.description,
         status: a.status,
-        percent_complete: a.percent_complete,
     };
     change(ctx, caller, Comp::Task, &a.id, &a.etag, |text| {
         ical_write::patch_task(text, &input, default_tz, chrono::Utc::now())

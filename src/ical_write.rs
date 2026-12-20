@@ -183,8 +183,9 @@ pub struct TaskInput {
     /// 1 (highest) to 9 (lowest); 0 is none, and removes it in a patch.
     pub priority: Option<u8>,
     pub description: Option<String>,
+    /// Completing stores the completion time and 100 percent, as task apps
+    /// expect; another status takes both away from a completed task.
     pub status: Option<TaskStatus>,
-    pub percent_complete: Option<u8>,
 }
 
 /// A new event as iCalendar text.
@@ -284,8 +285,6 @@ pub fn new_task(
             "COMPLETED:{}\r\nPERCENT-COMPLETE:100\r\n",
             stamp(now)
         ));
-    } else if let Some(pc) = input.percent_complete {
-        body.push_str(&format!("PERCENT-COMPLETE:{}\r\n", checked_percent(pc)?));
     }
     let text = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:{PRODID}\r\nBEGIN:VTODO\r\n{body}END:VTODO\r\nEND:VCALENDAR\r\n"
@@ -311,14 +310,6 @@ fn checked_priority(p: u8) -> Result<Option<u8>, ToolError> {
         _ => Err(ToolError::invalid(
             "priority is 1 (highest) to 9 (lowest), or 0 for none",
         )),
-    }
-}
-
-fn checked_percent(p: u8) -> Result<u8, ToolError> {
-    if p <= 100 {
-        Ok(p)
-    } else {
-        Err(ToolError::invalid("percent_complete is 0 to 100"))
     }
 }
 
@@ -842,7 +833,6 @@ pub fn patch_task(
     let due = due.map(|d| parse_when(d, tz)).transpose()?;
     let start = start.map(|d| parse_when(d, tz)).transpose()?;
     let priority = patch.priority.map(checked_priority).transpose()?;
-    let percent = patch.percent_complete.map(checked_percent).transpose()?;
     let was_completed = ical::status(comp) == Some("completed");
     let sequence =
         significant.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
@@ -876,14 +866,11 @@ pub fn patch_task(
             doc.set("STATUS", format!("STATUS:{}", status_text(other)))?;
             doc.remove("COMPLETED")?;
             // Reopening: a stored 100 % would still mark it done.
-            if was_completed && percent.is_none() {
+            if was_completed {
                 doc.remove("PERCENT-COMPLETE")?;
             }
         }
         None => {}
-    }
-    if let (Some(p), false) = (percent, patch.status == Some(TaskStatus::Completed)) {
-        doc.set("PERCENT-COMPLETE", format!("PERCENT-COMPLETE:{p}"))?;
     }
     doc.touch(now, sequence)?;
     doc.finish(ics)
