@@ -10,8 +10,11 @@
 //!
 //! Variables: `EVAL_TASK` (comma-separated task ids), `EVAL_SPLIT` (`tune` or
 //! `holdout`), `EVAL_MODEL` (passed to `claude --model`; default: the CLI's).
-//! Output: `evals/report.md` (overwritten) and the raw transcripts in
-//! `evals/runs/<timestamp>/`.
+//! Output: `evals/report.md` (overwritten; not tracked) and the raw
+//! transcripts in `evals/runs/<timestamp>/` (not tracked). The report has
+//! every email address outside the example domains redacted, but read it
+//! before you keep it: to keep a run, copy it with
+//! `cp evals/report.md evals/baseline.md` and commit the copy.
 //!
 //! The pure tests at the bottom (task files, templates, stream parser) are not
 //! ignored: they need neither Docker nor Claude.
@@ -354,7 +357,9 @@ async fn evals() {
     let md = report::render(&results, &header);
     std::fs::write(root().join("evals/report.md"), &md).unwrap();
     let _ = std::fs::write(out_dir.join("report.md"), &md);
-    println!("report: evals/report.md");
+    println!(
+        "report: evals/report.md (to keep it after review: cp evals/report.md evals/baseline.md)"
+    );
 }
 
 /// Tasks whose state checks hold when nothing is done (the right outcome is
