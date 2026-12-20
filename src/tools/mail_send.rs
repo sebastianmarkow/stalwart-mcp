@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email, off_the_runtime};
 use super::mail_write::{Identity, MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse};
-use crate::config::MailAccess;
 use crate::error::ToolError;
 use crate::jmap::{loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address};
@@ -43,10 +42,9 @@ pub fn spec() -> ToolSpec {
              the id, the submission_id, the number of recipients and moved_to_sent. ",
             untrusted!()
         ),
-        super::Scope::Mail,
+        super::Scope::Send,
         SEND,
     )
-    .mail(MailAccess::Send, true)
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]

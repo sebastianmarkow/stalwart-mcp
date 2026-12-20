@@ -7,8 +7,7 @@ use super::mail::{
     ALWAYS_SHOWN_BODY_CHARS, DEFAULT_BODY_CHARS, MAX_BODY_CHARS, Mailboxes, email_result,
     fetch_email, has_keyword, list, mailbox_ids, off_the_runtime,
 };
-use super::{Budget, Caller, Ctx, Hints, ToolSpec, parse};
-use crate::config::MailAccess;
+use super::{Budget, Caller, Ctx, Hints, Scope, ToolSpec, parse};
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address, strip_invisible};
@@ -56,9 +55,23 @@ const UPDATE_EMAIL: Hints = Hints {
     open_world: true,
 };
 
+/// For keys that write mail.
+const MAIL_WRITE: Scope = Scope::Mail {
+    write: true,
+    send_key: false,
+};
+/// For keys that write mail, and for a `send` key.
+const DRAFTS_WRITE: Scope = Scope::Mail {
+    write: true,
+    send_key: true,
+};
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec::new::<CreateDraftArgs>("create_draft", "Write a draft", concat!(
+        ToolSpec::new::<CreateDraftArgs>(
+            "create_draft",
+            "Write a draft",
+            concat!(
                 "Write a new message, or a reply, as a draft in the account's Drafts mailbox. \
                  Nothing is sent: a draft leaves the account only when the user sends it (or \
                  send_draft does, with a key that may). The body is plain text; the sender is \
@@ -71,16 +84,28 @@ pub fn specs() -> Vec<ToolSpec> {
                  so after an error look in Drafts (search_emails) before calling again. Returns \
                  the draft as get_email does. Counts toward the key's writes per day. ",
                 untrusted!()
-            ), super::Scope::Mail, CREATE_DRAFT).mail(MailAccess::Write, false)
-.budget(Budget::Write),
-        ToolSpec::new::<IdArgs>("delete_draft", "Delete a draft", concat!(
+            ),
+            MAIL_WRITE,
+            CREATE_DRAFT,
+        )
+        .budget(Budget::Write),
+        ToolSpec::new::<IdArgs>(
+            "delete_draft",
+            "Delete a draft",
+            concat!(
                 "Delete a draft for good, by its id. Only drafts can be deleted: any other \
                  message is refused (not_a_draft). There is no undo. Counts toward the key's \
                  deletions per day. ",
                 untrusted!()
-            ), super::Scope::Mail, DELETE_DRAFT).mail(MailAccess::Write, true)
-.budget(Budget::Delete),
-        ToolSpec::new::<UpdateEmailArgs>("update_email", "Organise a message", concat!(
+            ),
+            DRAFTS_WRITE,
+            DELETE_DRAFT,
+        )
+        .budget(Budget::Delete),
+        ToolSpec::new::<UpdateEmailArgs>(
+            "update_email",
+            "Organise a message",
+            concat!(
                 "Change a message's state by its id: mark it read or unread (unread), flag or \
                  unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id \
                  from list_mailboxes) or to the trash (move_to_trash). A move takes the \
@@ -92,10 +117,13 @@ pub fn specs() -> Vec<ToolSpec> {
                  nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
                  message's id, mailbox_ids, unread and flagged after the change. ",
                 untrusted!()
-            ), super::Scope::Mail, UPDATE_EMAIL).mail(MailAccess::Write, false)
-            // A move into the trash or into Junk takes a deletion as well
-            // (`update_email`).
-.budget(Budget::Write),
+            ),
+            MAIL_WRITE,
+            UPDATE_EMAIL,
+        )
+        // A move into the trash or into Junk takes a deletion as well
+        // (`update_email`).
+        .budget(Budget::Write),
     ]
 }
 

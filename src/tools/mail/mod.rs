@@ -45,8 +45,11 @@ fn spec<A: schemars::JsonSchema>(
     description: &'static str,
 ) -> ToolSpec {
     let send_key = matches!(name, "search_emails" | "get_email");
-    ToolSpec::new::<A>(name, title, description, super::Scope::Mail, MAIL_READ)
-        .mail(MailAccess::Read, send_key)
+    let scope = super::Scope::Mail {
+        write: false,
+        send_key,
+    };
+    ToolSpec::new::<A>(name, title, description, scope, MAIL_READ)
 }
 
 pub fn specs() -> Vec<ToolSpec> {

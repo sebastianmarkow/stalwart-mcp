@@ -13,10 +13,9 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
 
-use crate::config::{Config, Level, MailAccess};
+use crate::config::{Config, KeyConfig};
 use crate::error::ToolError;
-use crate::http::Client;
-use crate::tools::{self, Ctx};
+use crate::tools::{self, Caller, Ctx};
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -38,20 +37,12 @@ pub struct McpHandler {
     ctx: Arc<Ctx>,
 }
 
-/// The levels of the key that authenticated the request. A request
-/// without one (the key check lets none through) has no level at all.
-fn levels(client: Option<&Client>) -> (Level, Level, MailAccess) {
-    client.map_or((Level::None, Level::None, MailAccess::None), |c| {
-        (c.calendar, c.tasks, c.mail)
-    })
-}
-
-fn client(context: &RequestContext<RoleServer>) -> Option<Client> {
+/// The key that authenticated the request (`http::authenticate`).
+fn key(context: &RequestContext<RoleServer>) -> Option<&KeyConfig> {
     context
         .extensions
         .get::<axum::http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<Client>())
-        .cloned()
+        .and_then(|parts| parts.extensions.get::<KeyConfig>())
 }
 
 pub fn result(r: Result<Value, ToolError>) -> CallToolResponse {
@@ -76,10 +67,10 @@ impl ServerHandler for McpHandler {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let (calendar, tasks, mail) = levels(client(&context).as_ref());
+        let caller = Caller::of(key(&context));
         let tools: Vec<Tool> = tools::specs()
             .iter()
-            .filter(|t| tools::refusal(t, calendar, tasks, mail).is_none())
+            .filter(|t| caller.refusal(t).is_none())
             .map(|t| {
                 let mut hints = ToolAnnotations::new();
                 hints.read_only_hint = Some(t.hints.read_only);
@@ -100,24 +91,17 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let known = client(&context);
-        let (calendar, tasks, mail) = levels(known.as_ref());
-        let name = known.map_or(String::new(), |c| c.name);
+        let caller = Caller::of(key(&context));
+        let name = caller.name;
         // A known tool the key may not use is refused without running it.
         let spec = tools::specs().iter().find(|t| t.name == request.name);
-        let refused = spec.and_then(|t| tools::refusal(t, calendar, tasks, mail));
+        let refused = spec.and_then(|t| caller.refusal(t));
         // The name as it may be logged: the client chooses what it sends
         // as a name, so only the name of a tool that exists is written.
         let tool = spec.map_or("unknown", |t| t.name);
         let budget = spec.and_then(|t| t.budget);
         let run = async {
             let args = Value::Object(request.arguments.unwrap_or_default());
-            let caller = tools::Caller {
-                name: &name,
-                calendar,
-                tasks,
-                mail,
-            };
             let run = tools::call(&self.ctx, caller, &request.name, args);
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
@@ -129,7 +113,7 @@ impl ServerHandler for McpHandler {
         };
         let out: Result<Value, ToolError> = match (refused, budget) {
             (Some(e), _) => Err(e),
-            (None, Some(budget)) => self.ctx.counted(budget, &name, run).await,
+            (None, Some(budget)) => self.ctx.counted(budget, name, run).await,
             (None, None) => run.await,
         };
         tracing::info!(client = name, tool, ok = out.is_ok(), "tool call");

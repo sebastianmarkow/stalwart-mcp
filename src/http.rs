@@ -9,16 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 
-use crate::config::{Config, KeyConfig, Level, MailAccess};
-
-/// The client whose key authenticated the request.
-#[derive(Clone, Debug)]
-pub struct Client {
-    pub name: String,
-    pub calendar: Level,
-    pub tasks: Level,
-    pub mail: MailAccess,
-}
+use crate::config::{Config, KeyConfig};
 
 /// State of the key check: configuration and a throttle for logging
 /// rejected requests.
@@ -154,12 +145,8 @@ async fn authenticate(State(gate): State<Arc<Gate>>, mut req: Request, next: Nex
     match client {
         Some(key) => {
             tracing::info!(client = key.name, method = %req.method(), "request");
-            req.extensions_mut().insert(Client {
-                name: key.name.clone(),
-                calendar: key.calendar,
-                tasks: key.tasks,
-                mail: key.mail,
-            });
+            // The key that authenticated the request, for the MCP handler.
+            req.extensions_mut().insert(key.clone());
             next.run(req).await
         }
         None => {

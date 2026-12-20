@@ -1,4 +1,16 @@
 //! Tool registry and dispatch.
+//!
+//! Who may call what is decided here and in three more places:
+//!
+//! - `refusal`: whether a key's levels open a tool at all (its `Scope`).
+//!   Asked before the tool runs, and for the list of tools a key sees.
+//! - `Stored::check`: whether the key may read or change the event or
+//!   task a call names. Only the stored object says which of the two it
+//!   is, so this is asked once it is read, before anything else is said
+//!   about it.
+//! - `collections::shown`: which calendars and task lists a key sees.
+//! - `mail::search_emails` and `mail::get_email`: a key of the mail level
+//!   `send` gets drafts and nothing else.
 
 mod collections;
 mod events;
@@ -56,11 +68,42 @@ pub struct Caller<'a> {
     pub mail: MailAccess,
 }
 
+impl Caller<'_> {
+    /// The caller a request was authenticated as. A request without a key
+    /// (the key check lets none through) has no name and no level at all.
+    pub fn of(key: Option<&crate::config::KeyConfig>) -> Caller<'_> {
+        match key {
+            Some(key) => Caller {
+                name: &key.name,
+                calendar: key.calendar,
+                tasks: key.tasks,
+                mail: key.mail,
+            },
+            None => Caller {
+                name: "",
+                calendar: Level::None,
+                tasks: Level::None,
+                mail: MailAccess::None,
+            },
+        }
+    }
+
+    /// Why this caller may not use the tool, if it may not.
+    pub fn refusal(&self, spec: &ToolSpec) -> Option<ToolError> {
+        refusal(spec, self.calendar, self.tasks, self.mail)
+    }
+}
+
 /// Which of a key's levels a tool needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// The mail level alone (`ToolSpec::mail`, `ToolSpec::send_key`).
-    Mail,
+    /// A mail level: `read`, or `write` (which includes `read`) for a tool
+    /// that changes mail. A key of the level `send` gets the tool only
+    /// with `send_key`, and is limited to drafts by it then: the key that
+    /// can send cannot read the inbox.
+    Mail { write: bool, send_key: bool },
+    /// The mail level `send`, and no other.
+    Send,
     /// This level for the calendar (events).
     Calendar(Level),
     /// This level for tasks.
@@ -215,11 +258,6 @@ pub struct ToolSpec {
     pub input_schema: Arc<Map<String, Value>>,
     /// The level of the key the tool needs.
     pub scope: Scope,
-    /// Mail level the tool belongs to; `None` for tools that touch no mail.
-    pub mail: MailAccess,
-    /// Whether a key with the mail level `send` may use the tool (it is
-    /// limited to drafts then).
-    pub send_key: bool,
     pub hints: Hints,
     /// The daily count of the key a call takes from, if any
     /// (`Ctx::counted`).
@@ -227,8 +265,7 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// A tool that takes arguments `A`, touches no mail and takes from no
-    /// daily count.
+    /// A tool that takes arguments `A` and takes from no daily count.
     pub(crate) fn new<A: schemars::JsonSchema>(
         name: &'static str,
         title: &'static str,
@@ -242,20 +279,8 @@ impl ToolSpec {
             description,
             input_schema: Arc::new(schema::<A>()),
             scope,
-            mail: MailAccess::None,
-            send_key: false,
             hints,
             budget: None,
-        }
-    }
-
-    /// A mail tool of this level; `send_key` when a key with the mail
-    /// level `send` may use it too.
-    pub(crate) fn mail(self, mail: MailAccess, send_key: bool) -> ToolSpec {
-        ToolSpec {
-            mail,
-            send_key,
-            ..self
         }
     }
 
@@ -288,22 +313,6 @@ impl Hints {
     };
 }
 
-/// Whether a key with the mail level `mail` may use the tool. `write`
-/// includes `read`. `send` does not: such a key gets the tools marked for
-/// it and no other mail tool, so the key that can send cannot read the
-/// inbox.
-fn mail_allows(spec: &ToolSpec, mail: MailAccess) -> bool {
-    match (spec.mail, mail) {
-        (MailAccess::None, _) => true,
-        (_, MailAccess::None) => false,
-        (_, MailAccess::Send) => spec.send_key,
-        (MailAccess::Send, _) => false,
-        (MailAccess::Read, MailAccess::Read | MailAccess::Write) => true,
-        (MailAccess::Write, MailAccess::Write) => true,
-        (MailAccess::Write, MailAccess::Read) => false,
-    }
-}
-
 /// Why a key with the level `have` on one side may not do what needs
 /// `need` there, if it may not: `missing` without a level, `read_only_key`
 /// with one that is too low.
@@ -326,14 +335,15 @@ pub fn refusal(
     tasks: Level,
     mail: MailAccess,
 ) -> Option<ToolError> {
-    // A tool without a mail level is no mail tool, whatever its scope
-    // says: `mail_allows` would let every key use it.
-    let mail_tool = spec.scope == Scope::Mail;
-    if !mail_allows(spec, mail) || (mail_tool && spec.mail == MailAccess::None) {
-        return Some(ToolError::MailNotEnabled);
-    }
+    let mail_level = |allowed: bool| (!allowed).then_some(ToolError::MailNotEnabled);
     match spec.scope {
-        Scope::Mail => None,
+        Scope::Mail { write, send_key } => mail_level(match mail {
+            MailAccess::None => false,
+            MailAccess::Read => !write,
+            MailAccess::Write => true,
+            MailAccess::Send => send_key,
+        }),
+        Scope::Send => mail_level(mail == MailAccess::Send),
         Scope::Calendar(need) => side(calendar, need, ToolError::CalendarNotEnabled),
         Scope::Tasks(need) => side(tasks, need, ToolError::TasksNotEnabled),
         // The better side decides; a key with neither has no calendar.
@@ -536,26 +546,38 @@ mod tests {
             description: "",
             input_schema: Arc::new(Map::new()),
             scope,
-            mail: MailAccess::None,
-            send_key: false,
             hints: Hints::READ,
             budget: None,
         }
     }
 
-    fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
-        ToolSpec {
-            mail,
-            ..spec(name, Scope::Mail)
+    /// The scope of a mail tool of the level `mail`.
+    fn mail_scope(mail: MailAccess, send_key: bool) -> Scope {
+        match mail {
+            MailAccess::Read => Scope::Mail {
+                write: false,
+                send_key,
+            },
+            MailAccess::Write => Scope::Mail {
+                write: true,
+                send_key,
+            },
+            MailAccess::Send if send_key => Scope::Send,
+            other => panic!("no mail tool has the level {other:?}"),
         }
+    }
+
+    fn is_mail(scope: Scope) -> bool {
+        matches!(scope, Scope::Mail { .. } | Scope::Send)
+    }
+
+    fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
+        spec(name, mail_scope(mail, false))
     }
 
     /// A mail tool a `send` key may use too.
     fn drafts_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
-        ToolSpec {
-            send_key: true,
-            ..mail_spec(name, mail)
-        }
+        spec(name, mail_scope(mail, true))
     }
 
     /// One tool of each kind: calendar read and write, mail read and write
@@ -746,7 +768,7 @@ mod tests {
     #[test]
     fn only_mail_tools_are_open_world() {
         for s in specs() {
-            assert_eq!(s.hints.open_world, s.mail != MailAccess::None, "{}", s.name);
+            assert_eq!(s.hints.open_world, is_mail(s.scope), "{}", s.name);
         }
     }
 
@@ -905,25 +927,6 @@ mod tests {
         assert_eq!(names(visible(specs(), No, No, MailAccess::None)), [""; 0]);
     }
 
-    /// A tool declared for mail without a mail level would be open to
-    /// every key: it is refused instead.
-    #[test]
-    fn mail_scope_without_a_mail_level_is_closed() {
-        let broken = spec("broken", Scope::Mail);
-        for mail in [
-            MailAccess::None,
-            MailAccess::Read,
-            MailAccess::Write,
-            MailAccess::Send,
-        ] {
-            assert_eq!(
-                refusal(&broken, Write, Write, mail),
-                Some(ToolError::MailNotEnabled),
-                "{mail:?}"
-            );
-        }
-    }
-
     /// The scope each tool declares.
     #[test]
     fn every_tool_declares_its_side() {
@@ -948,12 +951,6 @@ mod tests {
             assert_eq!(scope_of(name), scope, "{name}");
         }
         for s in specs() {
-            assert_eq!(
-                s.scope == Scope::Mail,
-                s.mail != MailAccess::None,
-                "{}: a mail tool has the mail scope and a mail level, no other tool has either",
-                s.name
-            );
             assert!(
                 !matches!(
                     s.scope,
