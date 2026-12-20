@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use super::mail::{MAX_BODY_CHARS, Mailboxes, email_result, fetch_email, off_the_runtime};
 use super::mail_write::{Identity, MAX_RECIPIENTS, identities};
 use super::{Caller, Ctx, Hints, ToolSpec, parse};
+use crate::config::AllowedRecipient;
 use crate::error::ToolError;
-use crate::jmap::{loggable_type, method_results, set_error, valid_id};
+use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 use crate::text::{has_invisible, is_address};
 
 /// Sent mail cannot be taken back, and sending twice sends twice.
@@ -66,6 +67,27 @@ pub struct Sends {
     /// Drafts that were sent but could not be moved out of Drafts: they
     /// still look like drafts and must not go out again.
     stuck: std::collections::HashSet<String>,
+}
+
+impl Sends {
+    /// Counts one submission for `today`, unless `limit` are counted.
+    fn take(&mut self, today: chrono::NaiveDate, limit: u32) -> bool {
+        if self.day != Some(today) {
+            self.day = Some(today);
+            self.count = 0;
+        }
+        if self.count >= limit {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+
+    /// Takes back the submission counted last: Stalwart answered that it
+    /// did not take the mail.
+    fn give_back(&mut self) {
+        self.count = self.count.saturating_sub(1);
+    }
 }
 
 /// The recipients of a draft (an `Email/get` object).
@@ -176,33 +198,25 @@ fn shown_in_full(email: &Value, shown: &serde_json::Map<String, Value>) -> bool 
     })
 }
 
-pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
-    let a: SendDraftArgs = parse(args)?;
-    let id = valid_id(&a.id)?;
-    // Fail closed: without a configured allowlist nothing is even looked at.
-    let Some(allowed) = &ctx.cfg.mail.send_allowed_recipients else {
-        return Err(ToolError::refused(
-            "send_not_configured",
-            "sending is not set up on this server: its operator has to list the allowed \
-             recipients (mail.send_allowed_recipients)",
-        ));
-    };
-    let jmap = ctx.jmap().await?;
-    // From here to the end: one send at a time, so a second call for the
-    // same draft sees what the first one did.
-    let mut sends = ctx.sending.lock().await;
-    let boxes = Mailboxes::of(ctx).await?;
-
-    // The whole message, as get_email reads it for the reviewer.
-    let fetched = fetch_email(ctx, id).await?;
-    let email = &fetched.email;
+/// Checks all of a draft that the message itself shows (`email`, an
+/// `Email/get` object with its text): that it is a draft not sent before,
+/// one plain text without hidden characters, and that every recipient is
+/// on the operator's list `allowed`. Returns who it goes to. Nothing here
+/// asks Stalwart anything.
+fn check_draft(
+    client: &str,
+    email: &Value,
+    boxes: &Mailboxes,
+    already_sent: bool,
+    allowed: &[AllowedRecipient],
+) -> Result<Recipients, ToolError> {
     if !boxes.is_draft(email) {
         return Err(ToolError::refused(
             "not_a_draft",
             "only drafts can be sent; this message is none (or was sent already)",
         ));
     }
-    if sends.stuck.contains(id) {
+    if already_sent {
         return Err(ToolError::refused(
             "already_sent",
             "this draft was sent already; it only could not be moved out of Drafts",
@@ -246,7 +260,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             .count();
     if not_allowed > 0 {
         tracing::warn!(
-            client = caller.name,
+            client,
             reason = "recipient_not_allowed",
             count = not_allowed,
             "send refused"
@@ -260,6 +274,138 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             ),
         ));
     }
+    Ok(recipients)
+}
+
+/// How a submission ended, which decides what becomes of the send counted
+/// for it.
+enum Submission {
+    /// Stalwart took the mail. `draft_after` is the draft as it was read
+    /// in the same request, after the move to Sent that was asked for.
+    Sent {
+        submission_id: String,
+        draft_after: Option<Value>,
+    },
+    /// Stalwart answered that it did not take the mail: the count is
+    /// given back.
+    Rejected(ToolError),
+    /// Whether the mail went out is unknown (no answer, or one that
+    /// cannot be read): the count stays.
+    Unknown(ToolError),
+}
+
+/// Submits the draft `id` from `identity` to exactly `recipients`, and
+/// asks for it to be moved to Sent (`moved`) when that worked.
+async fn submit(
+    jmap: &Jmap,
+    client: &str,
+    id: &str,
+    identity: &Identity,
+    recipients: &Recipients,
+    moved: &Value,
+) -> Submission {
+    // An explicit envelope: what was checked is what goes out. Without
+    // one the server would read the recipients from the headers itself
+    // (RFC 8621, section 7.5).
+    let rcpt_to: Vec<Value> = recipients
+        .addresses
+        .iter()
+        .map(|address| json!({"email": address, "parameters": null}))
+        .collect();
+    let request = jmap.request(vec![
+        (
+            "EmailSubmission/set",
+            json!({
+                "create": {"s": {
+                    "identityId": identity.id,
+                    "emailId": id,
+                    "envelope": {
+                        "mailFrom": {"email": identity.email, "parameters": null},
+                        "rcptTo": rcpt_to
+                    }
+                }},
+                "onSuccessUpdateEmail": {"#s": moved}
+            }),
+        ),
+        (
+            "Email/get",
+            json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+        ),
+    ]);
+    let answer = match request.await {
+        Ok(answer) => answer,
+        Err(e) => return Submission::Unknown(e),
+    };
+    // The submission's own response is the first with its call id; the
+    // update it triggers answers under the same id after it.
+    let first = answer["methodResponses"]
+        .as_array()
+        .and_then(|responses| responses.iter().find(|r| r[2] == "0"));
+    let submission = match first {
+        // A method error: Stalwart answered and took nothing.
+        Some(r) if r[0] == "error" => {
+            return Submission::Rejected(
+                method_results(&answer, 1)
+                    .err()
+                    .unwrap_or(ToolError::Upstream),
+            );
+        }
+        Some(r) if r[0] == "EmailSubmission/set" => &r[1],
+        _ => {
+            tracing::warn!("no answer to the submission in Stalwart's response");
+            return Submission::Unknown(ToolError::Upstream);
+        }
+    };
+    let Some(submission_id) = submission["created"]["s"]["id"].as_str() else {
+        if !submission["notCreated"]["s"].is_object() {
+            // Neither created nor rejected.
+            tracing::warn!("unreadable answer to the submission");
+            return Submission::Unknown(ToolError::Upstream);
+        }
+        let kind = loggable_type(set_error(submission, "notCreated", "s"));
+        tracing::warn!(
+            client,
+            error_type = kind,
+            "Stalwart rejected the submission"
+        );
+        return Submission::Rejected(ToolError::refused(
+            "submission_rejected",
+            format!("Stalwart did not accept the message for sending ({kind})"),
+        ));
+    };
+    Submission::Sent {
+        submission_id: valid_id(submission_id).unwrap_or("unreadable").to_string(),
+        draft_after: method_results(&answer, 2)
+            .ok()
+            .and_then(|r| r.get(1).and_then(|get| get["list"].get(0).cloned())),
+    }
+}
+
+/// Sends a draft. In order: the checks that need no request, the checks
+/// that need one, the daily count, the submission, and making sure the
+/// draft is no draft any more.
+pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
+    let a: SendDraftArgs = parse(args)?;
+    let id = valid_id(&a.id)?;
+    // Fail closed: without a configured allowlist nothing is even looked at.
+    let Some(allowed) = &ctx.cfg.mail.send_allowed_recipients else {
+        return Err(ToolError::refused(
+            "send_not_configured",
+            "sending is not set up on this server: its operator has to list the allowed \
+             recipients (mail.send_allowed_recipients)",
+        ));
+    };
+    let jmap = ctx.jmap().await?;
+    // From here to the end: one send at a time, so a second call for the
+    // same draft sees what the first one did.
+    let mut sends = ctx.sending.lock().await;
+    let boxes = Mailboxes::of(ctx).await?;
+
+    // The whole message, as get_email reads it for the reviewer.
+    let fetched = fetch_email(ctx, id).await?;
+    let email = &fetched.email;
+    let already_sent = sends.stuck.contains(id);
+    let recipients = check_draft(caller.name, email, &boxes, already_sent, allowed)?;
 
     // What goes out is what could be reviewed: everything get_email
     // shows of this draft at its largest, nothing cut.
@@ -293,12 +439,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             .find(|identity| identity.email.eq_ignore_ascii_case(from)),
         None => None,
     };
-    let Some(Identity {
-        id: identity_id,
-        email: mail_from,
-        ..
-    }) = identity
-    else {
+    let Some(identity) = identity else {
         return Err(ToolError::refused(
             "unknown_sender",
             "the draft's From is not exactly one address of this account",
@@ -309,13 +450,10 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
         ToolError::Upstream
     })?;
 
-    let today = chrono::Utc::now().date_naive();
-    if sends.day != Some(today) {
-        sends.day = Some(today);
-        sends.count = 0;
-    }
+    // Counted before the submission. Whatever happens from here on, the
+    // count stays, unless Stalwart answers that it did not take the mail.
     let limit = ctx.cfg.mail.send_limit_per_day;
-    if sends.count >= limit {
+    if !sends.take((ctx.clock)(), limit) {
         tracing::warn!(
             client = caller.name,
             reason = "send_limit_reached",
@@ -327,83 +465,19 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
             format!("this server sent its {limit} messages for today (mail.send_limit_per_day)"),
         ));
     }
-    // Counted before the submission. Whatever happens from here on, the
-    // count stays, unless Stalwart answers that it did not take the mail.
-    sends.count += 1;
-
     let moved = json!({"mailboxIds": {sent: true}, "keywords/$draft": null});
-    // An explicit envelope: what was checked above is what goes out.
-    // Without one the server would read the recipients from the headers
-    // itself (RFC 8621, section 7.5).
-    let rcpt_to: Vec<Value> = recipients
-        .addresses
-        .iter()
-        .map(|address| json!({"email": address, "parameters": null}))
-        .collect();
-    let answer = jmap
-        .request(vec![
-            (
-                "EmailSubmission/set",
-                json!({
-                    "create": {"s": {
-                        "identityId": identity_id,
-                        "emailId": id,
-                        "envelope": {
-                            "mailFrom": {"email": mail_from, "parameters": null},
-                            "rcptTo": rcpt_to
-                        }
-                    }},
-                    "onSuccessUpdateEmail": {"#s": moved.clone()}
-                }),
-            ),
-            (
-                "Email/get",
-                json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
-            ),
-        ])
-        .await?;
-    // The submission's own response is the first with its call id; the
-    // update it triggers answers under the same id after it.
-    let first = answer["methodResponses"]
-        .as_array()
-        .and_then(|responses| responses.iter().find(|r| r[2] == "0"));
-    let submission = match first {
-        Some(r) if r[0] == "error" => {
-            // A method error: Stalwart answered and took nothing.
-            sends.count -= 1;
-            return Err(method_results(&answer, 1)
-                .err()
-                .unwrap_or(ToolError::Upstream));
-        }
-        Some(r) if r[0] == "EmailSubmission/set" => &r[1],
-        _ => {
-            // No answer to the submission: unknown, so it stays counted.
-            tracing::warn!("no answer to the submission in Stalwart's response");
-            return Err(ToolError::Upstream);
-        }
-    };
-    let Some(submission_id) = submission["created"]["s"]["id"].as_str() else {
-        let kind = set_error(submission, "notCreated", "s");
-        if submission["notCreated"]["s"].is_object() {
-            sends.count -= 1;
-            tracing::warn!(
-                client = caller.name,
-                error_type = loggable_type(kind),
-                "Stalwart rejected the submission"
-            );
-            return Err(ToolError::refused(
-                "submission_rejected",
-                format!(
-                    "Stalwart did not accept the message for sending ({})",
-                    loggable_type(kind)
-                ),
-            ));
-        }
-        // Neither created nor rejected: unknown, so it stays counted.
-        tracing::warn!("unreadable answer to the submission");
-        return Err(ToolError::Upstream);
-    };
-    let submission_id = valid_id(submission_id).unwrap_or("unreadable");
+    let (submission_id, draft_after) =
+        match submit(jmap, caller.name, id, &identity, &recipients, &moved).await {
+            Submission::Sent {
+                submission_id,
+                draft_after,
+            } => (submission_id, draft_after),
+            Submission::Rejected(e) => {
+                sends.give_back();
+                return Err(e);
+            }
+            Submission::Unknown(e) => return Err(e),
+        };
     tracing::info!(
         client = caller.name,
         draft = id,
@@ -414,10 +488,7 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
 
     // The mail is out. Make sure the draft is no draft any more, or it
     // could be sent a second time.
-    let after = method_results(&answer, 2)
-        .ok()
-        .and_then(|r| r.get(1).and_then(|get| get["list"].get(0).cloned()));
-    let mut moved_to_sent = after.as_ref().is_some_and(|e| !boxes.draft_like(e));
+    let mut moved_to_sent = draft_after.as_ref().is_some_and(|e| !boxes.draft_like(e));
     if !moved_to_sent {
         let update = jmap
             .call(vec![("Email/set", json!({"update": {id: moved}}))])
