@@ -7,6 +7,7 @@ pub mod ical_write;
 pub mod ids;
 pub mod jmap;
 pub mod keys;
+pub mod logging;
 pub mod mailtext;
 pub mod mcp;
 pub mod text;

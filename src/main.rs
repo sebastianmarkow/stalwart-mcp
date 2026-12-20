@@ -76,14 +76,6 @@ fn main() -> ExitCode {
 }
 
 fn serve(path: PathBuf) -> ExitCode {
-    use std::io::IsTerminal;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,rmcp=warn".into()),
-        )
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
     let cfg = match stalwart_mcp::config::Config::load(&path) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -91,6 +83,8 @@ fn serve(path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // After the configuration: its `log_format` says how to write.
+    stalwart_mcp::logging::init(cfg.log_format);
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async move {
         // Before the port opens: a signal that arrives once the server can

@@ -264,3 +264,65 @@ fn example_config_keys_load_when_uncommented() {
         ]
     );
 }
+
+/// The first log line of `serve` with `extra` at the top of its
+/// configuration.
+fn first_log_line(extra: &str) -> String {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pw"), "x").unwrap();
+    // Readable by others, the file would be the first thing logged.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.path().join("pw"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let (_, hash) = stalwart_mcp::keys::generate();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "{extra}\nlisten = \"127.0.0.1:0\"\ndefault_timezone = \"UTC\"\n\
+             [stalwart]\nurl = \"https://mail.example.com\"\nusername = \"a@example.com\"\n\
+             password_file = \"pw\"\n[[keys]]\nname = \"k\"\nsha256 = \"{hash}\"\n\
+             calendar = \"read\"\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
+        .args(["serve", "--config"])
+        .arg(dir.path().join("config.toml"))
+        .env_remove("RUST_LOG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = lines.next().expect("a log line").unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    line
+}
+
+#[test]
+fn log_format_json_makes_every_line_one_json_object() {
+    let line = first_log_line("log_format = \"json\"");
+    let object: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    assert_eq!(object["level"], "INFO", "{line}");
+    assert_eq!(object["message"], "stalwart-mcp listening", "{line}");
+    assert!(object["timestamp"].is_string(), "{line}");
+    // Fields sit at the top, where `jq .keys` finds them.
+    assert_eq!(object["keys"], 1, "{line}");
+}
+
+#[test]
+fn log_format_defaults_to_text() {
+    for extra in ["", "log_format = \"text\""] {
+        let line = first_log_line(extra);
+        assert!(serde_json::from_str::<serde_json::Value>(&line).is_err());
+        assert!(line.contains("stalwart-mcp listening"), "{line}");
+    }
+}

@@ -322,6 +322,9 @@ is what each key can do:
   stops calling it for 30 minutes; fix the password and restart. Each
   restart with a rejected password costs up to 3 failed logins again, so do
   not restart in a loop.
+- **Log format:** the log goes to standard output as text. Set
+  `log_format = "json"` for one JSON object per line, with the fields of each
+  event as keys (`jq 'select(.message == "tool call")'`).
 - **Concurrency:** Stalwart allows 4 concurrent requests per account, shared
   with your phone and other clients. The server uses at most 3 and retries
   when Stalwart is busy.

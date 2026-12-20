@@ -71,6 +71,15 @@ impl Level {
     }
 }
 
+/// How the server writes its log: one line of text, or one JSON object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 /// Whether a key with these levels may do nothing at all.
 pub fn grants_nothing(calendar: Level, tasks: Level, mail: MailAccess) -> bool {
     calendar == Level::None && tasks == Level::None && mail == MailAccess::None
@@ -132,6 +141,8 @@ pub struct Config {
     pub default_task_collection: Option<String>,
     pub limits: Limits,
     pub mail: MailConfig,
+    /// How every log line is written (`log_format`).
+    pub log_format: LogFormat,
     warnings: Vec<String>,
 }
 
@@ -259,6 +270,8 @@ struct RawConfig {
     limits: Limits,
     #[serde(default)]
     mail: RawMail,
+    #[serde(default)]
+    log_format: LogFormat,
     stalwart: RawStalwart,
     #[serde(default)]
     keys: Vec<RawKey>,
@@ -380,6 +393,7 @@ impl Config {
             default_task_collection: raw.default_task_collection,
             limits,
             mail,
+            log_format: raw.log_format,
             warnings,
         })
     }
@@ -528,6 +542,32 @@ mod tests {
         assert_eq!(cfg.keys[0].sha256[..4], [0xba, 0x78, 0x16, 0xbf]);
         assert_eq!(cfg.default_timezone.name(), "Europe/Berlin");
         assert!(cfg.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn log_format_is_text_by_default_and_reads_json() {
+        let toml = |extra: &str| {
+            format!(
+                "{extra}\n{}",
+                base("https://mail.example.com", "", &key("c"), "UTC")
+            )
+        };
+        assert_eq!(load(&toml("")).unwrap().log_format, LogFormat::Text);
+        for (value, format) in [("text", LogFormat::Text), ("json", LogFormat::Json)] {
+            let cfg = load(&toml(&format!("log_format = \"{value}\""))).unwrap();
+            assert_eq!(cfg.log_format, format, "{value}");
+        }
+    }
+
+    #[test]
+    fn log_format_rejects_other_values() {
+        for value in ["xml", "JSON", "", "pretty"] {
+            let toml = format!(
+                "log_format = \"{value}\"\n{}",
+                base("https://mail.example.com", "", &key("c"), "UTC")
+            );
+            assert!(load(&toml).is_err(), "{value:?} is accepted");
+        }
     }
 
     #[test]

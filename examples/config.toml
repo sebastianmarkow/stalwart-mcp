@@ -3,6 +3,10 @@
 # Address the HTTP server listens on. Put a TLS reverse proxy in front of it.
 listen = "127.0.0.1:8080"
 
+# How the log is written: "text" (default), or "json" for one JSON object
+# per line (for jq and log shippers). Applies to every line.
+# log_format = "json"
+
 # Time zone for tool inputs that name none.
 default_timezone = "Europe/Berlin"
 
