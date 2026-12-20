@@ -628,8 +628,58 @@ async fn a_confirmation_is_good_for_one_submission() {
         let (err, out) = done(&again);
         assert!(err, "{out}");
         assert_eq!(out["error"], "refused", "{out}");
+        // Sent and left in Drafts, it is known as sent; in every other
+        // case the draft could go out, and the used state stops it.
+        let sent_before = first == Submission::Created { moves_draft: false };
+        let reason = if sent_before {
+            "not_a_draft"
+        } else {
+            "not_confirmed"
+        };
+        assert_eq!(out["reason"], reason, "{out}");
         assert_eq!(submissions(&state), before + 1, "no second submission");
     }
+}
+
+/// A used confirmation stays used when the clock goes back: it is not
+/// forgotten as "ended" and then found good again.
+#[tokio::test]
+async fn a_used_confirmation_does_not_come_back_with_the_clock() {
+    let (state, server, ahead) = wired("mail.send_allowed_recipients = [\"*@example.com\"]").await;
+    set(&state, |s| s.submission = Submission::Http500);
+    let (_, first) = asked(&wire_send(&server, forms(), json!({})).await);
+    wire_send(&server, forms(), answer_with(&first, yes())).await;
+    // Later than the first state lasts, another confirmed submission.
+    ahead.store(700, Ordering::SeqCst);
+    let (_, second) = asked(&wire_send(&server, forms(), json!({})).await);
+    wire_send(&server, forms(), answer_with(&second, yes())).await;
+    assert_eq!(submissions(&state), 2);
+    // The clock steps back to when the first state was good.
+    ahead.store(0, Ordering::SeqCst);
+    set(&state, |s| {
+        s.submission = Submission::Created { moves_draft: true }
+    });
+    for used in [&first, &second] {
+        not_confirmed(&wire_send(&server, forms(), answer_with(used, yes())).await);
+    }
+    assert_eq!(
+        submissions(&state),
+        2,
+        "no submission on a used confirmation"
+    );
+}
+
+/// One send at a time: of the same answer sent several times at once, the
+/// first uses the confirmation up.
+#[tokio::test]
+async fn the_same_answer_several_times_at_once_submits_once() {
+    let (state, server, _) = wired("mail.send_allowed_recipients = [\"*@example.com\"]").await;
+    set(&state, |s| s.submission = Submission::Http500);
+    let (_, request_state) = asked(&wire_send(&server, forms(), json!({})).await);
+    let answer = answer_with(&request_state, yes());
+    let calls = (0..8).map(|_| wire_send(&server, forms(), answer.clone()));
+    futures::future::join_all(calls).await;
+    assert_eq!(submissions(&state), 1);
 }
 
 #[tokio::test]
@@ -675,8 +725,8 @@ async fn everything_but_a_valid_yes_sends_nothing() {
         not_confirmed(&wire_send(&server, forms(), answer_with(forged, yes())).await);
     }
 
-    // No state, no response, a response under another name, a state that
-    // is no string.
+    // No state, no response, a response under another name, no response
+    // at all.
     for more in [
         json!({"inputResponses": {"confirm_send": yes()}}),
         json!({"requestState": request_state}),

@@ -61,6 +61,8 @@ pub struct Sends {
     /// Confirmations a submission was made on, by the mark of their state,
     /// with the time each state ends: none is good for a second one.
     used: std::collections::HashMap<String, i64>,
+    /// The latest time seen (Unix seconds), see `Sends::now`.
+    latest: i64,
 }
 
 impl Sends {
@@ -89,8 +91,18 @@ impl Sends {
         self.day == Some(today) && self.count >= limit
     }
 
+    /// The time for deciding whether a confirmation has ended: the clock's
+    /// `wall` time, or the latest it showed before if it went back. A
+    /// state that had ended once has ended for good, so a used one that
+    /// was forgotten as ended does not become good again.
+    fn now(&mut self, wall: i64) -> i64 {
+        self.latest = self.latest.max(wall);
+        self.latest
+    }
+
     /// Marks the confirmation as used, and forgets those whose state has
-    /// ended at `now` (they are refused as too late).
+    /// ended at `now` (a time from `Sends::now`: they are refused as too
+    /// late from then on).
     fn use_up(&mut self, confirmed: &Opened, now: i64) {
         self.used.retain(|_, expires| *expires > now);
         self.used.insert(confirmed.mark.clone(), confirmed.expires);
@@ -563,7 +575,13 @@ pub async fn send_draft(
     // The draft as the rules read it (`check_draft` read it the same way).
     let text = draft_text(email).ok_or(ToolError::Upstream)?;
     let digest = mail_confirm::digest(&text);
+    // The time is read here, under the lock: an answer that waited for
+    // other sends past its time is too late.
+    let now = sends.now(ctx.unix_now());
     match &confirmed {
+        Some(opened) if now >= opened.expires => {
+            return Err(not_confirmed(caller.name, id, Unconfirmed::Expired));
+        }
         // The yes was for the draft the person was shown: the id says
         // which message, the digest that it still is that message.
         Some(opened) if opened.digest != digest => {
@@ -607,7 +625,7 @@ pub async fn send_draft(
     }
     // A confirmation is for one submission, whatever becomes of it.
     if let Some(opened) = &confirmed {
-        sends.use_up(opened, ctx.unix_now());
+        sends.use_up(opened, now);
     }
     let moved = json!({"mailboxIds": {sent: true}, "keywords/$draft": null});
     let (submission_id, draft_after) =
