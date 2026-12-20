@@ -462,6 +462,19 @@ On top of the read set [T]:
   Message-ID, Date, MIME-Version, Content-Type, Content-Transfer-Encoding,
   plus Cc, Bcc, In-Reply-To and References when given; no `X-` header.
   A reply with `inReplyTo`/`references` joins the original's thread.
+- **A stored draft can hold more than JMAP shows** [T: `tests/mail_send.rs`]:
+  of two `Subject` or `To` headers `Email/get` reports the last, of two
+  `From` headers one that passes for the account's, `replyTo` is `[]` when
+  a second `Reply-To` is an empty group, a group name
+  (`"text": Bob <bob@example.com>;`) and a comment are dropped from the
+  parsed address, and `Sender`, `Resent-*`, `Disposition-Notification-To`
+  and `X-` headers are not among the parsed properties at all. Stalwart
+  submits the message as stored, so all of it is delivered. `send_draft`
+  therefore reads the raw `headers` and sends only a draft whose header
+  names are among the twelve above, each once, and whose `From`, `To`, `Cc`
+  and `Bcc` values have no `( ) : ; [ ] \` outside a quoted name or an
+  address in angle brackets. Stalwart writes a name as a quoted string or
+  as a base64 encoded word, so `create_draft`'s own drafts pass [T].
 - **A draft's `Message-ID`** is 128 random bits at the domain of `From`.
   `create_draft` does not look for an earlier draft of the same request: a
   repeated call writes a second draft.

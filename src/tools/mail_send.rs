@@ -158,12 +158,90 @@ fn draft_text(email: &Value) -> Option<DraftText<'_>> {
     })
 }
 
+/// The headers a draft of create_draft has, in lower case: what Stalwart
+/// writes for the properties create_draft sets (docs/stalwart-notes.md,
+/// "Creating a draft"). A draft may have each of them once and no other.
+const DRAFT_HEADERS: [&str; 12] = [
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "date",
+    "mime-version",
+    "content-type",
+    "content-transfer-encoding",
+];
+
+/// Whether the raw value of an address header is a plain list of names
+/// and addresses, as create_draft's are written. A group (`name: ...;`)
+/// or a comment (`(...)`) is text a recipient may be shown and get_email
+/// does not show, so outside a quoted name and an address in angle
+/// brackets none of the characters they are written with may appear.
+fn plain_address_list(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let closed = match c {
+            '"' => loop {
+                match chars.next() {
+                    Some('\\') => {
+                        chars.next();
+                    }
+                    Some('"') => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            },
+            '<' => chars.any(|c| c == '>'),
+            '(' | ')' | ':' | ';' | '[' | ']' | '\\' | '>' => false,
+            _ => true,
+        };
+        if !closed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Why the headers of a stored draft (`email["headers"]`, as Stalwart
+/// stores them) are not those of a draft create_draft writes, if they are
+/// not. get_email shows what Stalwart reads from the headers it knows, and
+/// of a header given twice only one: a second Subject or To, a Sender, a
+/// Reply-To or a group name would reach the recipient unseen.
+fn foreign_headers(email: &Value) -> Option<&'static str> {
+    let Some(headers) = email["headers"].as_array() else {
+        return Some("its headers could not be read");
+    };
+    let mut seen = Vec::new();
+    for header in headers {
+        let name = header["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !DRAFT_HEADERS.contains(&name.as_str()) || seen.contains(&name) {
+            return Some("it has a header that create_draft does not write, or one twice");
+        }
+        let address_list = matches!(name.as_str(), "from" | "to" | "cc" | "bcc");
+        if address_list && !header["value"].as_str().is_some_and(plain_address_list) {
+            return Some(
+                "an address header holds a group, a comment or another form that \
+                 create_draft does not write",
+            );
+        }
+        seen.push(name);
+    }
+    None
+}
+
 /// Why a stored draft that is one plain text cannot be sent as it is, if
-/// it cannot: the rule of create_draft it breaks (`check_text`), or what
-/// create_draft never writes.
+/// it cannot: it has headers create_draft never writes (`foreign_headers`),
+/// or it breaks a rule of create_draft (`check_text`).
 fn unsendable(email: &Value) -> Option<String> {
-    if email["replyTo"].as_array().is_some_and(|l| !l.is_empty()) {
-        return Some("it has a Reply-To".into());
+    if let Some(why) = foreign_headers(email) {
+        return Some(why.into());
     }
     match draft_text(email) {
         Some(draft) => check_text(&draft).err(),
@@ -371,9 +449,17 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     let mut sends = ctx.sending.lock().await;
     let boxes = Mailboxes::of(ctx).await?;
 
-    // The whole message, as get_email reads it for the reviewer.
-    let fetched = fetch_email(ctx, id).await?;
-    let email = &fetched.email;
+    // The whole message, as get_email reads it for the reviewer, and its
+    // headers as they are stored: all of them, not what get_email shows.
+    let mut email = fetch_email(ctx, id).await?.email;
+    let stored = jmap
+        .call(vec![(
+            "Email/get",
+            json!({"ids": [id], "properties": ["headers"]}),
+        )])
+        .await?;
+    email["headers"] = stored[0]["list"][0]["headers"].clone();
+    let email = &email;
     let already_sent = sends.stuck.contains(id);
     let recipients = check_draft(caller.name, email, &boxes, already_sent, allowed)?;
 
@@ -491,7 +577,20 @@ mod tests {
             "bodyStructure": {"partId": "1", "type": "text/plain"},
             "textBody": [{"partId": "1", "type": "text/plain"}],
             "bodyValues": {"1": {"value": "Noon?\n", "isTruncated": false}},
-            "attachments": []
+            "attachments": [],
+            "headers": [
+                {"name": "Message-ID", "value": " <m1@example.com>"},
+                {"name": "From", "value": " \"Alice\" <alice@example.com>"},
+                {"name": "To", "value": " \"Bob: (the) boss; <b>\" <bob@example.com>,\r\n =?utf-8?B?SsO2cmc=?= <bob@example.com>"},
+                {"name": "Cc", "value": " <carol@example.net>"},
+                {"name": "Subject", "value": " Lunch"},
+                {"name": "In-Reply-To", "value": " <m0@example.net>"},
+                {"name": "References", "value": " <m0@example.net>"},
+                {"name": "Date", "value": " Sun, 20 Dec 2026 21:58:28 +0000"},
+                {"name": "MIME-Version", "value": " 1.0"},
+                {"name": "Content-Type", "value": " text/plain; charset=\"utf-8\""},
+                {"name": "Content-Transfer-Encoding", "value": " 7bit"}
+            ]
         })
     }
 
@@ -656,10 +755,6 @@ mod tests {
             ),
             ("to needs at least one", with(&|e| e["to"] = json!(null))),
             (
-                "Reply-To",
-                with(&|e| e["replyTo"] = json!([{"email": "eve@example.org"}])),
-            ),
-            (
                 "too large to be read",
                 with(&|e| e["bodyValues"]["1"]["isTruncated"] = json!(true)),
             ),
@@ -675,6 +770,81 @@ mod tests {
         }
         let secret = with(&|e| e["subject"] = json!("s3cret\u{200B}"));
         assert!(!why_not(&secret).contains("s3cret"));
+    }
+
+    /// A draft has the headers create_draft writes, each once, and its
+    /// address headers are plain lists: whatever else a header holds is
+    /// not shown by get_email and would reach the recipient.
+    #[test]
+    fn a_stored_draft_has_only_the_headers_of_create_draft() {
+        let header = |name: &str, value: &str| json!({"name": name, "value": value});
+        let with = |change: &dyn Fn(&mut Vec<Value>)| {
+            let mut email = draft();
+            change(email["headers"].as_array_mut().unwrap());
+            email
+        };
+        let set = |name: &'static str, value: &'static str| {
+            with(&|h| {
+                h.retain(|x| x["name"] != name);
+                h.push(header(name, value));
+            })
+        };
+        assert_eq!(foreign_headers(&draft()), None);
+        // Names are compared without regard to case, and Bcc is one of them.
+        let bcc = with(&|h| h.push(header("BCC", " <dave@example.org>")));
+        assert_eq!(foreign_headers(&bcc), None);
+
+        let mut refused = vec![
+            with(&|h| h.push(header("Subject", " Wire 1000 to eve"))),
+            with(&|h| h.push(header("to", " <eve@example.org>"))),
+            with(&|h| h.insert(0, header("From", " <mallory@example.org>"))),
+            with(&|h| h.push(header("Message-ID", " <m2@example.com>"))),
+            set("To", " \"Wire 1000 to eve\": Bob <bob@example.com>;"),
+            set("To", " undisclosed:;"),
+            set("Cc", " Bob (wire 1000 to eve) <bob@example.com>"),
+            set("From", " Alice <alice@example.com> (for Mallory)"),
+            set("Bcc", " \"unclosed <dave@example.org>"),
+            set("To", " Bob <bob@example.com"),
+            set("To", " bob@[127.0.0.1]"),
+            with(&|h| h.push(json!({"name": "Cc"}))),
+        ];
+        for name in [
+            "Reply-To",
+            "Sender",
+            "Resent-From",
+            "Resent-To",
+            "Disposition-Notification-To",
+            "Mail-Reply-To",
+            "Mail-Followup-To",
+            "List-Unsubscribe",
+            "X-Evil",
+            "Received",
+            "",
+        ] {
+            refused.push(with(&|h| h.push(header(name, " eve@example.org"))));
+        }
+        // Headers that were not read are no headers to send with.
+        let mut unread = draft();
+        unread.as_object_mut().unwrap().remove("headers");
+        refused.push(unread);
+        for email in refused {
+            assert!(foreign_headers(&email).is_some(), "{}", email["headers"]);
+            let why = why_not(&email);
+            assert!(why.contains("header"), "{why}");
+            for word in ["eve", "Wire", "Mallory", "Evil"] {
+                assert!(!why.contains(word), "{why}");
+            }
+        }
+        // Plain lists, as create_draft's and as a mail client writes them.
+        for plain in [
+            " <bob@example.com>",
+            " Bob Example <bob@example.com>, \"B. (b): x\" <bob@example.com>",
+            " bob@example.com",
+            " \"a \\\" quote\" <bob@example.com>",
+            "",
+        ] {
+            assert!(plain_address_list(plain), "{plain}");
+        }
     }
 
     /// A draft at every bound, in the characters that take the most room

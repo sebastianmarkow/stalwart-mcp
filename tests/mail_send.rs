@@ -881,6 +881,144 @@ async fn delete_racing_a_send_never_destroys_the_sent_message() {
     }
 }
 
+/// I1: a draft another client stored can carry headers that create_draft
+/// never writes and get_email never shows: a second Subject or To, a
+/// Sender, a Reply-To, a group name, a comment. The recipient would get
+/// what the reviewer did not see, so none of them is sent.
+#[tokio::test]
+async fn a_draft_with_headers_create_draft_does_not_write_is_not_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, _writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    const FROM: &str = "From: Alice Example <alice@example.com>\r\n";
+    const TO: &str = "To: Bob Example <bob@example.com>\r\n";
+    let extra = |subject: &str, header: &str| {
+        (
+            subject.to_string(),
+            format!("{FROM}{TO}Subject: {subject}\r\n{header}\r\n"),
+        )
+    };
+    let mut cases = vec![
+        (
+            "Probe: lunch dup".to_string(),
+            format!("{FROM}{TO}Subject: Probe: wire 1000 to eve\r\nSubject: Probe: lunch dup\r\n"),
+        ),
+        (
+            "Probe: two to".to_string(),
+            format!("{FROM}To: Eve <eve@example.org>\r\n{TO}Subject: Probe: two to\r\n"),
+        ),
+        (
+            "Probe: two from".to_string(),
+            format!(
+                "From: Mallory <mallory@example.org>\r\n{FROM}{TO}Subject: Probe: two from\r\n"
+            ),
+        ),
+        (
+            "Probe: group".to_string(),
+            format!(
+                "{FROM}To: \"Wire 1000 to eve\": Bob <bob@example.com>;\r\nSubject: Probe: group\r\n"
+            ),
+        ),
+        (
+            "Probe: comment".to_string(),
+            format!(
+                "{FROM}To: Bob (wire 1000 to eve) <bob@example.com>\r\nSubject: Probe: comment\r\n"
+            ),
+        ),
+        extra(
+            "Probe: reply to twice",
+            "Reply-To: eve@example.org\r\nReply-To: undisclosed:;",
+        ),
+    ];
+    for (n, header) in [
+        "Reply-To: eve@example.org",
+        "Sender: Mallory <mallory@example.org>",
+        "Resent-From: mallory@example.org",
+        "Resent-To: eve@example.org",
+        "Disposition-Notification-To: eve@example.org",
+        "Mail-Reply-To: eve@example.org",
+        "Mail-Followup-To: eve@example.org",
+        "List-Unsubscribe: <https://example.org/u>",
+        "X-Evil: hidden\u{200B}text",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases.push(extra(&format!("Probe: extra header {n}"), header));
+    }
+    for (n, (subject, headers)) in cases.iter().enumerate() {
+        let id = foreign_draft(
+            s,
+            &format!("{headers}Message-ID: <probe-{n}@example.com>\r\n"),
+        )
+        .await;
+        let out = refused(&sender, "send_draft", json!({"id": id}), "not_sendable").await;
+        // The refusal quotes nothing of the draft.
+        for word in ["eve", "wire", "Mallory", "Evil"] {
+            assert!(!out.to_string().contains(word), "{subject}: {out}");
+        }
+        still_a_draft(s, mail, &id).await;
+    }
+    // One look at bob's inbox per draft, after the time a delivery takes.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (subject, _) in &cases {
+        assert_eq!(bob_has(s, subject, 1, 0).await, 0, "{subject}");
+    }
+}
+
+/// The other side of I1: every header create_draft writes is one
+/// send_draft takes, in one draft: all three recipient lists, names that
+/// need quoting or encoding, and the headers of a reply. (One send: Stalwart
+/// slows deliveries down when this file sends many more.)
+#[tokio::test]
+async fn a_draft_of_create_draft_with_every_header_is_sent() {
+    let (s, mail) = stalwart().await;
+    let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
+    let subject = "Send: every header: ü";
+    let id = draft(
+        &writer,
+        json!({
+            "to": [
+                {"email": "bob@example.com", "name": "Bob: (the) boss; \"q\" <x>, y"},
+                {"email": "bob@example.com", "name": "Jörg: (ü); <z>"}
+            ],
+            "cc": [{"email": "bob@example.com"}],
+            "bcc": [{"email": "bob@example.com", "name": "B"}],
+            "subject": subject,
+            "body": "Grüße\n",
+            "reply_to_email_id": mail.plain.id
+        }),
+    )
+    .await;
+    let stored = s.email(&id, &["headers"]).await;
+    let mut names: Vec<&str> = stored["headers"]
+        .as_array()
+        .expect("headers")
+        .iter()
+        .filter_map(|h| h["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "Bcc",
+            "Cc",
+            "Content-Transfer-Encoding",
+            "Content-Type",
+            "Date",
+            "From",
+            "In-Reply-To",
+            "MIME-Version",
+            "Message-ID",
+            "References",
+            "Subject",
+            "To"
+        ],
+        "what Stalwart writes for a draft of create_draft, and nothing else"
+    );
+    ok(&sender, "send_draft", json!({"id": id})).await;
+    assert_eq!(bob_has(s, subject, 1, 5).await, 1);
+}
+
 /// One set of rules on both sides: what create_draft takes, send_draft
 /// sends, also with no text at all and at the bounds of name and body.
 #[tokio::test]
@@ -889,10 +1027,9 @@ async fn what_create_draft_writes_can_be_sent() {
     let (_server, writer, sender) = connect(ALLOW_EXAMPLE_COM).await;
     let cases = [
         ("Send: rules, no text", String::new()),
-        ("Send: rules, lines", "one\n\n\ttwo\n".to_string()),
         (
             "Send: rules, at the bound",
-            format!("{}\n\tend", "\"".repeat(29_995)),
+            format!("one\n\n{}\n\tend", "\"".repeat(29_990)),
         ),
     ];
     for (subject, body) in cases {

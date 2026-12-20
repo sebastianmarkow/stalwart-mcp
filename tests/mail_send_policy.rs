@@ -66,6 +66,12 @@ fn answer(state: &mut State, name: &str, args: &Value, id: &Value) -> Result<Vec
             email["bodyStructure"] = json!({"partId": "1", "type": "text/plain", "subParts": null});
             email["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
             email["bodyValues"] = json!({"1": {"value": "Noon?\n", "isTruncated": false}});
+            email["headers"] = json!([
+                {"name": "From", "value": " \"Alice\" <alice@example.com>"},
+                {"name": "To", "value": " <bob@example.com>"},
+                {"name": "Message-ID", "value": " <draft1@example.com>"},
+                {"name": "Date", "value": " Mon, 02 Nov 2026 09:00:00 +0000"}
+            ]);
             email["attachments"] = json!([]);
             email["mailboxIds"] = if state.moved {
                 json!({"ms": true})
