@@ -635,6 +635,178 @@ async fn apply_update(
 mod tests {
     use super::*;
 
+    /// The arguments of create_draft as the tool reads and checks them.
+    fn checked(args: Value) -> Result<(), ToolError> {
+        let a: CreateDraftArgs = parse(args)?;
+        check_input(&a)
+    }
+
+    fn bob() -> Value {
+        json!([{"email": "bob@example.com", "name": "Bob Example"}])
+    }
+
+    fn spread(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"email": format!("s{i}@example.com")}))
+            .collect()
+    }
+
+    #[test]
+    fn input_out_of_bounds_is_invalid_argument() {
+        let cases = [
+            (
+                "51 recipients",
+                json!({"to": spread(51), "subject": "s", "body": "x"}),
+            ),
+            (
+                "51 recipients over to, cc and bcc",
+                json!({"to": spread(17), "cc": spread(17), "bcc": spread(17), "body": "x"}),
+            ),
+            ("no recipient", json!({"to": [], "body": "x"})),
+            (
+                "subject of 1,001 characters",
+                json!({"to": bob(), "subject": "s".repeat(1001), "body": "x"}),
+            ),
+            (
+                "CR in the subject",
+                json!({"to": bob(), "subject": "Hello\rBcc: eve@example.org", "body": "x"}),
+            ),
+            (
+                "line feed in the subject",
+                json!({"to": bob(), "subject": "Hello\nBcc: eve@example.org", "body": "x"}),
+            ),
+            (
+                "CR in a name",
+                json!({"to": [{"email": "bob@example.com", "name": "Bob\r\nBcc: eve@example.org"}], "body": "x"}),
+            ),
+            (
+                "name of 65 characters",
+                json!({"to": [{"email": "bob@example.com", "name": "n".repeat(65)}], "body": "x"}),
+            ),
+            (
+                "address without @",
+                json!({"to": [{"email": "bob.example.com"}], "body": "x"}),
+            ),
+            (
+                "address with two @",
+                json!({"to": [{"email": "bob@example.com@example.org"}], "body": "x"}),
+            ),
+            (
+                "address with white space",
+                json!({"to": [{"email": "bob @example.com"}], "body": "x"}),
+            ),
+            (
+                "address with a quoted local part",
+                json!({"to": [{"email": "\"bob\"@example.com"}], "body": "x"}),
+            ),
+            (
+                "address with a line break",
+                json!({"cc": [{"email": "bob@example.com\r\nBcc:eve@example.org"}], "to": bob(), "body": "x"}),
+            ),
+            (
+                "address of 255 characters",
+                json!({"bcc": [{"email": format!("{}@example.com", "b".repeat(243))}], "to": bob(), "body": "x"}),
+            ),
+            (
+                "body of 30,001 characters",
+                json!({"to": bob(), "body": "b".repeat(30_001)}),
+            ),
+            (
+                "control character in the body",
+                json!({"to": bob(), "body": "a\u{0}b"}),
+            ),
+            (
+                "carriage return in the body",
+                json!({"to": bob(), "body": "a\r\nb"}),
+            ),
+            (
+                "unknown argument",
+                json!({"to": bob(), "body": "x", "html": "<b>x</b>"}),
+            ),
+            ("no body", json!({"to": bob(), "subject": "s"})),
+        ];
+        for (what, args) in cases {
+            assert!(
+                matches!(checked(args), Err(ToolError::InvalidArgument(_))),
+                "{what}"
+            );
+        }
+        // At the bounds it passes: 50 recipients, a name of 64, 1,000 and
+        // 30,000 characters, line feeds and tabs in the body.
+        let mut to = spread(17);
+        to[0]["name"] = json!("n".repeat(64));
+        let at_the_bounds = json!({
+            "to": to, "cc": spread(17), "bcc": spread(16),
+            "subject": "s".repeat(1000),
+            "body": format!("{}\n\tend", "b".repeat(29_995))
+        });
+        assert_eq!(checked(at_the_bounds), Ok(()));
+    }
+
+    /// What get_email would strip before a reviewer sees it does not get
+    /// into a draft, in any field: tag characters, zero-width and
+    /// bidirectional controls, selectors and joiners where no emoji needs
+    /// them, the other default-ignorable code points, blanks that show
+    /// nothing, a pile of combining marks.
+    #[test]
+    fn characters_a_reviewer_cannot_see_are_refused() {
+        let hidden = [
+            "\u{E0049}\u{E0067}",
+            "\u{200B}",
+            "\u{202E}",
+            "\u{FE0F}\u{FE0F}",
+            "\u{200D}",
+            "\u{E0100}",
+            "\u{AD}",
+            "\u{2060}",
+            "\u{FE0F}",
+            "\u{FE0E}",
+            "\u{34F}",
+            "\u{17B5}",
+            "\u{1BCA1}",
+            "\u{1D175}",
+            "\u{E0080}",
+            "\u{E01F0}",
+            "\u{2800}",
+            "\u{FFFC}",
+            "\u{13431}",
+            "\u{301}\u{301}\u{301}\u{301}\u{301}",
+        ];
+        for h in hidden {
+            let cases = [
+                (
+                    "body",
+                    json!({"to": bob(), "body": format!("Hello{h} Bob")}),
+                ),
+                (
+                    "subject",
+                    json!({"to": bob(), "subject": format!("Hello{h}"), "body": "x"}),
+                ),
+                (
+                    "name",
+                    json!({"to": [{"email": "bob@example.com", "name": format!("Bob{h}")}], "body": "x"}),
+                ),
+                (
+                    "address",
+                    json!({"to": bob(), "cc": [{"email": format!("bo{h}b@example.com")}], "body": "x"}),
+                ),
+            ];
+            for (field, args) in cases {
+                assert!(
+                    matches!(checked(args), Err(ToolError::InvalidArgument(_))),
+                    "{field} {h:?}"
+                );
+            }
+        }
+        // The messages name the field and the rule, never the value.
+        let secret = json!({"to": bob(), "subject": "s3cret\u{200B}", "body": "x"});
+        let Err(ToolError::InvalidArgument(message)) = checked(secret) else {
+            panic!("refused");
+        };
+        assert!(message.starts_with("subject"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+    }
+
     #[test]
     fn reply_subject_gets_one_re() {
         assert_eq!(

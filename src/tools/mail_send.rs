@@ -515,3 +515,196 @@ pub async fn send_draft(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Va
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxes() -> Mailboxes {
+        Mailboxes::new(vec![
+            ("d".into(), Some("drafts".into())),
+            ("s".into(), Some("sent".into())),
+            ("i".into(), Some("inbox".into())),
+        ])
+    }
+
+    /// A draft as `Email/get` returns one that may be sent.
+    fn draft() -> Value {
+        json!({
+            "id": "m1",
+            "mailboxIds": {"d": true},
+            "keywords": {"$draft": true, "$seen": true},
+            "from": [{"name": "Alice", "email": "alice@example.com"}],
+            "to": [{"name": "Bob", "email": "bob@example.com"}],
+            "cc": [{"name": null, "email": "carol@example.net"}],
+            "subject": "Lunch",
+            "bodyStructure": {"partId": "1", "type": "text/plain"},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Noon?\n", "isTruncated": false}},
+            "attachments": []
+        })
+    }
+
+    fn allowed(entries: &[&str]) -> Vec<AllowedRecipient> {
+        let list: Vec<String> = entries.iter().map(|e| format!("{e:?}")).collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app-password"), "app-password\n").unwrap();
+        let toml = format!(
+            "default_timezone = \"UTC\"\nmail.send_allowed_recipients = [{}]\n\
+             [stalwart]\nurl = \"https://mail.example.com\"\n\
+             username = \"alice@example.com\"\npassword_file = \"app-password\"\n\
+             [[keys]]\nname = \"k\"\nsha256 = \"{}\"\nmail = \"send\"\n",
+            list.join(", "),
+            "0".repeat(64)
+        );
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let cfg = crate::config::Config::load(&path).unwrap();
+        cfg.mail.send_allowed_recipients.clone().unwrap()
+    }
+
+    fn check(
+        email: &Value,
+        already_sent: bool,
+        list: &[&str],
+    ) -> Result<Vec<String>, &'static str> {
+        match check_draft("k", email, &boxes(), already_sent, &allowed(list)) {
+            Ok(recipients) => Ok(recipients.addresses),
+            Err(ToolError::Refused { reason, .. }) => Err(reason),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    const EVERYONE: &[&str] = &["*"];
+
+    #[test]
+    fn a_plain_draft_to_allowed_recipients_passes() {
+        assert_eq!(
+            check(&draft(), false, &["bob@example.com", "*@example.net"]),
+            Ok(vec![
+                "bob@example.com".to_string(),
+                "carol@example.net".to_string()
+            ])
+        );
+        // An address named twice, in any case, goes into the envelope once.
+        let mut twice = draft();
+        twice["bcc"] = json!([{"email": "BOB@example.com"}]);
+        assert_eq!(
+            check(&twice, false, EVERYONE),
+            Ok(vec![
+                "bob@example.com".to_string(),
+                "carol@example.net".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn only_a_draft_not_sent_before_is_sent() {
+        // In Drafts without the keyword, or with the keyword elsewhere.
+        let mut filed = draft();
+        filed["keywords"] = json!({"$seen": true});
+        assert_eq!(check(&filed, false, EVERYONE), Err("not_a_draft"));
+        let mut stray = draft();
+        stray["mailboxIds"] = json!({"i": true});
+        assert_eq!(check(&stray, false, EVERYONE), Err("not_a_draft"));
+        assert_eq!(check(&draft(), true, EVERYONE), Err("already_sent"));
+        // What is no draft is told nothing else about itself.
+        assert_eq!(
+            check(&stray, true, &["nobody@example.org"]),
+            Err("not_a_draft")
+        );
+    }
+
+    #[test]
+    fn only_one_plain_text_is_sent() {
+        let mut html = draft();
+        html["bodyStructure"] = json!({"partId": "1", "type": "text/html"});
+        let mut both = draft();
+        both["bodyStructure"] = json!({"type": "multipart/alternative", "subParts": [
+            {"partId": "1", "type": "text/plain"},
+            {"partId": "2", "type": "text/html"}
+        ]});
+        let mut attached = draft();
+        attached["attachments"] = json!([{"name": "a.pdf", "type": "application/pdf", "size": 3}]);
+        let mut unknown = draft();
+        unknown.as_object_mut().unwrap().remove("bodyStructure");
+        for (what, email) in [
+            ("html", html),
+            ("two versions", both),
+            ("attachment", attached),
+            ("no structure", unknown),
+        ] {
+            assert_eq!(
+                check(&email, false, EVERYONE),
+                Err("not_plain_text"),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_characters_anywhere_a_reviewer_looks_are_refused() {
+        let mut subject = draft();
+        subject["subject"] = json!("Lunch\u{200B}");
+        let mut name = draft();
+        name["to"][0]["name"] = json!("Bob\u{202E}");
+        let mut body = draft();
+        body["bodyValues"]["1"]["value"] = json!("Noon?\u{E0049}");
+        for (what, email) in [("subject", subject), ("name", name), ("body", body)] {
+            assert_eq!(
+                check(&email, false, EVERYONE),
+                Err("hidden_characters"),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_recipient_has_to_be_allowed() {
+        let mut nobody = draft();
+        nobody["to"] = json!([]);
+        nobody["cc"] = json!(null);
+        assert_eq!(check(&nobody, false, EVERYONE), Err("no_recipients"));
+
+        let mut many = draft();
+        many["to"] = (0..=MAX_RECIPIENTS)
+            .map(|i| json!({"email": format!("r{i}@example.com")}))
+            .collect();
+        many["cc"] = json!(null);
+        assert_eq!(check(&many, false, EVERYONE), Err("too_many_recipients"));
+
+        // One recipient off the list refuses the whole draft.
+        assert_eq!(
+            check(&draft(), false, &["bob@example.com"]),
+            Err("recipient_not_allowed")
+        );
+        assert_eq!(
+            check(&draft(), false, &["*@example.com"]),
+            Err("recipient_not_allowed")
+        );
+        // An entry without a usable address is allowed by no list.
+        let mut unusable = draft();
+        unusable["bcc"] = json!([{"name": "Dave", "email": "dave at example.org"}]);
+        assert_eq!(
+            check(&unusable, false, EVERYONE),
+            Err("recipient_not_allowed")
+        );
+    }
+
+    /// The count is the server's for the day: taken before a submission,
+    /// given back for one Stalwart did not take, and started again the
+    /// next day.
+    #[test]
+    fn sends_are_counted_per_day() {
+        let day = |n| chrono::NaiveDate::from_ymd_opt(2027, 3, n).unwrap();
+        let mut sends = Sends::default();
+        assert!(sends.take(day(1), 2));
+        assert!(sends.take(day(1), 2));
+        assert!(!sends.take(day(1), 2), "the day's two are used");
+        sends.give_back();
+        assert!(sends.take(day(1), 2), "one was given back");
+        assert!(!sends.take(day(1), 2));
+        assert!(sends.take(day(2), 2), "a new day");
+        assert_eq!(sends.count, 1);
+    }
+}

@@ -50,7 +50,7 @@ pub(crate) struct Mailboxes {
 
 impl Mailboxes {
     #[cfg(test)]
-    pub(super) fn new(roles: Vec<(String, Option<String>)>) -> Mailboxes {
+    pub(in crate::tools) fn new(roles: Vec<(String, Option<String>)>) -> Mailboxes {
         Mailboxes {
             roles: std::sync::Arc::new(roles),
         }

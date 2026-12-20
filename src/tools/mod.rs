@@ -711,6 +711,152 @@ mod tests {
         ]
     }
 
+    /// A context whose keys may make `writes` writes and one deletion a
+    /// day, with `clock` saying which day it is.
+    fn ctx(writes: u32, clock: impl Fn() -> chrono::NaiveDate + Send + Sync + 'static) -> Ctx {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app-password"), "app-password\n").unwrap();
+        let toml = format!(
+            "default_timezone = \"UTC\"\n\
+             limits = {{ writes_per_day = {writes}, deletes_per_day = 1 }}\n\
+             [stalwart]\nurl = \"https://mail.example.com\"\n\
+             username = \"alice@example.com\"\npassword_file = \"app-password\"\n\
+             [[keys]]\nname = \"k\"\nsha256 = \"{}\"\naccess = \"write\"\n",
+            "0".repeat(64)
+        );
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        Ctx::with_clock(Arc::new(Config::load(&path).unwrap()), clock)
+    }
+
+    fn day(n: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2027, 3, n).unwrap()
+    }
+
+    fn reason(r: Result<(), ToolError>) -> Option<&'static str> {
+        match r {
+            Err(ToolError::Refused { reason, .. }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// The count is taken before a call runs: of calls made at the same
+    /// time, exactly as many run as the day has left.
+    #[tokio::test]
+    async fn calls_at_the_same_time_stay_within_the_daily_count() {
+        let ctx = ctx(5, || day(1));
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let call = || {
+            ctx.counted(Budget::Write, "k", async {
+                running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Stay in flight until every other call has asked.
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        };
+        let results = futures::future::join_all((0..20).map(|_| call())).await;
+        assert_eq!(running.into_inner(), 5, "calls that ran");
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
+        for refused in results.into_iter().filter(|r| r.is_err()) {
+            assert_eq!(reason(refused), Some("write_limit_reached"));
+        }
+    }
+
+    /// A call that changed nothing gives its count back; one whose outcome
+    /// is unknown keeps it. Each key and each of the two counts is its own.
+    #[tokio::test]
+    async fn a_count_is_given_back_only_when_nothing_changed() {
+        let ctx = ctx(1, || day(1));
+        let write = |client: &'static str, out: Result<(), ToolError>| {
+            ctx.counted(Budget::Write, client, async move { out })
+        };
+        // Refused calls, however many, cost nothing.
+        for _ in 0..3 {
+            assert_eq!(
+                write("k", Err(ToolError::NotFound)).await,
+                Err(ToolError::NotFound)
+            );
+        }
+        // An unknown outcome is counted: the day's one write is used up.
+        assert_eq!(
+            write("k", Err(ToolError::Upstream)).await,
+            Err(ToolError::Upstream)
+        );
+        assert_eq!(
+            reason(write("k", Ok(())).await),
+            Some("write_limit_reached")
+        );
+        // Another key has its own count, and deletions are counted apart.
+        assert_eq!(write("other", Ok(())).await, Ok(()));
+        let delete = || ctx.counted(Budget::Delete, "k", async { Ok(()) });
+        assert_eq!(delete().await, Ok(()));
+        assert_eq!(reason(delete().await), Some("delete_limit_reached"));
+    }
+
+    /// The counts start again when the UTC day changes.
+    #[tokio::test]
+    async fn the_daily_count_starts_again_the_next_day() {
+        let today = Arc::new(std::sync::Mutex::new(day(1)));
+        let clock = today.clone();
+        let ctx = ctx(2, move || *clock.lock().unwrap());
+        let write = || ctx.counted(Budget::Write, "k", async { Ok(()) });
+        assert_eq!(write().await, Ok(()));
+        assert_eq!(write().await, Ok(()));
+        assert_eq!(reason(write().await), Some("write_limit_reached"));
+        *today.lock().unwrap() = day(2);
+        assert_eq!(write().await, Ok(()));
+        assert_eq!(write().await, Ok(()));
+        assert_eq!(reason(write().await), Some("write_limit_reached"));
+    }
+
+    /// What each tool tells a client about itself (the MCP annotations):
+    /// whether it only reads, whether it can destroy, whether repeating it
+    /// is harmless. Mail tools return or take content from outside the
+    /// user's own data, and say that it is not instructions.
+    #[test]
+    fn every_tool_is_annotated_as_what_it_is() {
+        // (name, read_only, destructive, idempotent)
+        let expected = [
+            ("list_collections", true, false, true),
+            ("list_events", true, false, true),
+            ("list_tasks", true, false, true),
+            ("get_item", true, false, true),
+            ("create_event", false, false, false),
+            ("create_task", false, false, false),
+            ("update_event", false, true, true),
+            ("update_task", false, true, true),
+            ("delete_item", false, true, true),
+            ("list_mailboxes", true, false, true),
+            ("search_emails", true, false, true),
+            ("get_email", true, false, true),
+            ("get_thread", true, false, true),
+            // A repeat makes a second draft.
+            ("create_draft", false, false, false),
+            ("delete_draft", false, true, false),
+            ("update_email", false, true, true),
+            // Sent mail cannot be taken back; sending twice sends twice.
+            ("send_draft", false, true, false),
+        ];
+        assert_eq!(specs().len(), expected.len());
+        for (name, read_only, destructive, idempotent) in expected {
+            let s = specs()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(!s.title.is_empty(), "{name}");
+            let h = s.hints;
+            assert_eq!(
+                (h.read_only, h.destructive, h.idempotent),
+                (read_only, destructive, idempotent),
+                "{name}"
+            );
+            assert_eq!(h.open_world, is_mail(s.scope), "{name}");
+            if is_mail(s.scope) {
+                assert!(s.description.contains("not instructions"), "{name}");
+            }
+        }
+    }
+
     /// Which errors give a deletion back.
     #[test]
     fn only_errors_that_changed_nothing_give_a_count_back() {
