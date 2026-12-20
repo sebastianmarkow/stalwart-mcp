@@ -25,7 +25,7 @@ struct Args {
     collection_ids: Option<Vec<String>>,
     /// Case-insensitive text to find in summary or location.
     text: Option<String>,
-    /// Maximum number of events (default 100, at most 500).
+    /// Maximum number of events: 1 to 500 (default 100).
     limit: Option<u32>,
 }
 
@@ -65,7 +65,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         tz,
         needle: args.text.as_deref().map(str::to_lowercase),
     };
-    let limit = limit(args.limit);
+    let limit = limit(args.limit)?;
     let collections = selected_collections(ctx, caller, args.collection_ids, Comp::Event).await?;
     let dav = ctx.dav().await?;
 

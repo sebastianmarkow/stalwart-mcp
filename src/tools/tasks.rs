@@ -36,7 +36,7 @@ struct Args {
     collection_ids: Option<Vec<String>>,
     /// Case-insensitive text to find in the summary or description.
     text: Option<String>,
-    /// Maximum number of tasks (default 100, at most 500).
+    /// Maximum number of tasks: 1 to 500 (default 100).
     limit: Option<u32>,
     /// Number of tasks to skip, for the next page (see total).
     offset: Option<u32>,
@@ -65,7 +65,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         .as_deref()
         .map(|d| crate::time::parse_bound(d, tz))
         .transpose()?;
-    let limit = limit(args.limit);
+    let limit = limit(args.limit)?;
     let needle = args.text.as_deref().map(str::to_lowercase);
     let collections = selected_collections(ctx, caller, args.collection_ids, Comp::Task).await?;
     let dav = ctx.dav().await?;

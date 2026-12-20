@@ -83,8 +83,15 @@ pub(super) async fn selected_collections(
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
 
-pub(super) fn limit(arg: Option<u32>) -> usize {
-    arg.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
+/// The limit asked for, or the default; one out of range is refused.
+pub(super) fn limit(arg: Option<u32>) -> Result<usize, ToolError> {
+    let limit = arg.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(ToolError::invalid(format!(
+            "limit must be between 1 and {MAX_LIMIT}"
+        )));
+    }
+    Ok(limit as usize)
 }
 
 /// Whether one of `fields` holds `needle` (in lower case); every entry
@@ -118,4 +125,24 @@ pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, T
         out.push(json!({"id": id, "name": c.name, "color": c.color, "holds": holds}));
     }
     Ok(json!({"collections": out}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A limit out of range is refused, as the mail tools refuse theirs,
+    /// not quietly replaced by another.
+    #[test]
+    fn limit_out_of_range_is_invalid_argument() {
+        assert_eq!(limit(None), Ok(DEFAULT_LIMIT as usize));
+        assert_eq!(limit(Some(1)), Ok(1));
+        assert_eq!(limit(Some(MAX_LIMIT)), Ok(MAX_LIMIT as usize));
+        for out_of_range in [0, MAX_LIMIT + 1, u32::MAX] {
+            assert!(
+                matches!(limit(Some(out_of_range)), Err(ToolError::InvalidArgument(m)) if m.contains("between 1 and 500")),
+                "{out_of_range}"
+            );
+        }
+    }
 }
