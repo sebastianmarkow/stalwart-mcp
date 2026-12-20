@@ -15,7 +15,6 @@
 mod collections;
 mod events;
 pub(crate) mod item;
-#[macro_use]
 mod mail;
 mod mail_send;
 mod mail_write;
@@ -436,10 +435,64 @@ pub fn changed_nothing(e: &ToolError) -> bool {
     )
 }
 
+/// Longest description of a tool. A client reads every description on
+/// every connection, so one says what the tool does, what it needs and
+/// what an agent must or must not do, and nothing a result says itself.
+#[cfg(test)]
+const MAX_DESCRIPTION_CHARS: usize = 500;
+
 fn schema<T: schemars::JsonSchema>() -> Map<String, Value> {
-    match serde_json::to_value(schemars::schema_for!(T)) {
-        Ok(Value::Object(m)) => m,
+    let mut schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
+    slim(&mut schema);
+    match schema {
+        Value::Object(m) => m,
         _ => Map::new(),
+    }
+}
+
+/// Takes out of a generated schema what a client does not need: the
+/// dialect, the name of the Rust type, number formats and the bounds that
+/// only repeat them, and "or null" for a field that may be absent. Such a
+/// field stays optional, and a null given for it is still read as absent
+/// (`Option` takes both).
+fn slim(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            for key in ["$schema", "title", "format"] {
+                object.remove(key);
+            }
+            for (key, bound) in [("minimum", 0), ("maximum", 255)] {
+                if object.get(key) == Some(&Value::from(bound)) {
+                    object.remove(key);
+                }
+            }
+            if let Some(Value::Array(types)) = object.get_mut("type") {
+                types.retain(|t| t != "null");
+                if let [only] = types.as_slice() {
+                    object["type"] = only.clone();
+                }
+            }
+            if let Some(Value::Array(options)) = object.get_mut("anyOf") {
+                options.retain(|o| o["type"] != "null");
+                if options.len() == 1
+                    && let Some(Value::Array(mut options)) = object.remove("anyOf")
+                    && let Some(Value::Object(only)) = options.pop()
+                {
+                    object.extend(only);
+                }
+            }
+            for (key, child) in object.iter_mut() {
+                match child {
+                    // Maps of names to schemas, not schemas themselves.
+                    Value::Object(named) if key == "properties" || key == "$defs" => {
+                        named.values_mut().for_each(slim);
+                    }
+                    other => slim(other),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(slim),
+        _ => {}
     }
 }
 
@@ -790,7 +843,7 @@ mod tests {
     /// What each tool tells a client about itself (the MCP annotations):
     /// whether it only reads, whether it can destroy, whether repeating it
     /// is harmless. Mail tools return or take content from outside the
-    /// user's own data, and say that it is not instructions.
+    /// user's own data.
     #[test]
     fn every_tool_is_annotated_as_what_it_is() {
         // (name, read_only, destructive, idempotent)
@@ -829,10 +882,111 @@ mod tests {
                 "{name}"
             );
             assert_eq!(h.open_world, is_mail(s.scope), "{name}");
-            if is_mail(s.scope) {
-                assert!(s.description.contains("not instructions"), "{name}");
-            }
         }
+    }
+
+    /// A description says what the tool does, what it needs and what an
+    /// agent must do; it is no reference of results and refusals. The one
+    /// sentence that must stay is send_draft's.
+    #[test]
+    fn descriptions_are_short_and_send_draft_asks_for_the_users_yes() {
+        for s in specs() {
+            let chars = s.description.chars().count();
+            assert!(
+                (20..=MAX_DESCRIPTION_CHARS).contains(&chars),
+                "{}: {chars} characters",
+                s.name
+            );
+        }
+        let send = specs().iter().find(|s| s.name == "send_draft").unwrap();
+        assert!(send.description.contains("show the user the draft"));
+        assert!(send.description.contains("explicit yes"));
+    }
+
+    /// Every schema object of a tool's input, with the path to it.
+    fn schema_objects<'a>(
+        path: String,
+        v: &'a Value,
+        out: &mut Vec<(String, &'a Map<String, Value>)>,
+    ) {
+        match v {
+            Value::Object(m) => {
+                out.push((path.clone(), m));
+                for (key, child) in m {
+                    let path = format!("{path}/{key}");
+                    match child {
+                        // Maps of names to schemas, not schemas themselves.
+                        Value::Object(named) if key == "properties" || key == "$defs" => {
+                            for (name, schema) in named {
+                                schema_objects(format!("{path}/{name}"), schema, out);
+                            }
+                        }
+                        other => schema_objects(path, other, out),
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    schema_objects(path.clone(), item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What a schema generator adds and a client does not need is left
+    /// out: the dialect, type names, number formats, the bounds of the
+    /// Rust integer types, and "or null" for a field that may be absent.
+    #[test]
+    fn schemas_carry_no_boilerplate() {
+        for s in specs() {
+            let root = Value::Object((*s.input_schema).clone());
+            let mut objects = Vec::new();
+            schema_objects(s.name.to_string(), &root, &mut objects);
+            for (path, object) in objects {
+                for key in ["$schema", "title", "format"] {
+                    assert!(!object.contains_key(key), "{path}: {key}");
+                }
+                assert_ne!(object.get("minimum"), Some(&json!(0)), "{path}");
+                assert_ne!(object.get("maximum"), Some(&json!(255)), "{path}");
+                let kind = object.get("type");
+                assert!(kind.is_none_or(Value::is_string), "{path}: {kind:?}");
+                assert_ne!(kind, Some(&json!("null")), "{path}");
+            }
+            assert_eq!(root["type"], "object", "{}", s.name);
+            assert_eq!(root["additionalProperties"], false, "{}", s.name);
+        }
+    }
+
+    /// An optional field is still optional once its schema names one type,
+    /// and the shapes that carried "or null" keep the rest of themselves.
+    #[test]
+    fn slimmed_schemas_keep_what_they_say() {
+        let schema_of = |name: &str| {
+            let s = specs().iter().find(|s| s.name == name).unwrap();
+            Value::Object((*s.input_schema).clone())
+        };
+        let event = schema_of("create_event");
+        assert_eq!(event["required"], json!(["summary", "start"]));
+        assert_eq!(event["properties"]["end"]["type"], "string");
+        assert_eq!(
+            event["properties"]["alarms"],
+            json!({
+                "description": "Reminders as minutes before the start, e.g. [15].",
+                "type": "array",
+                "items": {"type": "integer"}
+            })
+        );
+        let task = schema_of("update_task");
+        assert_eq!(task["properties"]["status"]["$ref"], "#/$defs/TaskStatus");
+        assert!(task["properties"]["status"].get("anyOf").is_none());
+        assert_eq!(task["required"], json!(["id", "etag"]));
+        let draft = schema_of("create_draft");
+        assert_eq!(draft["properties"]["cc"]["type"], "array");
+        assert_eq!(
+            draft["$defs"]["Recipient"]["properties"]["name"]["type"],
+            "string"
+        );
     }
 
     /// Which errors give a deletion back.

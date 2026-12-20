@@ -201,9 +201,6 @@ async fn send_draft_is_annotated_as_what_it_is() {
     assert_eq!(a.destructive_hint, Some(true));
     assert_eq!(a.idempotent_hint, Some(false));
     assert_eq!(a.open_world_hint, Some(true));
-    let d = t.description.as_deref().unwrap_or_default();
-    assert!(d.contains("show the user the draft"), "{d}");
-    assert!(d.contains("explicit yes"), "{d}");
 }
 
 #[tokio::test]

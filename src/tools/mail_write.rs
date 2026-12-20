@@ -71,20 +71,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<CreateDraftArgs>(
             "create_draft",
             "Write a draft",
-            concat!(
-                "Write a new message, or a reply, as a draft in the account's Drafts mailbox. \
-                 Nothing is sent: a draft leaves the account only when the user sends it (or \
-                 send_draft does, with a key that may). The body is plain text; the sender is \
-                 the account's own address. Recipients are lists of {email, name} (a name has \
-                 at most 64 characters); to, cc and bcc together hold at most 50. The subject has at most 1,000 characters, the \
-                 body at most 30,000. With reply_to_email_id the draft answers that message: \
-                 it joins its conversation, and without a subject gets \"Re: \" and the \
-                 original's; it quotes nothing and addresses nobody by itself, so name the \
-                 recipients. Every call writes a draft: repeating a call makes a second draft, \
-                 so after an error look in Drafts (search_emails) before calling again. Returns \
-                 the draft as get_email does. Counts toward the key's writes per day. ",
-                untrusted!()
-            ),
+            "Write a new message, or a reply, as a draft in the Drafts mailbox. Nothing is \
+             sent. The body is plain text, and the sender is the account's own address. With \
+             reply_to_email_id the draft joins that conversation and, without a subject, gets \
+             \"Re: \" and the original's; it quotes nothing and addresses nobody by itself, so \
+             name the recipients. Every call writes a draft: after an error, look in Drafts \
+             (search_emails) before calling again.",
             MAIL_WRITE,
             CREATE_DRAFT,
         )
@@ -92,12 +84,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<IdArgs>(
             "delete_draft",
             "Delete a draft",
-            concat!(
-                "Delete a draft for good, by its id. Only drafts can be deleted: any other \
-                 message is refused (not_a_draft). There is no undo. Counts toward the key's \
-                 deletions per day. ",
-                untrusted!()
-            ),
+            "Delete a draft for good. There is no undo. Only drafts can be deleted.",
             DRAFTS_WRITE,
             DELETE_DRAFT,
         )
@@ -105,19 +92,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<UpdateEmailArgs>(
             "update_email",
             "Organise a message",
-            concat!(
-                "Change a message's state by its id: mark it read or unread (unread), flag or \
-                 unflag it (flagged), move it to another mailbox (move_to_mailbox_id, an id \
-                 from list_mailboxes) or to the trash (move_to_trash). A move takes the \
-                 message out of every mailbox it was in; nothing is deleted, and a message in \
-                 the trash can be moved back while the mail server keeps it there. A move into \
-                 the trash or into Junk (however it is named) also counts toward the key's \
-                 deletions per day. Counts toward the key's writes per day. Give at least \
-                 one change. Drafts are not changed here (is_draft; use delete_draft), and \
-                 nothing is moved into the Drafts mailbox (drafts_mailbox). Returns the \
-                 message's id, mailbox_ids, unread and flagged after the change. ",
-                untrusted!()
-            ),
+            "Change a message's state: mark it read or unread, flag or unflag it, or move it \
+             to another mailbox or to the trash. A move takes the message out of every mailbox \
+             it was in; nothing is deleted. Give at least one change. Drafts are not changed \
+             here.",
             MAIL_WRITE,
             UPDATE_EMAIL,
         )

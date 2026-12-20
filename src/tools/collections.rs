@@ -14,9 +14,8 @@ pub fn spec() -> ToolSpec {
     ToolSpec::new::<Args>(
         "list_collections",
         "List calendars and task lists",
-        "List the account's calendars and task lists. Each has an id (pass it as \
-            collection_ids to the list tools), a name, a colour, and what it holds: \"events\", \
-            \"tasks\" or both.",
+        "List the account's calendars and task lists. Pass an id as collection_id or \
+            collection_ids to the other tools.",
         super::Scope::Either(crate::config::Level::Read),
         super::Hints::READ,
     )

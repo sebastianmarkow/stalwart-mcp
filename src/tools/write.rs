@@ -151,13 +151,11 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<DeleteArgs>(
             "delete_item",
             "Delete an event or task",
-            "Delete an event (a recurring one with all its occurrences) or a task. \
-                This is permanent: Stalwart keeps no copy, so the result returns the deleted \
-                iCalendar text as the only way to restore it. Pass the etag from your read; a \
-                conflict means it changed since. Refused for items with attendees \
-                (has_attendees), for recurring items without whole_series: true \
-                (recurring_series), and for items too large to return \
-                (too_large_to_return). Counts toward the key's deletions per day.",
+            "Delete an event or a task for good. Stalwart keeps no copy: the result \
+                returns the deleted iCalendar text, the only way to restore it. Needs the etag \
+                from your read; a conflict means the item changed since. An item with attendees \
+                is refused, and a recurring one needs whole_series: true, which removes every \
+                occurrence.",
             Scope::Either(Level::Write),
             CHANGE,
         )
@@ -165,16 +163,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<UpdateEventArgs>(
             "update_event",
             "Change an event",
-            "Change fields of an event; omitted or null fields stay as they are, and \
-                clear lists fields to remove. Pass the etag from the read your change is based \
-                on; if the event changed since, the result is a conflict and you should read it \
-                again. Refused (with a reason) for events with attendees (has_attendees), for \
-                time or rule changes to a series that has moved or removed occurrences \
-                (series_has_exceptions; get_item shows them as overrides and exdates), for time \
-                changes to a recurring event without whole_series: true (recurring_series), \
-                and for alarm changes when an existing alarm is not a simple reminder. \
-                Everything else stored in the event is kept as it is. Counts toward the key's \
-                writes per day.",
+            "Change fields of an event. Fields left out or null stay as they are, and \
+                clear lists fields to remove; everything else stored in the event is kept. \
+                Needs the etag from your read; after a conflict, read the event again. An event \
+                with attendees is refused.",
             Scope::Calendar(Level::Write),
             CHANGE,
         )
@@ -182,11 +174,9 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<UpdateTaskArgs>(
             "update_task",
             "Change a task",
-            "Change fields of a task, e.g. status completed to tick it off. Omitted \
-                or null fields stay as they are; clear lists fields to remove. Pass the etag from \
-                your read; a conflict means it changed since. Refused for tasks with attendees \
-                and for completing a recurring task (recurring_task). Counts toward the key's \
-                writes per day.",
+            "Change fields of a task, e.g. status completed to tick it off. Fields \
+                left out or null stay as they are, and clear lists fields to remove. Needs the \
+                etag from your read; after a conflict, read the task again.",
             Scope::Tasks(Level::Write),
             CHANGE,
         )
@@ -194,11 +184,9 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<CreateEventArgs>(
             "create_event",
             "Create an event",
-            "Create a calendar event. Times are stored in a named time zone so \
-                recurring events keep their local time across daylight-saving changes. New \
-                events never have attendees. Returns the event as get_item does, plus \
-                collection_name and existing (true when an identical create had already \
-                happened, e.g. on a retry). Counts toward the key's writes per day.",
+            "Create a calendar event. Times are stored in a named time zone, so a \
+                recurring event keeps its local time across daylight-saving changes. A new \
+                event has no attendees.",
             Scope::Calendar(Level::Write),
             CREATE,
         )
@@ -206,10 +194,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<CreateTaskArgs>(
             "create_task",
             "Create a task",
-            "Create a task (to-do). Use this for reminders to do something; tasks \
-                have no alarm. Returns the task as get_item does, plus collection_name and \
-                existing (true when an identical create had already happened). Counts toward \
-                the key's writes per day.",
+            "Create a task (to-do). Use it for reminders to do something; a task has \
+                no alarm.",
             Scope::Tasks(Level::Write),
             CREATE,
         )
@@ -590,6 +576,26 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client may send null for a field it leaves out: it reads as
+    /// absent, though the schema no longer says "or null".
+    #[test]
+    fn a_null_for_an_optional_field_reads_as_absent() {
+        let args = serde_json::json!({
+            "id": "x", "etag": "\"1\"", "summary": null, "start": null, "alarms": null,
+            "location": "Room 2"
+        });
+        let a: UpdateEventArgs = parse(args).unwrap();
+        assert!(a.summary.is_none() && a.start.is_none() && a.alarms.is_none());
+        assert_eq!(a.location.as_deref(), Some("Room 2"));
+        let args =
+            serde_json::json!({"id": "x", "etag": "\"1\"", "status": null, "priority": null});
+        let a: UpdateTaskArgs = parse(args).unwrap();
+        assert!(a.status.is_none() && a.priority.is_none());
+        let args =
+            serde_json::json!({"summary": "s", "start": "2027-01-01", "collection_id": null});
+        assert!(parse::<CreateEventArgs>(args).is_ok());
+    }
 
     #[test]
     fn item_name_key_is_derived_from_the_password_and_differs_from_it() {
