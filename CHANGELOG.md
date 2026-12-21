@@ -6,7 +6,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-21
 
 Built from a second report by an agent using 0.2.0 through claude.ai. The aim
 is ids an agent can read and carry cheaply, and results that say once what
