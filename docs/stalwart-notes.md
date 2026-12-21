@@ -64,7 +64,7 @@ restart [R].
 | Stalwart answers | Means | stalwart-mcp returns |
 | --- | --- | --- |
 | 412, empty body | stale `If-Match` | `conflict` [T] |
-| 412, empty body | `If-None-Match: *` on an existing name (a create; names are 128 random bits) | nothing is overwritten [T]; the client reports a conflict, `create_event` and `create_task` return `upstream_error` |
+| 412, empty body | `If-None-Match: *` on an existing name (a create; names are twelve random letters and digits, 71 bits) | nothing is overwritten [T]; the client reports a conflict, and `create_event` and `create_task` try one other name before they return `upstream_error` [T] |
 | 412 with `<D:error>` (`supported-calendar-data`, `max-resource-size`, `valid-calendar-data`, …) | invalid or oversized data | `invalid_argument` naming the condition [T] |
 | 403 with `<D:error>` (`no-uid-conflict`, `supported-calendar-component`, …) | UID changed or taken, wrong component for the calendar, too many attendees | `invalid_argument` naming the condition [T] |
 | 403 without a body | permission missing | `upstream_error` ("Stalwart refused this change") |

@@ -62,6 +62,15 @@ passwords, expired ones included.
 - **No lost edits.** Updates and deletes need the `etag` from the agent's
   read. If the item changed in the meantime, the call fails with `conflict`
   and nothing is overwritten.
+- **A create never replaces anything.** A new event or task is stored under
+  a fresh random name, on the condition that no item has that name. If one
+  does, the server tries one other name and then gives up.
+- **One item per call.** There are no batch writes: an approval of a tool
+  call covers one change, one deletion or one send.
+- **Ids can't leave the account.** An id is the item's collection and name
+  in plain text (`default/dentist`). One that would lead anywhere else (dot
+  segments, encoded separators, a query, another account's path) is refused
+  before a request is sent to Stalwart, and each item has exactly one id.
 - **Nothing else changes.** An edit replaces only the lines it changes in the
   stored item; alarms, attachments, links and app-specific data stay byte for
   byte, and the write is refused if anything else would differ.
@@ -79,6 +88,8 @@ passwords, expired ones included.
 - **Drafts stay drafts.** `create_draft` writes into the Drafts mailbox only,
   `delete_draft` destroys only drafts, and `organize_email` neither changes
   drafts nor moves anything into Drafts.
+- **Received mail is never edited.** `organize_email` marks, flags and moves
+  a message; no tool changes what a message says.
 - **Sending is fail-closed.** `send_draft` needs the key's `send` level, and:
   - an allowlist (`send_allowed_recipients`) that covers every recipient
     (to, cc and bcc; at most 50). Without an allowlist nothing is sent.

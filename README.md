@@ -26,8 +26,8 @@ its own API key with its own permissions, and the server enforces them.
 - **Guarded sending:** a recipient allowlist, a daily cap, a strict draft
   validator, and a confirmation form for the person where the client
   supports it.
-- **Built for agents:** short list results, full single-item results,
-  server-side filtering, and errors that say what to do next.
+- **Built for agents:** short list results, full single-item results, short
+  readable ids, server-side filtering, and errors that say what to do next.
 - **Content-free logs**, with an optional JSON format.
 
 Tested with Stalwart 1.3.1 and 1.3.2.
@@ -48,7 +48,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
 3. **Create a key for each client:**
 
    ```sh
-   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.2 \
+   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.3 \
      keygen --name claude-ai --calendar write --tasks write --mail read
    ```
 
@@ -62,7 +62,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
      -p 127.0.0.1:8080:8080 \
      -v ./config.toml:/etc/stalwart-mcp/config.toml:ro \
      -v ./stalwart-app-password:/etc/stalwart-mcp/stalwart-app-password:ro \
-     ghcr.io/sebastianmarkow/stalwart-mcp:0.2
+     ghcr.io/sebastianmarkow/stalwart-mcp:0.3
    ```
 
    Inside the container, set `listen = "0.0.0.0:8080"`. The image is built for
@@ -157,6 +157,9 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 - Events with attendees are read-only.
 - Mail is plain text: HTML is converted to text, and drafts have no
   attachments.
+- A draft can't be edited: delete it and write a new one.
+- Each call changes one item. There are no batch writes, so one approval
+  never covers several changes, deletions or sends.
 - Unattended runs (for example `claude -p`) can't send mail, because nobody
   can answer the confirmation form.
 - Apple Reminders on a CalDAV account has no subtasks, tags or smart lists;
@@ -182,6 +185,8 @@ STALWART_IMAGE=stalwartlabs/stalwart:v1.3.1 cargo test   # against another Stalw
 
 An evaluation suite drives the server with Claude Code against a test
 Stalwart: `cargo test --test evals -- --ignored` (needs a logged-in `claude`).
+`cargo test --test multi_agent -- --nocapture` runs four keys against one
+server at the same time and prints the latencies it saw.
 
 Releases are made by pushing a `vX.Y.Z` tag that matches the version in
 `Cargo.toml`. CI builds the image, publishes it to `ghcr.io` with a build

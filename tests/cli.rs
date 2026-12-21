@@ -330,3 +330,48 @@ fn log_format_defaults_to_text() {
         assert!(line.contains("stalwart-mcp listening"), "{line}");
     }
 }
+
+/// The release is written down where a reader looks: the newest entry of
+/// the changelog is this version and starts with the breaking changes and
+/// how to upgrade, and the commands in the documentation name its image.
+#[test]
+fn the_documentation_is_of_this_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let read = |file: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+            .unwrap()
+    };
+    let changelog = read("CHANGELOG.md");
+    let mut entries = changelog.split("\n## [").skip(1);
+    let newest = entries.next().expect("an entry");
+    assert!(newest.starts_with(&format!("{version}]")), "{version}");
+    let sections: Vec<&str> = newest
+        .lines()
+        .filter_map(|l| l.strip_prefix("### "))
+        .collect();
+    assert_eq!(sections[0], "Breaking changes", "{sections:?}");
+    assert!(sections[1].starts_with("Upgrading from "), "{sections:?}");
+    // Each breaking change says what to do about it.
+    let breaking = newest
+        .split("### Breaking changes")
+        .nth(1)
+        .and_then(|rest| rest.split("\n### ").next())
+        .unwrap();
+    let changes: Vec<&str> = breaking.split("\n- **").skip(1).collect();
+    assert!(!changes.is_empty());
+    for change in changes {
+        assert!(change.contains("Migration:"), "no migration line: {change}");
+    }
+    assert!(changelog.contains(&format!("\n[{version}]: https://")));
+    let minor = version.rsplit_once('.').unwrap().0;
+    let readme = read("README.md");
+    assert!(
+        readme.contains(&format!("stalwart-mcp:{minor}\n"))
+            || readme.contains(&format!("stalwart-mcp:{minor} ")),
+        "README: image {minor}"
+    );
+    assert!(
+        read("docs/operations.md").contains(&format!("stalwart-mcp:{version} ")),
+        "operations: image {version}"
+    );
+}

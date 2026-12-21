@@ -6,6 +6,86 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
+## [0.3.0] - Unreleased
+
+Built from a second report by an agent using 0.2.0 through claude.ai. The aim
+is ids an agent can read and carry cheaply, and results that say once what
+they used to say per row, with every guard as it was.
+
+### Breaking changes
+
+- **Ids of events, tasks and collections are short and in plain text.** A
+  collection's id is its path segment (`default`), an item's id is
+  `<collection>/<name>`: the name it is stored under, without `.ics`
+  (`default/dentist`). A name of another form is written whole after a `~`
+  (`default/~dentist.vcs`). The ids of 0.2.0 (base64url of the path) are no
+  longer accepted: as an item they answer `invalid_argument`, as a collection
+  `not_found`. Mail ids are Stalwart's own and did not change.
+  Migration: drop any id kept from 0.2.0 and read it again with
+  `list_collections`, `list_events` or `list_tasks`. If
+  `default_event_collection` or `default_task_collection` in the
+  configuration is an id, set it to the new id or to the display name.
+- **`update_email` is now `organize_email`.** The parameters, the result, the
+  level (`mail = "write"`) and the daily counts are the same; the name says
+  that the tool marks, flags and moves mail and does not edit it. A call to
+  `update_email` answers `invalid_argument` (unknown tool).
+  Migration: use the new name wherever a prompt, a permission list or a
+  script names the tool (in Claude Code, `mcp__<server>__organize_email`).
+  A client that reads the tool list on connecting needs nothing else.
+
+### Upgrading from 0.2.0
+
+Replace the binary or the image and restart. Nothing changes in the keys, the
+app password's permissions or the command line. In the configuration, only a
+default collection given as an id needs the new id (see above). Clients read
+ids and tool names from the server, so a conversation started after the
+upgrade works as before; one that holds ids from before has to list again.
+
+### Added
+
+- `create_event` and `create_task` return `set`: the names of the tool's
+  fields the new item has, read from what is stored. A field left to its
+  default (`end`, `time_zone`) is named; one the call gave that was not
+  stored (an empty text, the zone of an all-day event) is not. No value is
+  added to the result.
+- `list_events` and `list_tasks` name the server's time zone once, as
+  `time_zone` at the top of the result.
+- A test with four keys of different levels calling one server at the same
+  time (`tests/multi_agent.rs`): reads, writes to shared items, drafts and a
+  send. Two writers of one item give one success and one `conflict`, and
+  calls fired at once past a daily limit go through exactly up to it.
+- `cargo test --test evals list_sizes -- --ignored --nocapture` prints the
+  size of typical list results on the evaluation data.
+
+### Changed
+
+- **A row of `list_events` has `time_zone` only when its zone is another than
+  the server's**, which the result names at its top. `start` and `end` carry
+  their offsets as before. If you read a row's `time_zone`, fall back to the
+  one at the top.
+- New events and tasks are stored under twelve random letters and digits
+  (71 bits) in place of 32 hex digits. A name that is taken is still never
+  written over; the create now tries one other name before it fails.
+- With the shorter ids and the zone named once, a `list_events` result on
+  the evaluation calendar is 16 % (one day) to 29 % (a quarter) smaller than
+  in 0.2.0, and a `list_tasks` result 17 % smaller, for items the server
+  named itself.
+- The row shape of `list_events` stays: an event listed once has its fields
+  in its row, and only an event listed several times has them in `items`.
+  Putting every event's fields in `items` was measured and is 10 % larger
+  for a day and 11 % for a week.
+- The integration tests run against Stalwart 1.3.2 by default, pinned by
+  digest; 1.3.1 stays testable with `STALWART_IMAGE`.
+
+### Not added
+
+- **No `update_draft`.** A draft is changed by `delete_draft` and
+  `create_draft`. One more tool would cost every agent its description on
+  every turn, for a rare case.
+- **No batch writes.** One approval would cover many changes, deletions or
+  sends, which undoes "ask before each use" and multiplies what an injected
+  instruction can do with one call.
+
 ## [0.2.0] - 2026-12-21
 
 Built from an agent's report on using 0.1.0 through claude.ai against a real
@@ -158,5 +238,6 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
+[0.3.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sebastianmarkow/stalwart-mcp/releases/tag/v0.1.0
