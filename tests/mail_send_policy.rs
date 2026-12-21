@@ -778,9 +778,10 @@ async fn everything_but_a_valid_yes_sends_nothing() {
         assert!(s.email_sets.is_empty());
         assert!(!s.moved);
     }
-    // None of it took the day's one send, or used the state up: just
-    // before it ends, the yes still sends.
-    ahead.store(599, Ordering::SeqCst);
+    // None of it took the day's one send, or used the state up: a minute
+    // before it ends, the yes still sends. (A minute, not a second: real time
+    // passes during the test too, and the state counts whole seconds.)
+    ahead.store(540, Ordering::SeqCst);
     let result = wire_send(&server, forms(), answer_with(&request_state, yes())).await;
     let (err, out) = done(&result);
     assert!(!err, "{out}");
