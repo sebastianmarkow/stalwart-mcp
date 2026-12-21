@@ -1,7 +1,8 @@
 # Stalwart notes
 
-What stalwart-mcp relies on in Stalwart. Version: 1.3.1
-(`stalwartlabs/stalwart:v1.3.1`, digest in `tests/support/stalwart.rs`).
+What stalwart-mcp relies on in Stalwart. The tests run against 1.3.2
+(`stalwartlabs/stalwart:v1.3.2`, digest in `tests/support/stalwart.rs`) and
+pass against 1.3.1 as well (`STALWART_IMAGE`).
 
 Provenance: **[T]** a test in this repo checks it against a live container;
 **[R]** checked by an independent review on a 1.3.1 container or in Stalwart's

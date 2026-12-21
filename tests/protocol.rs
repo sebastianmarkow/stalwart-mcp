@@ -103,3 +103,13 @@ async fn older_versions_are_still_served_through_initialize() {
     assert_eq!(version.as_deref(), Some("2025-11-25"));
     assert!(!tool_names(&c).await.is_empty());
 }
+
+/// The Stalwart the integration tests start, unless `STALWART_IMAGE`
+/// names another: 1.3.2, pinned by digest.
+#[test]
+fn the_default_test_image_is_stalwart_1_3_2_by_digest() {
+    assert_eq!(
+        support::stalwart::DEFAULT_IMAGE,
+        "stalwartlabs/stalwart:v1.3.2@sha256:387e8b7a1ff8b51356c67b7f9df2e4832d6f9015ed17237324a5d0207619028a"
+    );
+}

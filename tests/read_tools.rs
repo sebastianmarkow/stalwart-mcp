@@ -1,4 +1,4 @@
-//! The read tools against a live Stalwart 1.3.1 (one container per run of
+//! The read tools against a live Stalwart (one container per run of
 //! this file; one stalwart-mcp per test).
 
 mod support;

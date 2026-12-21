@@ -177,7 +177,7 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 
 ```sh
 cargo test     # needs Docker; starts Stalwart containers for the integration tests
-STALWART_IMAGE=stalwartlabs/stalwart:v1.3.2 cargo test   # against another Stalwart version
+STALWART_IMAGE=stalwartlabs/stalwart:v1.3.1 cargo test   # against another Stalwart version
 ```
 
 An evaluation suite drives the server with Claude Code against a test

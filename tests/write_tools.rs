@@ -1,4 +1,4 @@
-//! The write path against a live Stalwart 1.3.1 (its own container).
+//! The write path against a live Stalwart (its own container).
 
 mod support;
 
