@@ -16,6 +16,10 @@ use crate::error::ToolError;
 /// Starts an item name that is written whole.
 const ESCAPE: char = '~';
 
+/// Longest id taken or given out, in bytes. A name is a few dozen
+/// characters; nothing longer is worth a request to Stalwart.
+pub const MAX_ID_BYTES: usize = 1024;
+
 /// The ending left out of a short name.
 const ENDING: &str = ".ics";
 
@@ -24,20 +28,27 @@ pub fn encode(home: &str, href: &str) -> Result<String, ToolError> {
     let rel = href.strip_prefix(home).ok_or(ToolError::InvalidId)?;
     check_relative(rel)?;
     let (collection, name) = rel.split_once('/').ok_or(ToolError::InvalidId)?;
-    if name.is_empty() {
-        return Ok(collection.to_string());
-    }
-    Ok(match name.strip_suffix(ENDING) {
+    let id = match name.strip_suffix(ENDING) {
+        _ if name.is_empty() => collection.to_string(),
         Some(short) if valid_segment(short) && !short.starts_with(ESCAPE) => {
             format!("{collection}/{short}")
         }
         _ => format!("{collection}/{ESCAPE}{name}"),
-    })
+    };
+    // No id is given out that would not be taken back.
+    if id.len() > MAX_ID_BYTES {
+        return Err(ToolError::InvalidId);
+    }
+    Ok(id)
 }
 
 /// Decodes a client-provided id to an href under `home`. An id is taken
-/// only in the one form `encode` writes for its href.
+/// only in the one form `encode` writes for its href, and only up to
+/// `MAX_ID_BYTES`.
 pub fn decode(home: &str, id: &str) -> Result<String, ToolError> {
+    if id.len() > MAX_ID_BYTES {
+        return Err(ToolError::InvalidId);
+    }
     let rel = match id.split_once('/') {
         None => format!("{id}/"),
         Some((collection, name)) => match name.strip_prefix(ESCAPE) {
@@ -354,6 +365,27 @@ mod tests {
             });
             assert!(ids > 10_000, "{ids} ids among the texts");
         }
+    }
+
+    /// An id has a longest length, in both directions: none longer is
+    /// taken, and none longer is given out.
+    #[test]
+    fn an_id_is_at_most_1024_bytes() {
+        let name = |len: usize| "a".repeat(len);
+        let longest = format!("default/{}", name(MAX_ID_BYTES - 8));
+        assert_eq!(longest.len(), MAX_ID_BYTES);
+        assert_eq!(decode(HOME, &longest), Ok(href(&format!("{longest}.ics"))));
+        assert_eq!(encode(HOME, &href(&format!("{longest}.ics"))), Ok(longest));
+        for id in [
+            format!("default/{}", name(MAX_ID_BYTES - 7)),
+            format!("default/{}", name(200_000)),
+            name(MAX_ID_BYTES + 1),
+            format!("default/~{}", name(MAX_ID_BYTES)),
+        ] {
+            assert_eq!(decode(HOME, &id), Err(ToolError::InvalidId), "{}", id.len());
+        }
+        let too_long = href(&format!("default/{}.ics", name(MAX_ID_BYTES - 7)));
+        assert_eq!(encode(HOME, &too_long), Err(ToolError::InvalidId));
     }
 
     #[test]

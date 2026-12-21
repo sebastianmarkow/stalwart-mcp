@@ -1,8 +1,13 @@
-//! A create whose answer is lost on the way: Stalwart stores the new item
-//! and answers 503, the transport sends the request again and gets 412,
-//! because the name is now taken, by the item itself. The create must end
-//! with that one item, not with a second copy under another name. With a
-//! stand-in for Stalwart, since the real one does not fail on demand.
+//! What needs a stand-in for Stalwart: an answer that is lost on the way,
+//! which the real one does not do on demand, and a count of the requests
+//! that reach it.
+//!
+//! A create whose answer is lost: Stalwart stores the new item and answers
+//! 503, the transport sends the request again and gets 412, because the
+//! name is now taken, by the item itself. The create must end with that
+//! one item, not with a second copy under another name.
+//!
+//! An id of absurd length: refused, and nothing is asked of Stalwart.
 
 mod support;
 
@@ -22,6 +27,7 @@ struct State {
     /// What is stored, by path.
     items: Mutex<BTreeMap<String, String>>,
     puts: AtomicUsize,
+    requests: AtomicUsize,
     /// The next PUT that stores something is answered with 503.
     lose_an_answer: AtomicBool,
 }
@@ -34,6 +40,7 @@ async fn answer(
     body: String,
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_string();
+    state.requests.fetch_add(1, Ordering::SeqCst);
     let mut out = HeaderMap::new();
     let mut items = state.items.lock().unwrap();
     match method.as_str() {
@@ -125,4 +132,45 @@ async fn a_create_whose_answer_was_lost_leaves_one_item() {
     let items = state.items.lock().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items["/home/work/Taken0000001.ics"], other);
+}
+
+/// An id longer than any name is refused as it is, before anything is
+/// asked of Stalwart for it.
+#[tokio::test]
+async fn an_id_of_absurd_length_is_refused_without_a_request() {
+    let (state, url) = stand_in().await;
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.key).await;
+    // Connected, and the collections read once.
+    ok(&c, "list_collections", json!({})).await;
+    let long = format!("work/{}", "a".repeat(200_000));
+    let long_collection = "w".repeat(200_000);
+    let just_over = format!("work/{}", "a".repeat(1020));
+    for id in [&long, &long_collection, &just_over] {
+        let before = state.requests.load(Ordering::SeqCst);
+        for (tool, args) in [
+            ("get_item", json!({"id": id})),
+            ("delete_item", json!({"id": id, "etag": "\"1\""})),
+            (
+                "update_event",
+                json!({"id": id, "etag": "\"1\"", "summary": "x"}),
+            ),
+        ] {
+            let out = fails(&c, tool, args).await;
+            assert_eq!(out["error"], "invalid_argument", "{tool}");
+            assert!(out.to_string().len() < 300, "the id is not echoed");
+        }
+        assert_eq!(
+            state.requests.load(Ordering::SeqCst),
+            before,
+            "{} bytes reached Stalwart",
+            id.len()
+        );
+    }
+    // A long name that is still a name is asked for.
+    let longest = format!("work/{}", "a".repeat(1019));
+    let before = state.requests.load(Ordering::SeqCst);
+    let out = fails(&c, "get_item", json!({"id": longest})).await;
+    assert_eq!(out["error"], "not_found", "{out}");
+    assert_eq!(state.requests.load(Ordering::SeqCst), before + 1);
 }
