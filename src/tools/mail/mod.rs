@@ -69,8 +69,9 @@ pub fn specs() -> Vec<ToolSpec> {
             "get_thread",
             "Read a conversation",
             "Read a conversation by its thread_id: its messages oldest first, each body \
-             shortened (get_email returns a full body). Of a long conversation, the newest \
-             messages are returned.",
+             shortened (get_email returns a full body). The history a later message quotes \
+             at its end is left out, since the conversation holds it; such a message says \
+             quoted_trimmed. Of a long conversation, the newest messages are returned.",
         ),
     ]
 }
@@ -456,7 +457,7 @@ mod tests {
             ("j".to_string(), Some("junk".to_string())),
             ("u".to_string(), None),
         ]);
-        let render = |e: &Value| email_within(&whole(e), 10, usize::MAX, 0, &boxes);
+        let render = |e: &Value| email_within(&whole(e), 10, usize::MAX, 0, &boxes, Quoted::Keep);
         let mut e = jmap_email("x");
         assert_eq!(render(&e)["mailbox_role"], "inbox");
         // It comes before what the message says about itself.
@@ -485,14 +486,14 @@ mod tests {
                 .is_none()
         );
         assert!(
-            email_within(&whole(&e), 10, usize::MAX, 0, &boxes)
+            email_within(&whole(&e), 10, usize::MAX, 0, &boxes, Quoted::Keep)
                 .get("in_junk")
                 .is_none()
         );
         e["mailboxIds"] = json!({"u": true, "j": true});
         assert_eq!(super::search_entry(&whole(&e), &boxes)["in_junk"], true);
         assert_eq!(
-            email_within(&whole(&e), 10, usize::MAX, 0, &boxes)["in_junk"],
+            email_within(&whole(&e), 10, usize::MAX, 0, &boxes, Quoted::Keep)["in_junk"],
             true
         );
         // Also in the short form of an oversized entry.
@@ -572,6 +573,7 @@ mod tests {
             usize::MAX,
             0,
             &Mailboxes::default(),
+            Quoted::Keep,
         )
     }
 

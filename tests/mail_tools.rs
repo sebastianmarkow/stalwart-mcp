@@ -769,10 +769,30 @@ async fn thread_lists_three_messages_oldest_first() {
         keys,
         ["content_warning", "emails", "id", "total", "truncated"]
     );
-    // Each message is rendered as get_email renders it.
+    // Each message is rendered as get_email renders it, but for the
+    // history a later message quotes at its end: the thread holds that
+    // already, so it is left out and the message says so.
+    let mut single = email(&c, "plain").await;
+    single.as_object_mut().unwrap().remove("content_warning");
+    assert_eq!(out["emails"][0], single);
     let mut single = email(&c, "reply-1").await;
     single.as_object_mut().unwrap().remove("content_warning");
-    assert_eq!(out["emails"][1], single);
+    assert_eq!(
+        single["body"],
+        "Thanks, I will bring marmalade as well.\n\n> the zeppelin leaves at nine.\n"
+    );
+    single["body"] = json!("Thanks, I will bring marmalade as well.\n");
+    single["quoted_trimmed"] = json!(true);
+    let trimmed = &out["emails"][1];
+    assert_eq!(trimmed["quoted_trimmed"], true);
+    let fields = |v: &Value| {
+        sorted_keys(v.as_object().unwrap().keys().collect())
+            .into_iter()
+            .map(|k| (k.clone(), v[k].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fields(trimmed), fields(&single));
+    assert!(out["emails"][2].get("quoted_trimmed").is_none());
     assert!(
         out["emails"][2]["body"]
             .as_str()

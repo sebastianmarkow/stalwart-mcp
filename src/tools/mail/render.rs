@@ -336,6 +336,7 @@ pub(super) fn email_within(
     budget: usize,
     level: usize,
     boxes: &Mailboxes,
+    quoted: Quoted,
 ) -> Value {
     let e = &m.email;
     if m.read == Read::IdOnly {
@@ -364,6 +365,21 @@ pub(super) fn email_within(
     // Room for the body text; 100 characters cover the body's own fields.
     let room = budget.saturating_sub(size(&headers) + 100);
     let mut body = email_body(e, max_body_chars);
+    let mut quoted_trimmed = false;
+    if quoted == Quoted::Trim {
+        // Read past the cut first, so that what is left once the quoted
+        // history is gone gets the room, not the quote.
+        let mut longer = email_body(e, max_body_chars.saturating_mul(QUOTE_READ_FACTOR));
+        if let Some(own) = without_trailing_quote(&longer.text) {
+            longer.text = own;
+            if let Some((cut, _)) = longer.text.char_indices().nth(max_body_chars) {
+                longer.text.truncate(cut);
+                longer.truncated = true;
+            }
+            body = longer;
+            quoted_trimmed = true;
+        }
+    }
     loop {
         let written = json_chars(&json!(body.text));
         if written <= room || body.text.is_empty() {
@@ -389,8 +405,63 @@ pub(super) fn email_within(
     out.insert("body".into(), json!(body.text));
     out.insert("body_source".into(), json!(body.source));
     out.insert("body_truncated".into(), json!(body.truncated));
+    if quoted_trimmed {
+        out.insert("quoted_trimmed".into(), json!(true));
+    }
     out.insert("attachments".into(), attachments);
     Value::Object(out)
+}
+
+/// What is done with the quoted history at the end of a message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Quoted {
+    /// Shown, as the message has it (get_email).
+    Keep,
+    /// Left out and marked `quoted_trimmed` (a later message of a thread:
+    /// the thread holds what it quotes).
+    Trim,
+}
+
+/// How much more of a body than is shown is read to find the end of its
+/// own words before the quoted history.
+const QUOTE_READ_FACTOR: usize = 4;
+
+/// `text` without the quoted block at its end, if it ends in one: the
+/// last lines that start with `>` (blank lines among and after them
+/// included) and the attribution line above them, a line that ends in a
+/// colon ("On ... wrote:"), also when it runs over two lines. None when
+/// the text does not end in a quote, or would be empty without it. A
+/// quote that the message goes on after stays: it is answered in line.
+pub(super) fn without_trailing_quote(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let blank = |line: &str| line.trim().is_empty();
+    let mut end = lines.len();
+    let mut quoted = false;
+    while end > 0 && (lines[end - 1].starts_with('>') || blank(lines[end - 1])) {
+        quoted |= lines[end - 1].starts_with('>');
+        end -= 1;
+    }
+    if !quoted {
+        return None;
+    }
+    // The attribution: the line above the quote, if it ends in a colon.
+    if end > 0 && lines[end - 1].trim_end().ends_with(':') {
+        let wrapped = !lines[end - 1].starts_with("On ");
+        end -= 1;
+        // "On <date>, <name>" on one line and "<address> wrote:" on the next.
+        if wrapped && end > 0 && lines[end - 1].starts_with("On ") {
+            end -= 1;
+        }
+    }
+    while end > 0 && blank(lines[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut own = lines[..end].join("\n");
+    own.push('\n');
+    Some(own)
 }
 
 /// Characters of body text get_email can always return in full when
@@ -410,6 +481,7 @@ pub(super) fn email_within_budget(m: &Fetched, max_body_chars: usize, boxes: &Ma
         RESULT_BUDGET_CHARS - BUDGET_RESERVE,
         0,
         boxes,
+        Quoted::Keep,
     )
 }
 
@@ -472,19 +544,36 @@ pub(super) fn thread_json(id: &str, total: usize, fetched: &[Fetched], boxes: &M
         };
         received(b).cmp(&received(a))
     });
-    let rendered: Vec<Value> = newest_first
-        .into_iter()
-        .map(|m| {
-            email_within(
-                m,
-                THREAD_BODY_CHARS,
-                THREAD_MESSAGE_CHARS,
-                THREAD_LEVEL,
-                boxes,
-            )
-        })
+    let render = |m: &Fetched, quoted| {
+        email_within(
+            m,
+            THREAD_BODY_CHARS,
+            THREAD_MESSAGE_CHARS,
+            THREAD_LEVEL,
+            boxes,
+            quoted,
+        )
+    };
+    // The oldest message shown is shown whole, whatever it quotes: nothing
+    // before it is in the result. Each of the others has an earlier
+    // message here, which is what the history at its end repeats. When
+    // the oldest do not fit, the oldest that does is the one shown whole.
+    let trimmed: Vec<Value> = newest_first
+        .iter()
+        .map(|m| render(m, Quoted::Trim))
         .collect();
-    let (mut emails, _) = fit(rendered, THREAD_MAX);
+    let mut oldest = newest_first.len().saturating_sub(1);
+    let mut emails = loop {
+        let mut shown: Vec<Value> = trimmed.iter().take(oldest + 1).cloned().collect();
+        if let (Some(whole), Some(m)) = (shown.last_mut(), newest_first.get(oldest)) {
+            *whole = render(m, Quoted::Keep);
+        }
+        let (kept, _) = fit(shown, THREAD_MAX);
+        if kept.len() > oldest || kept.is_empty() {
+            break kept;
+        }
+        oldest = kept.len() - 1;
+    };
     emails.reverse();
     json!({
         "content_warning": CONTENT_WARNING,
@@ -493,4 +582,146 @@ pub(super) fn thread_json(id: &str, total: usize, fetched: &[Fetched], boxes: &M
         "truncated": emails.len() < total,
         "emails": emails,
     })
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    fn own(text: &str) -> Option<String> {
+        without_trailing_quote(text)
+    }
+
+    #[test]
+    fn a_trailing_quote_goes_with_its_attribution() {
+        assert_eq!(
+            own(
+                "Fine by me.\n\nOn Mon, 2 Nov 2026, Bob <bob@example.com> wrote:\n> Shall we?\n> \n> Bob\n"
+            ),
+            Some("Fine by me.\n".into())
+        );
+        // No attribution: the quote alone.
+        assert_eq!(own("Yes.\n\n> Shall we?\n"), Some("Yes.\n".into()));
+        // Blank lines among and after the quoted lines belong to it.
+        assert_eq!(
+            own("Yes.\n> one\n\n> two\n>> three\n\n\n"),
+            Some("Yes.\n".into())
+        );
+        // An attribution that runs over two lines.
+        assert_eq!(
+            own(
+                "Yes.\n\nOn Mon, 2 Nov 2026 at 09:00, Bob Example\n<bob@example.com> wrote:\n> Shall we?"
+            ),
+            Some("Yes.\n".into())
+        );
+        // In another language it still ends in a colon.
+        assert_eq!(
+            own("Ja.\n\nAm 02.11.2026 um 09:00 schrieb Bob:\n> Sollen wir?\n"),
+            Some("Ja.\n".into())
+        );
+        // Line ends as mail has them.
+        assert_eq!(
+            own("Yes.\r\n\r\nBob wrote:\r\n> Shall we?\r\n"),
+            Some("Yes.".to_string() + "\n")
+        );
+    }
+
+    #[test]
+    fn what_is_no_trailing_quote_stays() {
+        for text in [
+            "",
+            "Just words.\n",
+            "A line ending in a colon:\n\nand more words.\n",
+            // A quote the message goes on after is answered in line.
+            "> Shall we?\n\nYes, let us.\n",
+            "On Monday Bob wrote:\n> Shall we?\n\nYes.\n",
+            // Not at the start of a line: no quote.
+            "Use a > b here.\n  > indented, so no quote\n",
+            // Nothing would be left.
+            "> only a quote\n> and more\n",
+            "Bob wrote:\n> only a quote\n",
+            "\n\n> only a quote\n",
+        ] {
+            assert_eq!(own(text), None, "{text:?}");
+        }
+        // Only the last block goes; an earlier one, answered, stays.
+        assert_eq!(
+            own("> first\n\nAnswer.\n\n> second\n"),
+            Some("> first\n\nAnswer.\n".into())
+        );
+        // A line above the quote that is no attribution stays.
+        assert_eq!(own("See below.\n> quoted\n"), Some("See below.\n".into()));
+    }
+
+    fn message(id: &str, received: &str, body: &str) -> Fetched {
+        Fetched {
+            email: json!({
+                "id": id, "threadId": "t", "receivedAt": received,
+                "textBody": [{"partId": "1", "type": "text/plain"}],
+                "bodyValues": {"1": {"value": body}}
+            }),
+            read: Read::Whole,
+        }
+    }
+
+    /// In a thread the oldest message shown is whole and the later ones
+    /// lose the history at their end; where the oldest do not fit, the
+    /// oldest that does is the one shown whole.
+    #[test]
+    fn a_thread_trims_all_but_the_oldest_message_shown() {
+        let boxes = Mailboxes::default();
+        let quoting = "Own words.\n\nBob wrote:\n> history\n";
+        let thread: Vec<Fetched> = (0..3)
+            .map(|n| {
+                message(
+                    &format!("m{n}"),
+                    &format!("2026-11-02T1{n}:00:00Z"),
+                    quoting,
+                )
+            })
+            .collect();
+        let out = thread_json("t", 3, &thread, &boxes);
+        let emails = out["emails"].as_array().unwrap();
+        assert_eq!(emails[0]["id"], "m0");
+        assert_eq!(emails[0]["body"], quoting);
+        assert!(emails[0].get("quoted_trimmed").is_none());
+        for later in &emails[1..] {
+            assert_eq!(later["body"], "Own words.\n");
+            assert_eq!(later["quoted_trimmed"], true);
+        }
+        // Long messages whose quotes are most of them: 30 of 4,000 shown
+        // characters each do not fit in one result, the newest do.
+        let long = format!(
+            "{}\n\nBob wrote:\n> {}\n",
+            "w".repeat(3990),
+            "q".repeat(900)
+        );
+        let many: Vec<Fetched> = (0..30)
+            .map(|n| {
+                message(
+                    &format!("m{n:02}"),
+                    &format!("2026-11-02T10:{n:02}:00Z"),
+                    &long,
+                )
+            })
+            .collect();
+        let out = thread_json("t", 30, &many, &boxes);
+        let emails = out["emails"].as_array().unwrap();
+        assert!(emails.len() < 30 && emails.len() > 10, "{}", emails.len());
+        assert_eq!(out["truncated"], true);
+        assert!(out.to_string().len() <= RESULT_BUDGET_CHARS);
+        assert_eq!(emails.last().unwrap()["id"], "m29", "the newest are kept");
+        assert!(emails[0].get("quoted_trimmed").is_none(), "shown whole");
+        // Whole means not trimmed: it is cut where every body of a thread
+        // is, in the middle of what it quotes.
+        let whole = emails[0]["body"].as_str().unwrap();
+        assert_eq!(whole.chars().count(), THREAD_BODY_CHARS);
+        assert!(whole.ends_with("Bob wrot"), "{}", &whole[3980..]);
+        assert_eq!(emails[0]["body_truncated"], true);
+        assert!(emails[1..].iter().all(|m| m["quoted_trimmed"] == true));
+        // What is left of a trimmed message gets the room the quote took.
+        let own = emails[1]["body"].as_str().unwrap();
+        assert_eq!(own.chars().count(), 3991, "its own words, whole");
+        assert_eq!(emails[1]["body_truncated"], false);
+    }
 }

@@ -1081,3 +1081,108 @@ async fn drafts_and_updates_count_toward_the_daily_writes() {
     ok(&c, "search_emails", json!({})).await;
     ok(&c, "delete_draft", json!({"id": draft["id"]})).await;
 }
+
+// ---- get_thread and quoted history ------------------------------------------
+
+fn message(from: &str, id: &str, in_reply_to: &[&str], hour: u32, body: &str) -> Vec<u8> {
+    let refs = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| format!("<{id}>"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let reply = match in_reply_to.last() {
+        Some(last) => format!(
+            "In-Reply-To: <{last}>\r\nReferences: {}\r\n",
+            refs(in_reply_to)
+        ),
+        None => String::new(),
+    };
+    let to = if from.starts_with("Alice") {
+        "Carol Sender <carol@example.net>"
+    } else {
+        "Alice Example <alice@example.com>"
+    };
+    format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: Balloon ballast\r\n\
+         Date: Thu, 05 Nov 2026 {hour:02}:00:00 +0000\r\nMessage-ID: <{id}>\r\n{reply}\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}",
+        body.replace('\n', "\r\n")
+    )
+    .into_bytes()
+}
+
+/// A conversation of three: a question, a reply that quotes it below an
+/// attribution line, and a reply to that with the whole history below.
+/// In get_thread each message is there once, so the quoted history of the
+/// later ones is left out and marked; get_email still has it all.
+#[tokio::test]
+async fn a_thread_leaves_out_quoted_history_that_it_holds_itself() {
+    let (s, _mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    const CAROL: &str = "Carol Sender <carol@example.net>";
+    const ALICE: &str = "Alice Example <alice@example.com>";
+    let first =
+        "How much ballast do we need?\n\n> A line that looks quoted, in the first message.\n";
+    let second = "Two sacks should do.\n\n\
+        On Thu, 5 Nov 2026 at 09:00, Carol Sender <carol@example.net> wrote:\n\
+        > How much ballast do we need?\n>\n\
+        > > A line that looks quoted, in the first message.\n";
+    let third = "> Two sacks should do.\n\nMake it three, the basket got heavier.\n\n\
+        On Thu, 5 Nov 2026 at 10:00, Alice Example\n<alice@example.com> wrote:\n\
+        > Two sacks should do.\n>\n\
+        > On Thu, 5 Nov 2026 at 09:00, Carol Sender <carol@example.net> wrote:\n\
+        >> How much ballast do we need?\n\n";
+    let mut ids = Vec::new();
+    let mut thread = String::new();
+    for (from, id, refs, hour, body) in [
+        (CAROL, "ballast-1@example.net", &[][..], 9, first),
+        (
+            ALICE,
+            "ballast-2@example.com",
+            &["ballast-1@example.net"][..],
+            10,
+            second,
+        ),
+        (
+            CAROL,
+            "ballast-3@example.net",
+            &["ballast-1@example.net", "ballast-2@example.com"][..],
+            11,
+            third,
+        ),
+    ] {
+        let raw = message(from, id, refs, hour, body);
+        let at = format!("2026-11-05T{hour:02}:00:00Z");
+        let imported = s.import_email(&raw, "inbox", &["$seen"], &at).await;
+        ids.push(imported.id);
+        thread = imported.thread_id;
+    }
+    let out = ok(&c, "get_thread", json!({"id": thread})).await;
+    let emails = out["emails"].as_array().unwrap();
+    assert_eq!(emails.len(), 3, "{out}");
+    assert_eq!(out["total"], 3);
+    // The first message is never cut, whatever it looks like.
+    assert_eq!(emails[0]["body"], first);
+    assert!(emails[0].get("quoted_trimmed").is_none(), "{}", emails[0]);
+    // The reply: its own words, without the attribution and the quote.
+    assert_eq!(emails[1]["body"], "Two sacks should do.\n");
+    assert_eq!(emails[1]["quoted_trimmed"], true);
+    assert_eq!(emails[1]["body_truncated"], false);
+    // The third: a quote it answers in line stays; the history at its end
+    // goes, with the attribution that ran over two lines.
+    assert_eq!(
+        emails[2]["body"],
+        "> Two sacks should do.\n\nMake it three, the basket got heavier.\n"
+    );
+    assert_eq!(emails[2]["quoted_trimmed"], true);
+    let text = out.to_string();
+    assert_eq!(text.matches("How much ballast").count(), 1, "{text}");
+    assert_eq!(text.matches("wrote:").count(), 0, "{text}");
+    // get_email is unchanged: the whole body, and no mark.
+    for (id, body) in ids.iter().zip([first, second, third]) {
+        let read = ok(&c, "get_email", json!({"id": id})).await;
+        assert_eq!(read["body"], body);
+        assert!(read.get("quoted_trimmed").is_none(), "{read}");
+    }
+}
