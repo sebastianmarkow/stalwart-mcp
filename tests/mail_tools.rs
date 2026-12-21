@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use support::server::{
-    McpClient, TestServer, call, call_text, captured_logs, client, fails, ok, spawn,
+    McpClient, TestServer, call, call_text, captured_logs, client, fails, ok, spawn, unset_fields,
 };
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
@@ -223,12 +223,12 @@ async fn lists_default_mailboxes() {
     assert_eq!(inbox["unread"], 2);
     assert!(inbox["id"].as_str().is_some_and(|id| !id.is_empty()));
     assert!(inbox["name"].as_str().is_some_and(|n| !n.is_empty()));
-    assert!(inbox["parent_id"].is_null());
+    assert!(inbox.get("parent_id").is_none(), "at the top: {inbox}");
     let keys: Vec<&String> = inbox.as_object().unwrap().keys().collect();
     let keys = sorted_keys(keys);
     assert_eq!(
         keys,
-        ["id", "name", "parent_id", "role", "total", "unread"],
+        ["id", "name", "role", "total", "unread"],
         "exactly the documented fields"
     );
 }
@@ -594,9 +594,6 @@ async fn plain_message_in_full() {
         "mailbox_ids": [st.mailbox_id("inbox").await],
         "from": [{"name": "Carol Sender", "email": "carol@example.net"}],
         "to": [{"name": "Alice Example", "email": "alice@example.com"}],
-        "cc": [],
-        "bcc": [],
-        "reply_to": [],
         "subject": "Airship schedule",
         "sent_at": "2026-11-02T09:00:00Z",
         "received_at": "2026-11-02T09:00:00Z",
@@ -605,7 +602,6 @@ async fn plain_message_in_full() {
         "body": "Hello Alice,\n\nthe zeppelin leaves at nine. Bring the tickets.\n\nCarol\n",
         "body_source": "plain",
         "body_truncated": false,
-        "attachments": [],
         "content_warning": warning,
     });
     expected["size"] = out["size"].clone();
@@ -635,7 +631,7 @@ async fn alternative_message_is_read_from_its_html_side() {
     assert!(!body.contains("plainside"), "{body}");
     assert!(!body.contains('<'), "{body}");
     assert_eq!(out["body_source"], "html");
-    assert_eq!(out["attachments"], json!([]));
+    assert!(out.get("attachments").is_none(), "{out}");
     // The preview of a search comes from the same side.
     let found = search(&c, json!({"subject": "Two versions"})).await;
     let preview = found["emails"][0]["preview"].as_str().unwrap();
@@ -1057,4 +1053,32 @@ async fn a_message_says_where_it_is_filed() {
     )
     .await;
     assert_eq!(thread["emails"][0]["mailbox_role"], "junk");
+}
+
+/// Absent means unset, in mail too: no result has a null, an empty string,
+/// an empty list or an empty object, and what is set is still there.
+#[tokio::test]
+async fn mail_results_leave_out_what_is_unset() {
+    let (_s, c) = connect().await;
+    let boxes = ok(&c, "list_mailboxes", json!({})).await;
+    let found = search(&c, json!({})).await;
+    let plain = email(&c, "plain").await;
+    let reply = email(&c, "reply-2").await;
+    let thread = ok(&c, "get_thread", json!({"id": reply["thread_id"]})).await;
+    for out in [&boxes, &found, &plain, &reply, &thread] {
+        assert_eq!(unset_fields(out), [""; 0], "{out}");
+    }
+    // A message without Cc has no cc; one with Cc has it.
+    assert!(plain.get("cc").is_none() && plain.get("bcc").is_none());
+    assert!(plain.get("attachments").is_none(), "{plain}");
+    assert!(reply["cc"].as_array().is_some_and(|cc| !cc.is_empty()));
+    // The flags and counts stay, set or not.
+    assert_eq!(plain["flagged"], false);
+    assert_eq!(plain["body_truncated"], false);
+    assert_eq!(found["offset"], 0);
+    assert_eq!(found["truncated"], false);
+    // A search that finds nothing still has its list.
+    let none = search(&c, json!({"text": "nothing-says-this-word"})).await;
+    assert_eq!(none["emails"], json!([]));
+    assert_eq!(none["total"], 0);
 }

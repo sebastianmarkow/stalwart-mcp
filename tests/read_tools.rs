@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, call, call_text, client, spawn};
+use support::server::{McpClient, TestServer, call, call_text, client, spawn, unset_fields};
 use support::stalwart::{Creds, TestStalwart, shared};
 
 /// Fixtures created once per container.
@@ -168,7 +168,7 @@ async fn single_event_in_range() {
     assert_eq!(e["start"], "2026-02-02T10:00:00+01:00");
     assert_eq!(e["end"], "2026-02-02T11:00:00+01:00");
     assert_eq!(e["time_zone"], "Europe/Berlin");
-    assert_eq!(e["all_day"], false);
+    assert!(e.get("all_day").is_none(), "only when it is one: {e}");
     assert_eq!(e["status"], "confirmed");
     assert_eq!(e["recurring"], false);
     assert_eq!(e["has_attendees"], false);
@@ -633,4 +633,95 @@ async fn content_warning_comes_before_calendar_content() {
             }
         }
     }
+}
+
+/// Absent means unset: a task with nothing but a title comes as its ids,
+/// its title and the one sign of completeness.
+#[tokio::test]
+async fn a_plain_task_has_no_null_or_empty_field() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({"text": "plumber"})).await;
+    let listed = find(&out, "tasks", "summary", "Call plumber");
+    let fields: Vec<&String> = listed.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "collection_id", "etag", "summary"]);
+    assert_eq!(unset_fields(&out), [""; 0], "{out}");
+
+    let t = get(&c, json!({"id": listed["id"]})).await;
+    assert_eq!(unset_fields(&t), [""; 0], "{t}");
+    let fields: Vec<&String> = t.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "content_warning",
+            "kind",
+            "id",
+            "collection_id",
+            "etag",
+            "summary",
+            "truncated"
+        ]
+    );
+    assert_eq!(t["truncated"], false);
+}
+
+/// What is set is still there: an event's alarms, and its other fields.
+#[tokio::test]
+async fn an_event_with_alarms_still_shows_them() {
+    let (_s, c) = connect().await;
+    let id = item_id(&c, "2026-08-05", "2026-08-06", "Coffee with Dana").await;
+    let out = get(&c, json!({"id": id})).await;
+    assert_eq!(unset_fields(&out), [""; 0], "{out}");
+    assert_eq!(
+        out["alarms"],
+        json!([{"action": "display", "trigger": "-PT15M"}])
+    );
+    assert_eq!(out["location"], "Corner Café");
+    assert_eq!(out["truncated"], false);
+    for unset in [
+        "description",
+        "recurrence_rule",
+        "exdates",
+        "overrides",
+        "organizer",
+        "attendees",
+        "all_day",
+        "raw",
+    ] {
+        assert!(out.get(unset).is_none(), "{unset}: {out}");
+    }
+    // An invitation still names who is invited.
+    let id = item_id(&c, "2026-08-12", "2026-08-13", "Project sync").await;
+    let invited = get(&c, json!({"id": id})).await;
+    assert_eq!(unset_fields(&invited), [""; 0], "{invited}");
+    assert!(
+        invited["attendees"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(invited["organizer"]["email"].is_string(), "{invited}");
+}
+
+/// A list says that it is complete even when it is empty, and an all-day
+/// event says that it is one.
+#[tokio::test]
+async fn lists_keep_their_list_and_the_signs_of_completeness() {
+    let (_s, c) = connect().await;
+    let none = tasks(&c, json!({"text": "no task says this"})).await;
+    assert_eq!(none["tasks"], json!([]));
+    assert_eq!(none["total"], 0);
+    assert_eq!(none["truncated"], false);
+    assert_eq!(unset_fields(&none), [""; 0], "{none}");
+    let none = events(&c, json!({"from": "2031-01-01", "to": "2031-01-02"})).await;
+    assert_eq!(none["events"], json!([]));
+    assert_eq!(none["truncated"], false);
+    let some = events(&c, json!({"from": "2026-01-01", "to": "2027-01-01"})).await;
+    assert_eq!(unset_fields(&some), [""; 0], "{some}");
+    let all_day: Vec<&Value> = some["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["all_day"] == true)
+        .collect();
+    assert!(!all_day.is_empty(), "{some}");
+    assert!(!some.to_string().contains("\"all_day\":false"), "{some}");
 }

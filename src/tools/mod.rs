@@ -541,6 +541,47 @@ pub(crate) fn fit(items: Vec<Value>, limit: usize) -> (Vec<Value>, bool) {
     (kept, truncated)
 }
 
+/// Whether a value says nothing: null, an empty string, an empty array or
+/// an empty object. `false` and `0` say something.
+fn unset(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Takes the unset fields out of every object in `v`, innermost first,
+/// and keeps the order of the rest. The entries of an array stay.
+fn leave_out_unset(v: &mut Value) {
+    match v {
+        Value::Object(fields) => {
+            fields.values_mut().for_each(leave_out_unset);
+            fields.retain(|_, v| !unset(v));
+        }
+        Value::Array(items) => items.iter_mut().for_each(leave_out_unset),
+        _ => {}
+    }
+}
+
+/// Absent means unset: a result as it goes to the client has no field
+/// that is null, an empty string, an empty array or an empty object.
+/// Every tool's result passes through here (`call`), so no tool has to
+/// remember it. What stays: booleans and numbers, whatever they are, and
+/// the list a list tool is asked for (`usage::LISTS`), where an empty
+/// list is the answer and not a field without a value.
+pub(crate) fn absent_means_unset(result: &mut Value) {
+    let Value::Object(fields) = result else {
+        return leave_out_unset(result);
+    };
+    fields.values_mut().for_each(leave_out_unset);
+    fields.retain(|name, v| {
+        !unset(v) || (v.is_array() && crate::usage::LISTS.contains(&name.as_str()))
+    });
+}
+
 /// Every tool, built once.
 pub fn specs() -> &'static [ToolSpec] {
     static SPECS: std::sync::LazyLock<Vec<ToolSpec>> = std::sync::LazyLock::new(|| {
@@ -578,10 +619,16 @@ pub async fn call(
     args: Value,
     round: mail_confirm::Round,
 ) -> Result<Reply, ToolError> {
-    if name == "send_draft" {
-        return mail_send::send_draft(ctx, caller, args, round).await;
+    let mut reply = if name == "send_draft" {
+        mail_send::send_draft(ctx, caller, args, round).await?
+    } else {
+        Reply::Done(done(ctx, caller, name, args).await?)
+    };
+    // The one place every result passes on its way out.
+    if let Reply::Done(result) = &mut reply {
+        absent_means_unset(result);
     }
-    done(ctx, caller, name, args).await.map(Reply::Done)
+    Ok(reply)
 }
 
 async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<Value, ToolError> {
@@ -1345,6 +1392,67 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_result_leaves_out_what_is_unset_and_keeps_the_rest_in_order() {
+        let mut result = json!({
+            "content_warning": "w",
+            "id": "x",
+            "summary": "s",
+            "description": null,
+            "location": "",
+            "exdates": [],
+            "organizer": {"email": "bob@example.com", "name": null},
+            "empty_once_pruned": {"name": null, "notes": ""},
+            "attendees": [{"email": "a@example.com", "name": "", "role": null}],
+            "all_day": false,
+            "priority": 0,
+            "truncated": false,
+        });
+        absent_means_unset(&mut result);
+        assert_eq!(
+            result.to_string(),
+            r#"{"content_warning":"w","id":"x","summary":"s","organizer":{"email":"bob@example.com"},"attendees":[{"email":"a@example.com"}],"all_day":false,"priority":0,"truncated":false}"#
+        );
+    }
+
+    /// The list a list tool is asked for stays when it is empty, with its
+    /// counts; any other empty list is left out, and so are the unset
+    /// fields of the entries.
+    #[test]
+    fn an_empty_list_is_still_the_answer() {
+        for list in crate::usage::LISTS {
+            let mut result =
+                json!({"content_warning": "w", list: [], "total": 0, "truncated": false});
+            let before = result.clone();
+            absent_means_unset(&mut result);
+            assert_eq!(result, before, "{list}");
+        }
+        let mut result = json!({
+            "tasks": [{"id": "t", "due": null, "description": ""}],
+            "items": {},
+            "other": [],
+            "events": null,
+            "total": 1,
+        });
+        absent_means_unset(&mut result);
+        assert_eq!(result, json!({"tasks": [{"id": "t"}], "total": 1}));
+        // A list inside an entry is no list of the result.
+        let mut nested = json!({"emails": [{"id": "m", "emails": [], "to": []}]});
+        absent_means_unset(&mut nested);
+        assert_eq!(nested, json!({"emails": [{"id": "m"}]}));
+    }
+
+    /// Every tool's result goes through `call`, which is where the unset
+    /// fields are left out: no tool can forget to.
+    #[test]
+    fn there_is_one_way_out_for_a_result() {
+        let source = include_str!("mod.rs");
+        let call = &source[source.find("pub async fn call(").unwrap()..];
+        let call = &call[..call.find("\nasync fn done(").unwrap()];
+        assert!(call.contains("absent_means_unset(result)"), "{call}");
+        assert_eq!(call.matches("Reply::Done").count(), 2, "{call}");
     }
 
     /// A list stops at the budget in bytes, less the room for the fields

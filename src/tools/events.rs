@@ -213,7 +213,7 @@ fn occurrences_of(
             "summary": summary,
             "start": ical::format_time(&o.start, &o.anchor),
             "end": ical::format_time(&o.end, &o.anchor),
-            "all_day": o.anchor == ical::Anchor::AllDay,
+            "all_day": (o.anchor == ical::Anchor::AllDay).then_some(true),
             "time_zone": ical::time_zone_name(&o.anchor),
             "location": location,
             "status": ical::status(o.comp),

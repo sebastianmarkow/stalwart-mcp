@@ -99,6 +99,8 @@ pub(crate) async fn load(ctx: &Ctx, caller: Caller<'_>, id: &str) -> Result<Load
 /// What an event or task says, as the tools return it.
 pub(crate) struct Content {
     pub(crate) kind: Comp,
+    /// Whether the description was longer than asked for.
+    pub(crate) description_cut: bool,
     /// The fields of `get_item` after the ids, in their order.
     pub(crate) fields: Map<String, Value>,
 }
@@ -185,6 +187,9 @@ pub(crate) fn content(text: &str, tz: chrono_tz::Tz, description_chars: usize) -
 
     let line = |p| comp.property(&p).map(|e| ical::content_line(e).1);
     let description = ical::text(comp, ICalendarProperty::Description);
+    let description_cut = description
+        .as_ref()
+        .is_some_and(|d| d.chars().count() > description_chars);
     let mut out = fields(json!({
         "summary": ical::text(comp, ICalendarProperty::Summary),
         "description": description.map(|d| crate::text::cut(&d, description_chars)),
@@ -207,7 +212,9 @@ pub(crate) fn content(text: &str, tz: chrono_tz::Tz, description_chars: usize) -
         json!({"end": end})
     }));
     out.extend(fields(json!({
-        "all_day": start_anchor == Some(ical::Anchor::AllDay),
+        // Only when it is one: a date says so already, and absent means
+        // unset.
+        "all_day": (start_anchor == Some(ical::Anchor::AllDay)).then_some(true),
         "time_zone": start_anchor.as_ref().and_then(ical::time_zone_name),
         "status": ical::status(comp),
         "recurrence_rule": line(ICalendarProperty::Rrule),
@@ -224,6 +231,7 @@ pub(crate) fn content(text: &str, tz: chrono_tz::Tz, description_chars: usize) -
     })));
     Some(Content {
         kind: if is_task { Comp::Task } else { Comp::Event },
+        description_cut,
         fields: out,
     })
 }
@@ -254,13 +262,16 @@ pub async fn item_json(
         "collection_id": collection_id,
         "etag": item.etag,
     }));
+    // The one sign of completeness, always there: whether the description
+    // was cut, or the raw text asked for was too large to return.
+    let mut truncated = content.description_cut;
     out.extend(content.fields);
     if raw {
-        // Text too large to return is left out, and the result says so.
         let raw = raw_field(&item.ical);
         out.insert("raw".into(), json!(raw));
-        out.insert("truncated".into(), json!(raw.is_none()));
+        truncated |= raw.is_none();
     }
+    out.insert("truncated".into(), json!(truncated));
     Ok(Value::Object(out))
 }
 

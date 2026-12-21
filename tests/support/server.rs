@@ -277,3 +277,39 @@ pub fn captured_logs() -> String {
         .map(|b| String::from_utf8_lossy(&b.lock().unwrap()).into_owned())
         .unwrap_or_default()
 }
+
+/// The paths of the fields of `v` that are unset all the same: null, an
+/// empty string, an empty array or an empty object. A result has none
+/// (absent means unset), but for its own list at the top, which may be
+/// empty.
+pub fn unset_fields(v: &Value) -> Vec<String> {
+    fn walk(v: &Value, path: &str, top: bool, out: &mut Vec<String>) {
+        match v {
+            Value::Object(fields) => {
+                for (name, child) in fields {
+                    let path = format!("{path}/{name}");
+                    let unset = match child {
+                        Value::Null => true,
+                        Value::String(s) => s.is_empty(),
+                        Value::Array(a) => a.is_empty() && !top,
+                        Value::Object(o) => o.is_empty(),
+                        _ => false,
+                    };
+                    if unset {
+                        out.push(path.clone());
+                    }
+                    walk(child, &path, false, out);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    walk(child, &format!("{path}/{i}"), false, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "", true, &mut out);
+    out
+}

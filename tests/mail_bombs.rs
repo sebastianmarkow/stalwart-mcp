@@ -202,7 +202,7 @@ async fn message_with_too_many_parts_is_marked_not_fatal() {
     assert!(entry(&found, &mail.normal.id).get("too_large").is_none());
     let read = ok(&c, "get_email", json!({"id": mail.crowd.id})).await;
     assert_eq!(read["too_large"], true, "{read}");
-    assert_eq!(read["body"], "");
+    assert!(read.get("body").is_none(), "no text was read: {read}");
     assert_eq!(read["body_truncated"], true);
     assert_eq!(read["subject"], "bomb-crowd");
 }
@@ -384,7 +384,7 @@ async fn one_unreadable_message_does_not_take_the_others_with_it() {
     let text = ok(&c, "get_email", json!({"id": "heavy-text"})).await;
     assert_eq!(text["too_large"], true);
     assert_eq!(text["subject"], "subject of heavy-text");
-    assert_eq!(text["body"], "");
+    assert!(text.get("body").is_none(), "no text was read: {text}");
     let fine = ok(&c, "get_email", json!({"id": "m1"})).await;
     assert_eq!(fine["body"], "text of m1");
     assert!(fine.get("too_large").is_none());
@@ -616,7 +616,7 @@ async fn a_message_of_many_parts_leaves_its_neighbours_whole() {
     let crowded = entry(&found, "crowded");
     assert_eq!(crowded["too_large"], true, "{crowded}");
     assert_eq!(crowded["subject"], "subject of crowded");
-    assert_eq!(crowded["preview"], "");
+    assert!(crowded.get("preview").is_none(), "{crowded}");
 
     let thread = ok(&c, "get_thread", json!({"id": "t"})).await;
     let neighbour = entry(&thread, "neighbour");

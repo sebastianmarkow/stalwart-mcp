@@ -169,18 +169,12 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
     );
     // As get_email returns it.
     assert_eq!(out["subject"], "Draft one");
-    assert_eq!(
-        out["from"],
-        json!([{"name": null, "email": "alice@example.com"}])
-    );
+    assert_eq!(out["from"], json!([{"email": "alice@example.com"}]));
     assert_eq!(
         out["to"],
         json!([{"name": "Bob Example", "email": "bob@example.com"}])
     );
-    assert_eq!(
-        out["cc"],
-        json!([{"name": null, "email": "carol@example.net"}])
-    );
+    assert_eq!(out["cc"], json!([{"email": "carol@example.net"}]));
     assert_eq!(
         out["bcc"],
         json!([{"name": "Dave Copy", "email": "dave@example.org"}])
