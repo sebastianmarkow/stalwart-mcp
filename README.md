@@ -55,7 +55,9 @@ Results are JSON, made to cost an agent few tokens:
 - **A recurring event is described once.** `list_events` has one row per
   occurrence. An event listed once has all its fields in its row. One listed
   several times has `id`, `start`, `end` and `summary` per row and the rest
-  once, under its id in `items`:
+  once, under its id in `items`. A location, status or description is there
+  only when all of its occurrences listed share it; otherwise each row has
+  its own:
 
   ```json
   {"content_warning": "...",
@@ -81,9 +83,12 @@ Results are JSON, made to cost an agent few tokens:
   `update_email` its id and what `changed`.
 - **A conversation is read once.** In `get_thread` the history a later
   message quotes at its end is left out and the message says
-  `quoted_trimmed`; `get_email` returns a message whole.
+  `quoted_trimmed`. That happens only when the quoted lines are in an
+  earlier message of the same result; any other quoted block stays.
+  `get_email` returns a message whole.
 - **Tasks in a range.** `list_tasks` takes `due_after` (inclusive) and
-  `due_before` (exclusive): Monday to the next Monday is "due this week".
+  `due_before` (exclusive): Monday to the next Monday is "due this week". A
+  task due on a date is due until that day ends.
 
 ## Security model
 

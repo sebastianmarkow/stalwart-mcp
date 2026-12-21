@@ -18,7 +18,8 @@ Tool results changed shape. The tools' parameters, the error codes, the
 refusal reasons and the configuration did not, except where a line says so.
 
 - **`delete_item` no longer returns the deleted text.** The `ical` field is
-  gone; the result is `{deleted, kind, summary, start | due}`. A deletion is
+  gone; the result is `{deleted, kind, summary, start | due}`, after a
+  `content_warning` when it has a summary. A deletion is
   permanent and the server keeps no copy. To keep the text, read the item
   with `get_item` and `raw: true` before deleting it.
 - **Unset fields are left out of every result.** A field that was `null`,
@@ -41,9 +42,14 @@ refusal reasons and the configuration did not, except where a line says so.
   row in the result still has all its fields in that row. An event with
   several rows (the occurrences of a series) has `id`, `start`, `end`,
   `summary`, and `all_day` and `time_zone` where set, in each row; read its
-  `collection_id`, `etag`, `location`, `status`, `description`,
-  `recurrence_rule`, `recurring` and `has_attendees` from `items[id]`. The
-  field `recurring` is present only when true.
+  `collection_id`, `etag`, `recurrence_rule`, `recurring` and
+  `has_attendees` from `items[id]`. Its `location`, `status` and
+  `description` are in `items[id]` when every occurrence in the result has
+  the same; where occurrences differ (one was moved to another room, or
+  changed to have no location), each row carries its own and `items[id]`
+  has none, so look in the row first. `has_attendees` is said once for the
+  stored event with all its occurrences, not per occurrence. The field
+  `recurring` is present only when true.
 - **`create_draft` no longer echoes the draft.** It returns
   `content_warning`, `id`, `from`, `to`, `cc`, `bcc` and `subject`. The body,
   `thread_id`, `mailbox_ids`, `mailbox_role`, the dates, flags and
@@ -53,9 +59,13 @@ refusal reasons and the configuration did not, except where a line says so.
   `flagged` are no longer in it: read the message with `get_email` when you
   need its state.
 - **`get_thread` leaves out quoted history.** The body of a message other
-  than the oldest one shown no longer includes the quoted block at its end;
-  such a message has `quoted_trimmed: true`. Read the message with
-  `get_email` for its whole body.
+  than the oldest one shown no longer includes the quoted block at its end
+  (the last lines that start with `>`, and the attribution line above
+  them), when that block quotes an earlier message of the same result: its
+  first quoted line occurs in an earlier body shown. Such a message has
+  `quoted_trimmed: true`. A block that quotes something else, such as
+  figures copied from a letter or an error message, is the message's own
+  content and stays. Read a message with `get_email` for its whole body.
 
 ### Upgrading from 0.1.0
 
@@ -67,7 +77,9 @@ a prompt, a script or a test that relied on a field listed above.
 ### Added
 
 - `list_tasks` takes `due_after` (inclusive) next to `due_before`
-  (exclusive), so the tasks due in a range come from one call.
+  (exclusive), so the tasks due in a range come from one call. A task due
+  on a date, not at a time, counts for `due_after` until that day ends, and
+  for `due_before` from the start of that day, as in 0.1.0.
 - `list_events` returns `total`: the occurrences in the range before the
   limit or the size of a result cut them.
 - `list_events` says how many alarms an event has (`alarm_count`).
