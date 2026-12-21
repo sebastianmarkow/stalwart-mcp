@@ -792,3 +792,63 @@ async fn lists_keep_their_list_and_the_signs_of_completeness() {
     assert!(!all_day.is_empty(), "{some}");
     assert!(!some.to_string().contains("\"all_day\":false"), "{some}");
 }
+
+/// `due_after` takes the instant itself in, `due_before` leaves it out;
+/// either leaves out the tasks without a due date.
+#[tokio::test]
+async fn due_after_is_inclusive_and_due_before_exclusive() {
+    let (_s, c) = connect().await;
+    // A day: from its midnight (in the server's zone) up to the next.
+    let day = tasks(
+        &c,
+        json!({"due_after": "2026-12-19", "due_before": "2026-12-20"}),
+    )
+    .await;
+    assert_eq!(summaries(&day), ["Pick up parcel"], "due on that date");
+    assert_eq!(day["total"], 1);
+    // "Write report" is due at 09:00:00Z exactly.
+    let from_it = tasks(&c, json!({"due_after": "2026-12-18T09:00:00Z"})).await;
+    assert_eq!(
+        summaries(&from_it),
+        ["Write report", "Pick up parcel", "Buy milk"],
+        "the instant itself is in, and undated tasks are out"
+    );
+    let after_it = tasks(&c, json!({"due_after": "2026-12-18T09:00:01Z"})).await;
+    assert_eq!(summaries(&after_it), ["Pick up parcel", "Buy milk"]);
+    let before_it = tasks(&c, json!({"due_before": "2026-12-18T09:00:00Z"})).await;
+    assert_eq!(summaries(&before_it), [""; 0], "the instant itself is out");
+    let up_to_it = tasks(&c, json!({"due_before": "2026-12-18T09:00:01Z"})).await;
+    assert_eq!(summaries(&up_to_it), ["Write report"]);
+    // A range that holds nothing is a mistake, and says so.
+    for (after, before) in [("2026-12-20", "2026-12-19"), ("2026-12-19", "2026-12-19")] {
+        let (err, out) = call(
+            &c,
+            "list_tasks",
+            json!({"due_after": after, "due_before": before}),
+        )
+        .await;
+        assert!(err, "{out}");
+        assert_eq!(out["error"], "invalid_argument", "{out}");
+    }
+}
+
+/// A task due on a date, not at a time, says so.
+#[tokio::test]
+async fn a_task_due_on_a_date_is_all_day() {
+    let (_s, c) = connect().await;
+    let out = tasks(&c, json!({})).await;
+    let parcel = find(&out, "tasks", "summary", "Pick up parcel");
+    assert_eq!(parcel["due"], "2026-12-19");
+    assert_eq!(parcel["all_day"], true);
+    let report = find(&out, "tasks", "summary", "Write report");
+    assert!(report.get("all_day").is_none(), "due at a time: {report}");
+    let plumber = find(&out, "tasks", "summary", "Call plumber");
+    assert!(
+        plumber.get("all_day").is_none(),
+        "no date at all: {plumber}"
+    );
+    let read = get(&c, json!({"id": parcel["id"]})).await;
+    assert_eq!(read["all_day"], true);
+    let read = get(&c, json!({"id": report["id"]})).await;
+    assert!(read.get("all_day").is_none(), "{read}");
+}

@@ -403,6 +403,13 @@ pub fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
+/// Whether a task is for a day and not for a time: its due date is a
+/// date, or, where it has none, its start is.
+pub fn task_is_all_day(comp: &ICalendarComponent) -> bool {
+    anchor(comp, ICalendarProperty::Due).or_else(|| anchor(comp, ICalendarProperty::Dtstart))
+        == Some(Anchor::AllDay)
+}
+
 pub fn has_attendees(comp: &ICalendarComponent) -> bool {
     comp.has_property(&ICalendarProperty::Attendee)
 }

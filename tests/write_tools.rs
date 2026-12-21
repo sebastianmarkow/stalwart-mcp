@@ -1243,3 +1243,43 @@ async fn an_update_says_what_changed() {
         ]
     );
 }
+
+/// A task that starts on a date and has no due date is all-day too; one
+/// due at a time is not, whatever its start.
+#[tokio::test]
+async fn a_task_that_starts_on_a_date_is_all_day() {
+    let (_s, c) = connect().await;
+    let chores = collection_id(&c, "Chores").await;
+    let starts = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Starts on a date", "start": "2027-03-01"}),
+    )
+    .await;
+    let timed = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Starts on a date, due at a time",
+            "start": "2027-03-01", "due": "2027-03-02T15:00"}),
+    )
+    .await;
+    let read = ok(&c, "get_item", json!({"id": starts["id"]})).await;
+    assert_eq!(read["start"], "2027-03-01");
+    assert_eq!(read["all_day"], true);
+    let read = ok(&c, "get_item", json!({"id": timed["id"]})).await;
+    assert!(read.get("all_day").is_none(), "{read}");
+    let listed = ok(
+        &c,
+        "list_tasks",
+        json!({"collection_ids": [chores], "text": "Starts on a date"}),
+    )
+    .await;
+    let all_day: Vec<&Value> = listed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["all_day"] == true)
+        .collect();
+    assert_eq!(all_day.len(), 1, "{listed}");
+    assert_eq!(all_day[0]["id"], starts["id"]);
+}

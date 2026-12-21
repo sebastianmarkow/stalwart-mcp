@@ -25,9 +25,12 @@ struct Args {
     /// Which tasks: "open" (default), "completed" or "all".
     #[serde(default)]
     status: StatusFilter,
-    /// Only tasks due before this point (YYYY-MM-DD or a date-time in the
-    /// server's time zone, or RFC 3339); tasks without a due date are left
-    /// out.
+    /// Only tasks due at or after this point (inclusive): YYYY-MM-DD or a
+    /// date-time in the server's time zone, or RFC 3339. Tasks without a
+    /// due date are left out.
+    due_after: Option<String>,
+    /// Only tasks due before this point (exclusive), same forms. With
+    /// due_after: a range, e.g. Monday to next Monday for "this week".
     due_before: Option<String>,
     /// Only these collections (ids from list_collections). Default: all that
     /// hold tasks.
@@ -45,8 +48,9 @@ pub fn spec() -> ToolSpec {
         "list_tasks",
         "List tasks",
         "List tasks (to-dos), sorted by due date, undated ones last. Descriptions are \
-            shortened; get_item returns one task in full. When truncated is true, ask for \
-            the next page with offset.",
+            shortened; get_item returns one task in full. due_after (inclusive) and \
+            due_before (exclusive) give the tasks due in a range. When truncated is true, \
+            ask for the next page with offset.",
         super::Scope::Tasks(crate::config::Level::Read),
         super::Hints::READ,
     )
@@ -55,11 +59,19 @@ pub fn spec() -> ToolSpec {
 pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let args: Args = parse(args)?;
     let tz = ctx.cfg.default_timezone;
-    let due_before = args
-        .due_before
-        .as_deref()
-        .map(|d| crate::time::parse_bound(d, tz))
-        .transpose()?;
+    let bound = |arg: &Option<String>| {
+        arg.as_deref()
+            .map(|d| crate::time::parse_bound(d, tz))
+            .transpose()
+    };
+    let (due_after, due_before) = (bound(&args.due_after)?, bound(&args.due_before)?);
+    if let (Some(after), Some(before)) = (due_after, due_before)
+        && before <= after
+    {
+        return Err(ToolError::invalid(
+            "due_before must be later than due_after",
+        ));
+    }
     let limit = limit(args.limit)?;
     let needle = args.text.as_deref().map(str::to_lowercase);
     let collections = selected_collections(ctx, caller, args.collection_ids, Comp::Task).await?;
@@ -95,9 +107,13 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
             }
             let due = ical::prop_time(&cal, comp, ICalendarProperty::Due, tz);
             let due_utc = due.as_ref().map(|(t, _)| t.with_timezone(&chrono::Utc));
-            if let Some(bound) = due_before
-                && !due_utc.is_some_and(|d| d < bound)
-            {
+            // From `due_after` on (inclusive) and up to `due_before`
+            // (exclusive); a task without a due date is in no range.
+            let in_range = |d: chrono::DateTime<chrono::Utc>| {
+                due_after.is_none_or(|after| d >= after)
+                    && due_before.is_none_or(|before| d < before)
+            };
+            if (due_after.is_some() || due_before.is_some()) && !due_utc.is_some_and(in_range) {
                 continue;
             }
             let fmt =
@@ -115,6 +131,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
                 "status": status,
                 "due": fmt(ICalendarProperty::Due),
                 "start": fmt(ICalendarProperty::Dtstart),
+                "all_day": ical::task_is_all_day(comp).then_some(true),
                 "completed": fmt(ICalendarProperty::Completed),
                 "priority": ical::integer(comp, ICalendarProperty::Priority).filter(|p| *p != 0),
                 "description": description

@@ -222,7 +222,12 @@ pub(crate) fn content(text: &str, tz: chrono_tz::Tz, description_chars: usize) -
     out.extend(fields(json!({
         // Only when it is one: a date says so already, and absent means
         // unset.
-        "all_day": (start_anchor == Some(ical::Anchor::AllDay)).then_some(true),
+        "all_day": if is_task {
+            ical::task_is_all_day(comp)
+        } else {
+            start_anchor == Some(ical::Anchor::AllDay)
+        }
+        .then_some(true),
         "time_zone": start_anchor.as_ref().and_then(ical::time_zone_name),
         "status": ical::status(comp),
         "recurrence_rule": line(ICalendarProperty::Rrule),
