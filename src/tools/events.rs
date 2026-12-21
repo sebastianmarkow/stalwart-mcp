@@ -30,11 +30,13 @@ pub fn spec() -> ToolSpec {
     ToolSpec::new::<Args>(
         "list_events",
         "List events",
-        "List calendar events that overlap a time range, sorted by start. Recurring \
-            events are expanded into occurrences, which share one id. All-day end dates are \
-            exclusive: an event on 1 March ends on 2 March. Descriptions are shortened; \
-            get_item returns one event in full. When truncated is true, events are missing: \
-            narrow the range.",
+        "List calendar events that overlap a time range, sorted by start, one row per \
+            occurrence. An event listed once has all its fields in its row. One listed \
+            several times (a series) has id, start, end and summary per row, and the rest \
+            (etag, location, recurrence) once in items[id]. All-day end dates are \
+            exclusive: an event on 1 March ends on 2 March. get_item returns one event in \
+            full. When truncated is true, events are missing (total counts them): narrow \
+            the range.",
         super::Scope::Calendar(crate::config::Level::Read),
         super::Hints::READ,
     )
@@ -57,7 +59,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     // Floating and all-day times are only placed once read in `tz`; widen
     // the server-side filter so none are missed, then filter exactly.
     let margin = chrono::TimeDelta::days(2);
-    let mut found: Vec<Found> = Vec::new();
+    let mut found = Found::default();
     // Stalwart returned only part of the matches (its maxResults limit),
     // or a series has too many occurrences before the range to expand.
     let mut incomplete = false;
@@ -76,7 +78,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         let home = dav.home().to_string();
         let window = window.clone();
         // Expansion is CPU work; keep it off the async workers.
-        let (mut part, cut) = tokio::task::spawn_blocking(move || {
+        let (part, cut) = tokio::task::spawn_blocking(move || {
             occurrences_json(
                 items,
                 &home,
@@ -88,15 +90,21 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
         })
         .await
         .map_err(|_| ToolError::Upstream)?;
-        found.append(&mut part);
+        found.merge(part);
         incomplete |= !cut.is_empty();
     }
-    sort_found(&mut found);
-    let (events, truncated) = super::fit(found.into_iter().map(|(_, _, v)| v).collect(), limit);
-    // The warning first: it has to be read before the content.
+    found.sort();
+    let total = found.total;
+    let (mut events, mut items, truncated) = fit_rows(found, limit);
+    inline_single_rows(&mut events, &mut items);
+    // The warning first: it has to be read before the content. `total`
+    // counts the occurrences in the range, before the limit and the size
+    // of a result cut them; where `incomplete`, there are more still.
     Ok(json!({
         "content_warning": super::CALENDAR_CONTENT_WARNING,
         "events": events,
+        "items": items,
+        "total": total,
         "truncated": truncated || incomplete,
     }))
 }
@@ -121,8 +129,50 @@ fn range(
     Ok((from, to))
 }
 
-/// A list entry with what it is sorted by: its start, then its summary.
-type Found = (chrono::DateTime<chrono::Utc>, String, Value);
+/// One occurrence as a row of the list, with what it is sorted by (its
+/// start, then its summary) and the id of the item it is one of.
+struct Row {
+    start: chrono::DateTime<chrono::Utc>,
+    summary: String,
+    id: String,
+    value: Value,
+}
+
+/// What a list is made of: the occurrences in time order, and once per
+/// item what all its occurrences share.
+#[derive(Default)]
+struct Found {
+    rows: Vec<Row>,
+    /// By item id: its etag, collection, location and so on.
+    items: std::collections::HashMap<String, Value>,
+    /// Occurrences in the range, also those no longer among `rows`.
+    total: usize,
+}
+
+impl Found {
+    fn sort(&mut self) {
+        self.rows.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.summary.cmp(&b.summary))
+        });
+    }
+
+    /// Keeps the earliest `keep` rows, and the items they belong to.
+    fn keep_earliest(&mut self, keep: usize) {
+        self.sort();
+        self.rows.truncate(keep);
+        let rows = &self.rows;
+        self.items
+            .retain(|id, _| rows.iter().any(|row| &row.id == id));
+    }
+
+    fn merge(&mut self, other: Found) {
+        self.rows.extend(other.rows);
+        self.items.extend(other.items);
+        self.total += other.total;
+    }
+}
 
 /// What a call looks for: the range, the zone floating and all-day times
 /// are read in, and the text to find (in lower case).
@@ -134,8 +184,8 @@ struct Window {
     needle: Option<String>,
 }
 
-/// Occurrences of the given calendar objects as list entries, plus the ids
-/// of objects whose expansion was cut.
+/// Occurrences of the given calendar objects as rows, with their items,
+/// plus the ids of objects whose expansion was cut.
 fn occurrences_json(
     items: Vec<crate::caldav::RawItem>,
     home: &str,
@@ -143,8 +193,8 @@ fn occurrences_json(
     window: &Window,
     cap: usize,
     keep: usize,
-) -> (Vec<Found>, Vec<String>) {
-    let mut found = Vec::new();
+) -> (Found, Vec<String>) {
+    let mut found = Found::default();
     let mut cut = Vec::new();
     for item in items {
         let Ok(id) = ids::encode(home, &item.href) else {
@@ -155,11 +205,11 @@ fn occurrences_json(
             occurrences_of(&item, &id, collection_id, window, cap)
         }));
         match one {
-            Ok((mut part, incomplete)) => {
+            Ok((part, incomplete)) => {
                 if incomplete {
                     cut.push(id.clone());
                 }
-                found.append(&mut part);
+                found.merge(part);
             }
             Err(_) => {
                 tracing::warn!(item = %id, "calendar object could not be expanded; skipped");
@@ -167,65 +217,172 @@ fn occurrences_json(
             }
         }
         // Keep memory bounded: only the earliest `keep` occurrences matter.
-        if found.len() > 2 * keep {
-            sort_found(&mut found);
-            found.truncate(keep);
+        if found.rows.len() > 2 * keep {
+            found.keep_earliest(keep);
         }
     }
-    sort_found(&mut found);
-    found.truncate(keep);
+    found.keep_earliest(keep);
     (found, cut)
 }
 
-fn sort_found(found: &mut [Found]) {
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+/// The rows that fit a result, in order, with the items they belong to in
+/// the order they first occur, and whether rows were left out. A row
+/// counts with its item where it is the item's first, so the list and the
+/// map together stay within the budget of a list (`fit`).
+fn fit_rows(found: Found, limit: usize) -> (Vec<Value>, serde_json::Map<String, Value>, bool) {
+    let Found {
+        rows, mut items, ..
+    } = found;
+    let available = rows.len();
+    let budget = super::RESULT_BUDGET_BYTES - super::LIST_RESERVE_BYTES;
+    // The brackets of the list and of the map; each entry counts with its
+    // comma.
+    let mut size = 4;
+    let mut kept = Vec::new();
+    let mut kept_items = serde_json::Map::new();
+    for row in rows {
+        let mut len = row.value.to_string().len() + 1;
+        let first_of_its_item = match items.get(&row.id) {
+            Some(item) if !kept_items.contains_key(&row.id) => {
+                // The id as a key with its quotes and colon, and the entry.
+                len += row.id.len() + 3 + item.to_string().len() + 1;
+                true
+            }
+            _ => false,
+        };
+        if kept.len() == limit || size + len > budget {
+            break;
+        }
+        size += len;
+        if first_of_its_item && let Some(item) = items.remove(&row.id) {
+            kept_items.insert(row.id, item);
+        }
+        kept.push(row.value);
+    }
+    let truncated = kept.len() < available;
+    (kept, kept_items, truncated)
 }
 
-/// Occurrences of one calendar object as list entries, and whether its
-/// expansion was cut.
+/// Moves the details of an item that has one row into that row: a map
+/// entry costs the id a second time, which pays only for an event that is
+/// listed more than once. What is left in `items` are the events with
+/// several rows. The result never grows by this, so what `fit_rows` let
+/// through still fits.
+fn inline_single_rows(rows: &mut [Value], items: &mut serde_json::Map<String, Value>) {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for id in rows.iter().filter_map(|row| row["id"].as_str()) {
+        *count.entry(id.to_string()).or_default() += 1;
+    }
+    for row in rows.iter_mut() {
+        let Some(id) = row["id"].as_str().map(str::to_string) else {
+            continue;
+        };
+        if count.get(&id) != Some(&1) {
+            continue;
+        }
+        let (Some(Value::Object(details)), Value::Object(row)) = (items.shift_remove(&id), row)
+        else {
+            continue;
+        };
+        for (name, value) in details {
+            // What the occurrence says of itself stays.
+            if !row.contains_key(&name) {
+                row.insert(name, value);
+            }
+        }
+    }
+}
+
+/// What a row and its item say of a component where they could differ:
+/// its location, its status, and the start of its description.
+fn details(comp: &calcard::icalendar::ICalendarComponent) -> [(&'static str, Option<String>); 3] {
+    use calcard::icalendar::ICalendarProperty;
+    [
+        ("location", ical::text(comp, ICalendarProperty::Location)),
+        ("status", ical::status(comp).map(str::to_string)),
+        (
+            "description",
+            ical::text(comp, ICalendarProperty::Description)
+                .map(|d| crate::text::cut(&d, ical::LIST_DESCRIPTION_CHARS)),
+        ),
+    ]
+}
+
+/// Occurrences of one calendar object as rows, with its item when it has
+/// one in the range, and whether its expansion was cut.
+///
+/// A row says when and what: `id`, `start`, `end`, `summary`, and
+/// `all_day` and `time_zone` where set. Everything else comes once, in
+/// the item: taken from the master of a series (or, where the object has
+/// none, from its first occurrence in the range). An occurrence that
+/// differs from that in its location, status or description says so in
+/// its row. An item that ends up with one row is put into that row
+/// (`inline_single_rows`).
 fn occurrences_of(
     item: &crate::caldav::RawItem,
     id: &str,
     collection_id: &str,
     window: &Window,
     cap: usize,
-) -> (Vec<Found>, bool) {
-    use calcard::icalendar::ICalendarProperty;
-    let mut found = Vec::new();
+) -> (Found, bool) {
+    use calcard::icalendar::{ICalendarComponentType, ICalendarProperty};
+    let mut found = Found::default();
     let Some(cal) = ical::parse(&item.ical) else {
         tracing::warn!(href = %item.href, "unparseable calendar object skipped");
         return (found, false);
     };
     let (occurrences, incomplete) =
         ical::event_occurrences_capped(&cal, window.from, window.to, window.tz, cap);
+    let master = cal.components.iter().position(|c| {
+        c.component_type == ICalendarComponentType::VEvent && !c.is_recurrence_override()
+    });
+    let mut shared: Option<[(&'static str, Option<String>); 3]> = None;
+    let mut recurring = false;
     for o in occurrences {
         let summary = ical::text(o.comp, ICalendarProperty::Summary);
         let location = ical::text(o.comp, ICalendarProperty::Location);
         if !mentions(window.needle.as_deref(), [&summary, &location]) {
             continue;
         }
-        let description = ical::text(o.comp, ICalendarProperty::Description)
-            .map(|d| crate::text::cut(&d, ical::LIST_DESCRIPTION_CHARS));
-        let value = json!({
+        recurring |= o.recurrence_id.is_some();
+        let shared =
+            shared.get_or_insert_with(|| details(master.map_or(o.comp, |at| &cal.components[at])));
+        let mut value = json!({
             "id": id,
-            "collection_id": collection_id,
-            "etag": item.etag,
-            "summary": summary,
             "start": ical::format_time(&o.start, &o.anchor),
             "end": ical::format_time(&o.end, &o.anchor),
+            "summary": summary,
             "all_day": (o.anchor == ical::Anchor::AllDay).then_some(true),
             "time_zone": ical::time_zone_name(&o.anchor),
-            "location": location,
-            "status": ical::status(o.comp),
-            "recurring": o.recurrence_id.is_some(),
-            "has_attendees": ical::has_attendees(o.comp),
-            "description": description,
         });
-        found.push((
-            o.start.with_timezone(&chrono::Utc),
-            summary.unwrap_or_default(),
+        for ((name, own), (_, of_item)) in details(o.comp).into_iter().zip(shared.iter()) {
+            if own.is_some() && own != *of_item {
+                value[name] = json!(own);
+            }
+        }
+        found.rows.push(Row {
+            start: o.start.with_timezone(&chrono::Utc),
+            summary: summary.unwrap_or_default(),
+            id: id.to_string(),
             value,
-        ));
+        });
+    }
+    found.total = found.rows.len();
+    if let Some(shared) = shared {
+        let of_item = master.map(|at| &cal.components[at]);
+        let alarms = master.map_or(0, |at| cal.alarms_for_id(at as u32).count());
+        let mut entry = json!({"collection_id": collection_id, "etag": item.etag});
+        for (name, value) in shared {
+            entry[name] = json!(value);
+        }
+        entry["recurrence_rule"] = json!(of_item.and_then(|c| {
+            c.property(&ICalendarProperty::Rrule)
+                .map(|e| ical::content_line(e).1)
+        }));
+        entry["recurring"] = json!(recurring.then_some(true));
+        entry["has_attendees"] = json!(cal.components.iter().any(ical::has_attendees));
+        entry["alarm_count"] = json!((alarms > 0).then_some(alarms));
+        found.items.insert(id.to_string(), entry);
     }
     (found, incomplete)
 }
@@ -262,64 +419,166 @@ mod tests {
         }
     }
 
+    fn item(name: &str, ics: String) -> crate::caldav::RawItem {
+        crate::caldav::RawItem {
+            href: format!("/dav/cal/a/default/{name}.ics"),
+            etag: "\"1\"".into(),
+            ical: ics,
+        }
+    }
+
+    const HOME: &str = "/dav/cal/a/";
+
+    fn id_of(name: &str) -> String {
+        ids::encode(HOME, &format!("/dav/cal/a/default/{name}.ics")).unwrap()
+    }
+
     /// A list shows the start of a description: 300 characters and an
-    /// ellipsis.
+    /// ellipsis. It is in the item, not in the row.
     #[test]
     fn a_long_description_is_cut_in_a_list() {
         let ics = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:l\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nSUMMARY:x\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             "d".repeat(500)
         );
-        let item = crate::caldav::RawItem {
-            href: "/dav/cal/a/default/l.ics".into(),
-            etag: "\"1\"".into(),
-            ical: ics,
-        };
         let window = window("2026-09-01T00:00:00Z", "2026-09-02T00:00:00Z");
-        let (found, _) = occurrences_json(vec![item], "/dav/cal/a/", "c", &window, 4096, 10);
-        let description = found[0].2["description"].as_str().unwrap();
+        let (found, _) = occurrences_json(vec![item("l", ics)], HOME, "c", &window, 4096, 10);
+        assert!(found.rows[0].value.get("description").is_none());
+        let description = found.items[&id_of("l")]["description"].as_str().unwrap();
         assert_eq!(description.chars().count(), 301);
         assert!(description.ends_with('…'));
     }
 
+    const DAILY: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nRRULE:FREQ=DAILY\r\nSUMMARY:x\r\nLOCATION:Room 1\r\nEND:VEVENT\r\n";
+
     #[test]
     fn only_the_earliest_occurrences_are_kept() {
-        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nRRULE:FREQ=DAILY\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let item = crate::caldav::RawItem {
-            href: "/dav/cal/a/default/d.ics".into(),
-            etag: "\"1\"".into(),
-            ical: ics.into(),
-        };
+        let ics = format!("{DAILY}END:VCALENDAR\r\n");
         let window = window("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z");
         let (found, cut) = occurrences_json(
-            vec![item],
-            "/dav/cal/a/",
+            vec![item("d", ics)],
+            HOME,
             "c",
             &window,
             ical::MAX_OCCURRENCES,
             3,
         );
         assert!(cut.is_empty());
-        assert_eq!(found.len(), 3, "bounded to keep");
-        assert_eq!(found[0].2["start"], "2026-01-01T09:00:00Z");
-        assert_eq!(found[2].2["start"], "2026-01-03T09:00:00Z");
+        assert_eq!(found.rows.len(), 3, "bounded to keep");
+        assert_eq!(found.rows[0].value["start"], "2026-01-01T09:00:00Z");
+        assert_eq!(found.rows[2].value["start"], "2026-01-03T09:00:00Z");
+        // What was counted is every occurrence in the range.
+        assert_eq!(found.total, 365);
+        assert_eq!(found.items.len(), 1);
+    }
+
+    /// A series is described once: its rows say when and what, and an
+    /// occurrence that was moved somewhere else says where.
+    #[test]
+    fn a_series_is_described_once_and_an_exception_says_what_differs() {
+        let ics = format!(
+            "{DAILY}BEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260102T090000Z\r\nDTSTART:20260102T110000Z\r\nDTEND:20260102T120000Z\r\nSUMMARY:x moved\r\nLOCATION:Room 9\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260103T090000Z\r\nDTSTART:20260103T090000Z\r\nDTEND:20260103T100000Z\r\nSUMMARY:x\r\nLOCATION:Room 1\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let window = window("2026-01-01T00:00:00Z", "2026-01-04T00:00:00Z");
+        let (found, _) = occurrences_json(vec![item("d", ics)], HOME, "c", &window, 4096, 10);
+        let rows: Vec<String> = found.rows.iter().map(|r| r.value.to_string()).collect();
+        let id = id_of("d");
+        assert_eq!(
+            rows,
+            [
+                format!(
+                    r#"{{"id":"{id}","start":"2026-01-01T09:00:00Z","end":"2026-01-01T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC"}}"#
+                ),
+                format!(
+                    r#"{{"id":"{id}","start":"2026-01-02T11:00:00Z","end":"2026-01-02T12:00:00Z","summary":"x moved","all_day":null,"time_zone":"UTC","location":"Room 9"}}"#
+                ),
+                format!(
+                    r#"{{"id":"{id}","start":"2026-01-03T09:00:00Z","end":"2026-01-03T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","status":"cancelled"}}"#
+                ),
+            ]
+        );
+        let entry = &found.items[&id];
+        assert_eq!(entry["location"], "Room 1");
+        assert_eq!(entry["recurrence_rule"], "FREQ=DAILY");
+        assert_eq!(entry["recurring"], true);
+        assert_eq!(entry["etag"], "\"1\"");
+        assert_eq!(entry["collection_id"], "c");
+        assert_eq!(entry["has_attendees"], false);
+    }
+
+    /// The rows and the map of items stay within the budget of a list
+    /// together, and what is kept is whole: every row has its item, in
+    /// time order, and no item is there without a row.
+    #[test]
+    fn rows_and_items_fit_the_budget_together() {
+        use crate::tools::{LIST_RESERVE_BYTES, RESULT_BUDGET_BYTES};
+        let window = window("2026-09-01T00:00:00Z", "2026-09-02T00:00:00Z");
+        let items: Vec<crate::caldav::RawItem> = (0..400)
+            .map(|n| {
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:f{n}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T{:02}{:02}00Z\r\nDURATION:PT5M\r\nSUMMARY:event {n:03}\r\nLOCATION:{}\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                    n / 60,
+                    n % 60,
+                    "\"".repeat(100),
+                    "d".repeat(400)
+                );
+                item(&format!("f{n}"), ics)
+            })
+            .collect();
+        let (mut found, _) = occurrences_json(items, HOME, "c", &window, 4096, 501);
+        found.sort();
+        assert_eq!(found.total, 400);
+        let (rows, items, truncated) = fit_rows(found, 500);
+        assert!(truncated, "400 events of some 700 bytes do not fit");
+        assert!(rows.len() > 50 && rows.len() < 400, "{}", rows.len());
+        assert_eq!(rows.len(), items.len());
+        // As it is written once the unset fields are left out.
+        let mut result = json!({"events": rows, "items": items});
+        let unpruned = result.to_string().len();
+        crate::tools::absent_means_unset(&mut result);
+        let written = result.to_string().len();
+        assert!(written <= unpruned);
+        assert!(
+            unpruned + LIST_RESERVE_BYTES <= RESULT_BUDGET_BYTES + 22,
+            "{unpruned} leaves no room for the fields around the list"
+        );
+        assert!(unpruned > RESULT_BUDGET_BYTES - LIST_RESERVE_BYTES - 2000);
+        let rows = result["events"].as_array().unwrap();
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row["summary"], format!("event {n:03}"), "in time order");
+            assert!(result["items"].get(row["id"].as_str().unwrap()).is_some());
+        }
+        // An event with one row gets its details there: nothing is lost,
+        // nothing is said twice, and the result does not grow.
+        let (mut rows, mut items) = (rows.clone(), result["items"].as_object().unwrap().clone());
+        inline_single_rows(&mut rows, &mut items);
+        assert!(items.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| row["etag"] == "\"1\"" && row["collection_id"] == "c")
+        );
+        let inlined = json!({"events": rows, "items": items}).to_string().len();
+        assert!(inlined < written, "{inlined} is no more than {written}");
+        // The limit cuts as before, and the items follow the rows.
+        let window = self::window("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+        let series = item("d", format!("{DAILY}END:VCALENDAR\r\n"));
+        let (found, _) = occurrences_json(vec![series], HOME, "c", &window, 4096, 501);
+        let (rows, items, truncated) = fit_rows(found, 7);
+        assert_eq!((rows.len(), items.len(), truncated), (7, 1, true));
+        // A series stays in the map, and its rows stay short.
+        let (mut rows, mut items) = (rows, items);
+        inline_single_rows(&mut rows, &mut items);
+        assert_eq!(items.len(), 1);
+        assert!(rows.iter().all(|row| row.get("etag").is_none()));
     }
 
     #[test]
     fn cut_expansion_names_the_item() {
         let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20200101T000000Z\r\nDTSTART:20200101T000000Z\r\nDTEND:20200101T000100Z\r\nRRULE:FREQ=MINUTELY\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let home = "/dav/cal/a/";
-        let item = crate::caldav::RawItem {
-            href: "/dav/cal/a/default/m.ics".into(),
-            etag: "\"1\"".into(),
-            ical: ics.into(),
-        };
         let window = window("2026-06-01T00:00:00Z", "2026-06-01T00:10:00Z");
-        let (found, cut) = occurrences_json(vec![item], home, "c", &window, 4096, 100);
-        assert!(found.is_empty());
-        assert_eq!(
-            cut,
-            [ids::encode(home, "/dav/cal/a/default/m.ics").unwrap()]
-        );
+        let (found, cut) =
+            occurrences_json(vec![item("m", ics.into())], HOME, "c", &window, 4096, 100);
+        assert!(found.rows.is_empty() && found.items.is_empty());
+        assert_eq!(cut, [id_of("m")]);
     }
 }

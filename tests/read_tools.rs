@@ -162,25 +162,40 @@ async fn single_event_in_range() {
     let out = events(&c, json!({"from": "2026-02-02", "to": "2026-02-03"})).await;
     let list = out["events"].as_array().unwrap();
     assert_eq!(list.len(), 1, "{out}");
+    // A row says when and what. An event that occurs once in the list has
+    // the rest in its row too, and there is no map of items for it.
     let e = &list[0];
     assert_eq!(e["summary"], "Dentist");
-    assert_eq!(e["location"], "Main Street 1");
     assert_eq!(e["start"], "2026-02-02T10:00:00+01:00");
     assert_eq!(e["end"], "2026-02-02T11:00:00+01:00");
     assert_eq!(e["time_zone"], "Europe/Berlin");
-    assert!(e.get("all_day").is_none(), "only when it is one: {e}");
+    assert_eq!(e["location"], "Main Street 1");
     assert_eq!(e["status"], "confirmed");
-    assert_eq!(e["recurring"], false);
     assert_eq!(e["has_attendees"], false);
     assert!(e["etag"].as_str().is_some_and(|t| !t.is_empty()));
-    for gone in ["uid", "recurrence_id"] {
-        assert!(e.get(gone).is_none(), "{gone}: {e}");
-    }
+    let fields: Vec<&String> = e.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "id",
+            "start",
+            "end",
+            "summary",
+            "time_zone",
+            "collection_id",
+            "etag",
+            "location",
+            "status",
+            "has_attendees"
+        ]
+    );
+    assert!(out.get("items").is_none(), "{out}");
+    assert_eq!(out["total"], 1);
     assert_eq!(out["truncated"], false);
     // The range is read in the server's zone; a list names none, and
     // takes none.
     let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
-    assert_eq!(fields, ["content_warning", "events", "truncated"]);
+    assert_eq!(fields, ["content_warning", "events", "total", "truncated"]);
     let (err, out) = call(
         &c,
         "list_events",
@@ -246,12 +261,64 @@ async fn weekly_series_with_override_and_exdate() {
         ]
     );
     let list = out["events"].as_array().unwrap();
-    assert!(list.iter().all(|e| e["recurring"] == true));
     assert_eq!(list[1]["summary"], "Standup (moved)");
     assert_eq!(
         list[0]["id"], list[1]["id"],
         "occurrences share the resource id"
     );
+    // The series is described once, however often it occurs.
+    let id = list[0]["id"].as_str().unwrap();
+    let standups: Vec<&Value> = list.iter().filter(|e| e["id"] == id).collect();
+    assert_eq!(standups.len(), 4);
+    for row in &standups {
+        let fields: Vec<&String> = row.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["id", "start", "end", "summary", "time_zone"]);
+    }
+    let item = &out["items"][id];
+    assert_eq!(item["recurrence_rule"], "FREQ=WEEKLY;COUNT=5");
+    assert_eq!(item["recurring"], true);
+    let text = out.to_string();
+    assert_eq!(text.matches("FREQ=WEEKLY;COUNT=5").count(), 1, "{text}");
+    assert_eq!(
+        text.matches(item["etag"].as_str().unwrap().trim_matches('"'))
+            .count(),
+        1,
+        "{text}"
+    );
+    // Only what occurs more than once is in the map; a row finds its
+    // etag in its item or in itself, never in both.
+    assert_eq!(out["items"].as_object().unwrap().len(), 1, "{out}");
+    let wider = events(&c, json!({"from": "2026-02-01", "to": "2026-05-10"})).await;
+    let rows = wider["events"].as_array().unwrap();
+    assert!(rows.len() > 4, "{wider}");
+    for row in rows {
+        let own = row.get("etag").is_some();
+        let shared = wider["items"].get(row["id"].as_str().unwrap()).is_some();
+        assert!(own != shared, "{row}");
+        assert_eq!(shared, row["id"] == id, "{row}");
+    }
+    assert_eq!(out["total"], list.len());
+}
+
+/// `total` counts the occurrences in the range, whatever the limit leaves
+/// of them; the rows that are left are the earliest, in time order.
+#[tokio::test]
+async fn a_limit_cuts_the_rows_and_total_still_counts_them() {
+    let (_s, c) = connect().await;
+    let range = json!({"from": "2026-04-01", "to": "2026-05-10", "text": "standup"});
+    let all = events(&c, range.clone()).await;
+    assert_eq!(all["total"], 4);
+    assert_eq!(all["truncated"], false);
+    let mut limited = range;
+    limited["limit"] = json!(2);
+    let cut = events(&c, limited).await;
+    assert_eq!(cut["total"], 4, "{cut}");
+    assert_eq!(cut["truncated"], true);
+    assert_eq!(
+        starts(&cut),
+        ["2026-04-06T09:00:00+02:00", "2026-04-13T11:00:00+02:00"]
+    );
+    assert_eq!(cut["items"].as_object().unwrap().len(), 1);
 }
 
 #[tokio::test]

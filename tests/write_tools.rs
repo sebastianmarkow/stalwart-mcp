@@ -207,6 +207,8 @@ async fn create_event_then_list_and_get() {
         .expect("listed");
     assert_eq!(e["id"], created["id"]);
     assert_eq!(e["etag"], created["etag"]);
+    assert_eq!(e["alarm_count"], 1);
+    assert_eq!(e["location"], "Room 2");
 }
 
 #[tokio::test]
