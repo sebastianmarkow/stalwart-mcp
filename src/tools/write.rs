@@ -220,9 +220,12 @@ async fn target(
                 Comp::Task => ctx.cfg.default_task_collection.as_deref(),
             };
             match default {
+                // As an id first: an id names one collection, and a
+                // display name may be the id of another.
                 Some(d) => Some(
                     all.iter()
-                        .find(|c| c.name.as_deref() == Some(d) || id_of(c) == d)
+                        .find(|c| id_of(c) == d)
+                        .or_else(|| all.iter().find(|c| c.name.as_deref() == Some(d)))
                         .ok_or_else(|| {
                             ToolError::invalid(format!(
                                 "the configured default collection {d:?} does not exist"

@@ -415,6 +415,42 @@ async fn configured_default_collection_is_used() {
     assert_eq!(read["collection_id"], collection_id(&c, "Chores").await);
 }
 
+/// A configured default collection is matched as an id first, then as a
+/// display name: a collection that another one is named after is still
+/// the one its id means.
+#[tokio::test]
+async fn a_default_collection_is_an_id_before_it_is_a_name() {
+    let s = stalwart().await;
+    // Two pairs, so the collection with the name comes before the one
+    // with the id in one of them, however Stalwart orders its answer.
+    for (dir, name) in [
+        ("defa", "defb"),
+        ("defb", "Bee"),
+        ("defd", "defc"),
+        ("defc", "Cee"),
+    ] {
+        let body = format!(
+            r#"<?xml version="1.0"?><C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop><D:displayname>{name}</D:displayname><C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>"#
+        );
+        let path = format!("{}{dir}/", s.calendar_home());
+        let (status, _, _) = s
+            .raw(Creds::Account, "MKCALENDAR", &path, Some(&body), &[])
+            .await;
+        assert_eq!(status, 201, "MKCALENDAR {dir}");
+    }
+    for (default, by_name) in [("defb", "defa"), ("defc", "defd")] {
+        let (_s, c) = connect_with(&format!("default_task_collection = \"{default}\"")).await;
+        let out = ok(&c, "create_task", json!({"summary": "Where to"})).await;
+        let read = ok(&c, "get_item", json!({"id": out["id"]})).await;
+        assert_eq!(read["collection_id"], default, "not {by_name}");
+    }
+    // A display name that is no id still works.
+    let (_s, c) = connect_with("default_task_collection = \"Bee\"").await;
+    let out = ok(&c, "create_task", json!({"summary": "By name"})).await;
+    let read = ok(&c, "get_item", json!({"id": out["id"]})).await;
+    assert_eq!(read["collection_id"], "defb");
+}
+
 /// A create is not retry-safe: each call makes an item of its own, and
 /// there is no key to tie two calls together.
 #[tokio::test]
