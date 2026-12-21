@@ -4,6 +4,7 @@ use calcard::icalendar::{
 use serde_json::{Map, Value, json};
 
 use super::{Caller, Ctx, Stored, ToolSpec, parse};
+use crate::caldav::Comp;
 use crate::error::ToolError;
 use crate::{ical, ids};
 
@@ -70,16 +71,16 @@ pub async fn call(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, T
     item_json(ctx, caller, &args.id, args.raw).await
 }
 
-/// One item as `get_item` returns it, if `caller` may read what is stored
-/// under the id: an event needs the calendar level, a task the tasks level.
-/// All-day and floating times are read in the server's default zone.
-pub async fn item_json(
-    ctx: &Ctx,
-    caller: Caller<'_>,
-    id: &str,
-    raw: bool,
-) -> Result<Value, ToolError> {
-    let tz = ctx.cfg.default_timezone;
+/// A stored item `caller` may read, and the collection it is in.
+pub(crate) struct Loaded {
+    pub(crate) item: crate::caldav::RawItem,
+    pub(crate) collection_id: String,
+}
+
+/// The item stored under `id`, if `caller` may read it: an event needs the
+/// calendar level, a task the tasks level. The check comes before anything
+/// of the item is looked at for an answer.
+pub(crate) async fn load(ctx: &Ctx, caller: Caller<'_>, id: &str) -> Result<Loaded, ToolError> {
     let dav = ctx.dav().await?;
     let href = ids::decode(dav.home(), id)?;
     let Some((collection_href, _)) = href.rsplit_once('/').filter(|(_, name)| !name.is_empty())
@@ -88,10 +89,35 @@ pub async fn item_json(
     };
     let collection_id = ids::encode(dav.home(), &format!("{collection_href}/"))?;
     let item = dav.get(&href).await?;
-    // Before anything of the item is looked at for the answer.
     Stored::of(&item.ical).check(caller, crate::config::Level::Read)?;
-    let cal = ical::parse(&item.ical).ok_or(ToolError::Upstream)?;
+    Ok(Loaded {
+        item,
+        collection_id,
+    })
+}
 
+/// What an event or task says, as the tools return it.
+pub(crate) struct Content {
+    pub(crate) kind: Comp,
+    /// The fields of `get_item` after the ids, in their order.
+    pub(crate) fields: Map<String, Value>,
+}
+
+impl Content {
+    /// The fields named, as far as they are set, in the order named.
+    pub(crate) fn pick(&self, names: &[&str]) -> Map<String, Value> {
+        names
+            .iter()
+            .filter_map(|name| Some((name.to_string(), self.fields.get(*name)?.clone())))
+            .collect()
+    }
+}
+
+/// The content of the event or task in `text` (of a series: its master),
+/// with a description of at most `description_chars` characters. All-day
+/// and floating times are read in `tz`. None for text that holds neither.
+pub(crate) fn content(text: &str, tz: chrono_tz::Tz, description_chars: usize) -> Option<Content> {
+    let cal = ical::parse(text)?;
     let is_item = |c: &&ICalendarComponent| {
         matches!(
             c.component_type,
@@ -102,8 +128,7 @@ pub async fn item_json(
         .components
         .iter()
         .position(|c| is_item(&c) && !c.is_recurrence_override())
-        .or_else(|| cal.components.iter().position(|c| is_item(&c)))
-        .ok_or(ToolError::NotFound)?;
+        .or_else(|| cal.components.iter().position(|c| is_item(&c)))?;
     let comp = &cal.components[main_idx];
     let is_task = comp.component_type == ICalendarComponentType::VTodo;
 
@@ -159,16 +184,10 @@ pub async fn item_json(
         .collect();
 
     let line = |p| comp.property(&p).map(|e| ical::content_line(e).1);
-    // The warning first: it has to be read before the content.
+    let description = ical::text(comp, ICalendarProperty::Description);
     let mut out = fields(json!({
-        "content_warning": super::CALENDAR_CONTENT_WARNING,
-        "kind": if is_task { "task" } else { "event" },
-        "id": id,
-        "collection_id": collection_id,
-        "etag": item.etag,
         "summary": ical::text(comp, ICalendarProperty::Summary),
-        "description": ical::text(comp, ICalendarProperty::Description)
-            .map(|d| crate::text::cut(&d, ITEM_DESCRIPTION_CHARS)),
+        "description": description.map(|d| crate::text::cut(&d, description_chars)),
         "location": ical::text(comp, ICalendarProperty::Location),
         "start": fmt(comp, ICalendarProperty::Dtstart),
     }));
@@ -203,6 +222,39 @@ pub async fn item_json(
             .map(|e| person(e, true))
             .collect::<Vec<_>>(),
     })));
+    Some(Content {
+        kind: if is_task { Comp::Task } else { Comp::Event },
+        fields: out,
+    })
+}
+
+/// One item as `get_item` returns it, if `caller` may read what is stored
+/// under the id (`load`). All-day and floating times are read in the
+/// server's default zone.
+pub async fn item_json(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    id: &str,
+    raw: bool,
+) -> Result<Value, ToolError> {
+    let Loaded {
+        item,
+        collection_id,
+    } = load(ctx, caller, id).await?;
+    if ical::parse(&item.ical).is_none() {
+        return Err(ToolError::Upstream);
+    }
+    let content = content(&item.ical, ctx.cfg.default_timezone, ITEM_DESCRIPTION_CHARS)
+        .ok_or(ToolError::NotFound)?;
+    // The warning first: it has to be read before the content.
+    let mut out = fields(json!({
+        "content_warning": super::CALENDAR_CONTENT_WARNING,
+        "kind": content.kind.name(),
+        "id": id,
+        "collection_id": collection_id,
+        "etag": item.etag,
+    }));
+    out.extend(content.fields);
     if raw {
         // Text too large to return is left out, and the result says so.
         let raw = raw_field(&item.ical);

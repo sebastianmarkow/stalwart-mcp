@@ -334,7 +334,10 @@ protects you is what each key can do:
 ## Limits worth knowing
 
 - **Deletes are permanent.** A Stalwart without the Enterprise archive keeps no
-  copy; `delete_item` returns the deleted text as the only undo.
+  copy, and neither does this server: it holds no user data between calls.
+  `delete_item` says what it removed (kind, title, start or due date) and
+  returns no text. An agent that may need the item again reads it first with
+  `get_item` and `raw: true`.
 - **What counts toward the limits.** Deletes: `delete_item`, `delete_draft`
   and `update_email` into Trash or Junk (Stalwart may empty both, so a move
   there is a deletion). Writes: `create_event`, `update_event`, `create_task`,

@@ -653,7 +653,7 @@ async fn an_item_of_neither_side_needs_both() {
     let out = refused(&k.full, "get_item", json!({"id": id})).await;
     assert_eq!(out["error"], "not_found", "{out}");
     let out = ok(&k.full, "delete_item", json!({"id": id, "etag": etag})).await;
-    assert!(out["ical"].as_str().unwrap().contains("Dear diary"));
+    assert_eq!(out, json!({"deleted": id}), "nothing of what it held");
 }
 
 /// One calendar object holds events or tasks, never both: Stalwart

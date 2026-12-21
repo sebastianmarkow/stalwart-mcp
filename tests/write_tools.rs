@@ -594,18 +594,26 @@ async fn etag_accepted_without_quotes() {
 // ---- deletes ---------------------------------------------------------------
 
 #[tokio::test]
-async fn delete_event_returns_its_text() {
+async fn delete_event_removes_it_and_says_what_went() {
     let s = stalwart().await;
     let (_srv, c) = connect().await;
-    let (id, before) = stored(s, "del-one.ics", &ics("del-one", "Bye")).await;
+    let (id, _) = stored(s, "del-one.ics", &ics("del-one", "Bye")).await;
     let etag = etag_of(&c, &id).await;
     let out = ok(&c, "delete_item", json!({"id": id, "etag": etag})).await;
     assert_eq!(out["deleted"], id);
+    // What went, and nothing else of it: a deletion is for good, and the
+    // text is no longer sent back.
     assert_eq!(
-        out["ical"].as_str().unwrap(),
-        before,
-        "the deleted text is the only undo"
+        out,
+        json!({"deleted": id, "kind": "event", "summary": "Bye", "start": "2027-04-01T09:00:00Z"})
     );
+    assert!(!out.to_string().contains("BEGIN:VCALENDAR"), "{out}");
+    // To keep an item, its text is read before: get_item with raw has
+    // exactly what was stored.
+    let (kept, before) = stored(s, "del-kept.ics", &ics("del-kept", "Kept first")).await;
+    let read = ok(&c, "get_item", json!({"id": kept, "raw": true})).await;
+    assert_eq!(read["raw"].as_str().unwrap(), before);
+    ok(&c, "delete_item", json!({"id": kept, "etag": read["etag"]})).await;
     let (err, gone) = call(&c, "get_item", json!({"id": id})).await;
     assert!(err);
     assert_eq!(gone["error"], "not_found");
@@ -682,7 +690,7 @@ async fn protocol_2026_07_28_lists_and_calls() {
 // ---- guards on what is stored -----------------------------------------------
 
 #[tokio::test]
-async fn delete_too_large_to_return_is_refused_before_deleting() {
+async fn delete_too_large_to_read_first_is_refused_before_deleting() {
     let s = stalwart().await;
     let (_srv, c) = connect().await;
     let big = ics("del-big", "Big").replace(
@@ -694,6 +702,7 @@ async fn delete_too_large_to_return_is_refused_before_deleting() {
     let (err, out) = call(&c, "delete_item", json!({"id": id, "etag": etag})).await;
     assert!(err, "{out}");
     assert_eq!(out["error"], "refused");
+    assert_eq!(out["reason"], "too_large_to_return");
     assert!(
         !call(&c, "get_item", json!({"id": id})).await.0,
         "still there"
@@ -1058,4 +1067,29 @@ async fn deleting_a_collection_is_refused_locally() {
     let d = dav(s).await;
     let r = d.delete(&format!("{}work/", d.home()), "\"x\"").await;
     assert_eq!(r, Err(ToolError::InvalidId));
+}
+
+/// A deleted task says its due date in place of a start.
+#[tokio::test]
+async fn delete_task_says_what_went() {
+    let (_srv, c) = connect().await;
+    let chores = collection_id(&c, "Chores").await;
+    let t = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Gone for good", "due": "2027-06-10"}),
+    )
+    .await;
+    let out = ok(&c, "delete_item", json!({"id": t["id"], "etag": t["etag"]})).await;
+    assert_eq!(out["deleted"], t["id"]);
+    assert_eq!(out["kind"], "task");
+    assert_eq!(out["summary"], "Gone for good");
+    assert_eq!(out["due"], "2027-06-10");
+    for gone in ["start", "ical", "undo", "etag"] {
+        assert!(out.get(gone).is_none(), "{gone}: {out}");
+    }
+    assert_eq!(
+        fails(&c, "get_item", json!({"id": t["id"]})).await["error"],
+        "not_found"
+    );
 }

@@ -137,11 +137,11 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<DeleteArgs>(
             "delete_item",
             "Delete an event or task",
-            "Delete an event or a task for good. Stalwart keeps no copy: the result \
-                returns the deleted iCalendar text, the only way to restore it. Needs the etag \
-                from your read; a conflict means the item changed since. An item with attendees \
-                is refused, and a recurring one needs whole_series: true, which removes every \
-                occurrence.",
+            "Delete an event or a task for good: there is no undo and Stalwart keeps no \
+                copy. If the item may be needed again, read it first with get_item and raw: \
+                true. Needs the etag from your read; a conflict means the item changed since. \
+                An item with attendees is refused, and a recurring one needs whole_series: \
+                true, which removes every occurrence.",
             Scope::Either(Level::Write),
             CHANGE,
         )
@@ -467,12 +467,14 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
             "this is a recurring item: deleting it removes every occurrence; set whole_series: true to do that",
         ));
     }
-    // The deleted text is the only undo; refuse before deleting if it could
-    // not be returned.
+    // A deletion is for good, and the one way to keep an item is to read
+    // its text first (get_item with raw). An item too large for that
+    // cannot be kept by the caller, so it is not deleted here.
     if current.ical.len() > super::RESULT_BUDGET_BYTES {
         return Err(ToolError::refused(
             "too_large_to_return",
-            "this item is too large to return its text as an undo; delete it in a calendar app",
+            "this item is too large to read its text with get_item first, so it could not be \
+             kept; delete it in a calendar app",
         ));
     }
     ctx.dav()
@@ -480,7 +482,17 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         .delete(&current.href, &normalised_etag(&current.etag))
         .await?;
     tracing::info!(item = %a.id, "deleted");
-    Ok(serde_json::json!({"deleted": a.id, "ical": current.ical}))
+    // What went, so the caller can say it; nothing else of the item.
+    let mut out = serde_json::Map::new();
+    out.insert("deleted".into(), a.id.into());
+    if let Some(content) = super::item::content(&current.ical, ctx.cfg.default_timezone, 0) {
+        out.insert("kind".into(), content.kind.name().into());
+        out.extend(content.pick(match content.kind {
+            Comp::Event => &["summary", "start"],
+            Comp::Task => &["summary", "due"],
+        }));
+    }
+    Ok(Value::Object(out))
 }
 
 #[cfg(test)]
