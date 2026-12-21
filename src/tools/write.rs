@@ -382,25 +382,50 @@ async fn store_new(
     fields: &[&str],
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
+    let created = |id: String| async move {
+        tracing::info!(item = %id, "created");
+        let (mut out, stored) = written(ctx, caller, &id).await?;
+        let set = set(&stored, ctx.cfg.default_timezone, fields);
+        out.insert("set".into(), set.into());
+        Ok(Value::Object(out))
+    };
     // Never over an item that is there (`If-None-Match: *`): a name that
     // is taken (one chance in 2^71 per item stored) gets another, once.
     for _ in 0..2 {
         let href = format!("{}{}.ics", collection.href, (ctx.names)());
         let id = ids::encode(dav.home(), &href)?;
         match dav.put(&href, ics, Precondition::IfNoneMatch).await {
-            Ok(_) => {
-                tracing::info!(item = %id, "created");
-                let (mut out, stored) = written(ctx, caller, &id).await?;
-                let set = set(&stored, ctx.cfg.default_timezone, fields);
-                out.insert("set".into(), set.into());
-                return Ok(Value::Object(out));
+            Ok(_) => return created(id).await,
+            Err(ToolError::Conflict) => {
+                // The name may be taken by this very create: Stalwart
+                // stored it, its answer was lost, and the request was sent
+                // again. The UID is random and made for this call, so an
+                // item that has it is the one just written, and a second
+                // name would make a second copy.
+                match dav.get(&href).await {
+                    Ok(there) if uid(&there.ical).is_some_and(|u| Some(u) == uid(ics)) => {
+                        return created(id).await;
+                    }
+                    Ok(_) | Err(ToolError::NotFound) => continue,
+                    Err(other) => return Err(other),
+                }
             }
-            Err(ToolError::Conflict) => continue,
             Err(other) => return Err(other),
         }
     }
     tracing::warn!("two names for a new item were taken");
     Err(ToolError::Upstream)
+}
+
+/// The UID of the event or task in `text`.
+fn uid(text: &str) -> Option<String> {
+    use calcard::icalendar::{ICalendarComponentType as Type, ICalendarProperty as Prop};
+    let cal = ical::parse(text)?;
+    let item = cal
+        .components
+        .iter()
+        .find(|c| matches!(c.component_type, Type::VEvent | Type::VTodo))?;
+    ical::text(item, Prop::Uid).filter(|uid| !uid.is_empty())
 }
 
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {

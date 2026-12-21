@@ -1,0 +1,128 @@
+//! A create whose answer is lost on the way: Stalwart stores the new item
+//! and answers 503, the transport sends the request again and gets 412,
+//! because the name is now taken, by the item itself. The create must end
+//! with that one item, not with a second copy under another name. With a
+//! stand-in for Stalwart, since the real one does not fail on demand.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use serde_json::json;
+use support::server::{client, fails, ok, spawn};
+
+/// Discovery and the one calendar, in one answer to every PROPFIND.
+const MULTISTATUS: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/p/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/p/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/home/work/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname><C:supported-calendar-component-set><C:comp name="VEVENT"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+
+#[derive(Default)]
+struct State {
+    /// What is stored, by path.
+    items: Mutex<BTreeMap<String, String>>,
+    puts: AtomicUsize,
+    /// The next PUT that stores something is answered with 503.
+    lose_an_answer: AtomicBool,
+}
+
+async fn answer(
+    state: Arc<State>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, HeaderMap, String) {
+    let path = uri.path().to_string();
+    let mut out = HeaderMap::new();
+    let mut items = state.items.lock().unwrap();
+    match method.as_str() {
+        "PROPFIND" => (StatusCode::MULTI_STATUS, out, MULTISTATUS.to_string()),
+        "PUT" => {
+            state.puts.fetch_add(1, Ordering::SeqCst);
+            if headers.contains_key("if-none-match") && items.contains_key(&path) {
+                return (StatusCode::PRECONDITION_FAILED, out, String::new());
+            }
+            items.insert(path, body);
+            if state.lose_an_answer.swap(false, Ordering::SeqCst) {
+                out.insert("retry-after", "0".parse().unwrap());
+                return (StatusCode::SERVICE_UNAVAILABLE, out, String::new());
+            }
+            out.insert("etag", "\"1\"".parse().unwrap());
+            (StatusCode::CREATED, out, String::new())
+        }
+        "GET" => match items.get(&path) {
+            Some(text) => {
+                out.insert("etag", "\"1\"".parse().unwrap());
+                (StatusCode::OK, out, text.clone())
+            }
+            None => (StatusCode::NOT_FOUND, out, String::new()),
+        },
+        _ => (StatusCode::METHOD_NOT_ALLOWED, out, String::new()),
+    }
+}
+
+async fn stand_in() -> (Arc<State>, String) {
+    let state = Arc::new(State::default());
+    let app = axum::Router::new().fallback({
+        let state = state.clone();
+        move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
+            answer(state.clone(), method, uri, headers, body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (state, format!("http://{addr}/"))
+}
+
+#[tokio::test]
+async fn a_create_whose_answer_was_lost_leaves_one_item() {
+    let (state, url) = stand_in().await;
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.key).await;
+    let args = json!({"collection_id": "work", "summary": "Once", "start": "2027-05-03T10:00"});
+
+    // The answer to the first PUT is lost; the item is there.
+    state.lose_an_answer.store(true, Ordering::SeqCst);
+    let created = ok(&c, "create_event", args.clone()).await;
+    assert_eq!(state.puts.load(Ordering::SeqCst), 2, "sent, and sent again");
+    {
+        let items = state.items.lock().unwrap();
+        let paths: Vec<&String> = items.keys().collect();
+        assert_eq!(paths.len(), 1, "one item, not a copy: {paths:?}");
+        let name = paths[0]
+            .strip_prefix("/home/work/")
+            .and_then(|n| n.strip_suffix(".ics"))
+            .unwrap();
+        assert_eq!(created["id"], format!("work/{name}"));
+        assert_eq!(created["summary"], "Once");
+    }
+
+    // A name taken by another item is still not this create's own: with
+    // every name taken by something else, nothing is stored or claimed.
+    let (state, url) = stand_in().await;
+    let other = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\n\
+        UID:somebody-elses\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20270401T090000Z\r\n\
+        DTEND:20270401T100000Z\r\nSUMMARY:Was here first\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    state
+        .items
+        .lock()
+        .unwrap()
+        .insert("/home/work/Taken0000001.ics".into(), other.into());
+    let server = support::server::spawn_with(
+        &url,
+        "alice@example.com",
+        "unused",
+        "",
+        Default::default(),
+        |ctx| ctx.with_names(|| "Taken0000001".to_string()),
+    )
+    .await;
+    let c = client(&server, &server.key).await;
+    let out = fails(&c, "create_event", args).await;
+    assert_eq!(out["error"], "upstream_error", "{out}");
+    let items = state.items.lock().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items["/home/work/Taken0000001.ics"], other);
+}
