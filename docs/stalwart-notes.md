@@ -155,7 +155,7 @@ days ahead: Stalwart sends nothing for events that have ended [R].
 
 The mail tools use JMAP (RFC 8620/8621) with the same app password as CalDAV.
 `list_mailboxes`, `search_emails`, `get_email` and `get_thread` only read;
-`create_draft`, `delete_draft`, `update_email` and `send_draft` are under
+`create_draft`, `delete_draft`, `organize_email` and `send_draft` are under
 "Writing and sending" below.
 
 ### Session
@@ -525,7 +525,7 @@ On top of the read set [T]:
   against a stand-in only. The state is the account's, so any other mail
   change in between refuses the destroy; stalwart-mcp checks and tries
   eight times.
-- `update_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
+- `organize_email` [T]: patching `keywords/$seen` and `keywords/$flagged`
   leaves other keywords alone; replacing `mailboxIds` moves a message, also
   into a mailbox created a moment ago and into and out of Trash.
 

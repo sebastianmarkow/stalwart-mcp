@@ -82,7 +82,7 @@ the priority. A new time for an event gives `start` and `end` together.
 
 `delete_item` says what it removed (kind, summary, start or due date).
 `create_draft` returns the draft's id, sender, recipients and subject, and
-`update_email` its id and what `changed`.
+`organize_email` its id and what `changed`.
 
 Calling a create tool twice makes two items. After an error, look before
 calling again.

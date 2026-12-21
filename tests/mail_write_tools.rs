@@ -1,5 +1,5 @@
 //! The mail tools that write (`create_draft`, `delete_draft`,
-//! `update_email`) through an MCP client against stalwart-mcp and a live
+//! `organize_email`) through an MCP client against stalwart-mcp and a live
 //! Stalwart container.
 
 mod support;
@@ -121,6 +121,25 @@ async fn drafts_with_subject(s: &TestStalwart, mail: &Mail, subject: &str) -> Ve
 
 // ---- who may write ----------------------------------------------------------
 
+/// The tool that marks, flags and moves mail is `organize_email`; its
+/// name in 0.2.0, `update_email`, is no tool any more.
+#[tokio::test]
+async fn the_tool_is_organize_email_and_the_old_name_is_gone() {
+    let (server, _c) = connect().await;
+    let (_s, mail) = stalwart().await;
+    let c = client(&server, &server.mail_write_key).await;
+    let names = tool_names(&c).await;
+    assert!(names.contains(&"organize_email".to_string()), "{names:?}");
+    assert!(!names.contains(&"update_email".to_string()), "{names:?}");
+    let out = fails(
+        &c,
+        "update_email",
+        json!({"id": mail.plain.id, "flagged": true}),
+    )
+    .await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+}
+
 #[tokio::test]
 async fn keys_below_write_neither_list_nor_call_the_write_tools() {
     let (server, _c) = connect().await;
@@ -132,7 +151,7 @@ async fn keys_below_write_neither_list_nor_call_the_write_tools() {
             ("create_draft", json!({"to": bob(), "body": "x"})),
             ("delete_draft", json!({"id": mail.plain.id})),
             (
-                "update_email",
+                "organize_email",
                 json!({"id": mail.plain.id, "flagged": true}),
             ),
         ] {
@@ -664,7 +683,7 @@ async fn delete_draft_counts_toward_the_daily_deletions() {
     );
 }
 
-// ---- update_email -----------------------------------------------------------
+// ---- organize_email -----------------------------------------------------------
 
 /// A message of the test's own in the inbox, unread and not flagged.
 async fn inbox_message(s: &TestStalwart) -> String {
@@ -678,13 +697,13 @@ async fn marks_read_and_unread() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
-    let out = ok(&c, "update_email", json!({"id": id, "unread": false})).await;
+    let out = ok(&c, "organize_email", json!({"id": id, "unread": false})).await;
     assert_eq!(out, json!({"id": id, "changed": ["unread"]}));
     assert_eq!(s.email(&id, &["keywords"]).await["keywords"]["$seen"], true);
     // What is already so is no change.
-    let out = ok(&c, "update_email", json!({"id": id, "unread": false})).await;
+    let out = ok(&c, "organize_email", json!({"id": id, "unread": false})).await;
     assert_eq!(out, json!({"id": id}));
-    let out = ok(&c, "update_email", json!({"id": id, "unread": true})).await;
+    let out = ok(&c, "organize_email", json!({"id": id, "unread": true})).await;
     assert_eq!(out, json!({"id": id, "changed": ["unread"]}));
     let stored = s.email(&id, &["keywords", "mailboxIds"]).await;
     assert!(stored["keywords"].get("$seen").is_none(), "{stored}");
@@ -708,13 +727,13 @@ async fn flags_and_unflags_without_touching_other_keywords() {
         )
         .await
         .id;
-    let out = ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    let out = ok(&c, "organize_email", json!({"id": id, "flagged": true})).await;
     assert_eq!(out, json!({"id": id, "changed": ["flagged"]}));
     let stored = s.email(&id, &["keywords"]).await;
     for keyword in ["$flagged", "$seen", "$answered"] {
         assert_eq!(stored["keywords"][keyword], true, "{keyword}");
     }
-    ok(&c, "update_email", json!({"id": id, "flagged": false})).await;
+    ok(&c, "organize_email", json!({"id": id, "flagged": false})).await;
     let stored = s.email(&id, &["keywords"]).await;
     assert!(stored["keywords"].get("$flagged").is_none(), "{stored}");
     assert_eq!(stored["keywords"]["$answered"], true);
@@ -727,7 +746,7 @@ async fn moves_to_a_mailbox_and_changes_keywords_in_one_call() {
     let id = inbox_message(s).await;
     let out = ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": id, "move_to_mailbox_id": mail.archive, "unread": false, "flagged": true}),
     )
     .await;
@@ -744,7 +763,12 @@ async fn move_to_trash_keeps_the_message() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
-    let out = ok(&c, "update_email", json!({"id": id, "move_to_trash": true})).await;
+    let out = ok(
+        &c,
+        "organize_email",
+        json!({"id": id, "move_to_trash": true}),
+    )
+    .await;
     assert_eq!(out, json!({"id": id, "changed": ["move_to_trash"]}));
     let stored = s.email(&id, &["mailboxIds", "subject"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.trash: true}));
@@ -755,7 +779,7 @@ async fn move_to_trash_keeps_the_message() {
     // And back out of the trash again.
     let back = ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": id, "move_to_mailbox_id": mail.inbox}),
     )
     .await;
@@ -769,7 +793,7 @@ async fn unknown_and_malformed_ids_change_nothing() {
     let id = inbox_message(s).await;
     let code = |args: Value| {
         let c = &c;
-        async move { fails(c, "update_email", args).await["error"].clone() }
+        async move { fails(c, "organize_email", args).await["error"].clone() }
     };
     assert_eq!(
         code(json!({"id": id, "move_to_mailbox_id": "zzzzzzzzzz", "flagged": true})).await,
@@ -804,7 +828,7 @@ async fn update_needs_one_change_and_one_destination() {
         json!({"id": id, "keywords": {"$draft": true}}),
         json!({"flagged": true}),
     ] {
-        let out = fails(&c, "update_email", args.clone()).await;
+        let out = fails(&c, "organize_email", args.clone()).await;
         assert_eq!(out["error"], "invalid_argument", "{args}");
     }
     let stored = s.email(&id, &["mailboxIds"]).await;
@@ -835,7 +859,7 @@ async fn drafts_are_not_updated() {
             json!({"id": id, "move_to_trash": true}),
             json!({"id": id, "flagged": true}),
         ] {
-            assert_eq!(refused(&c, "update_email", args).await, "is_draft");
+            assert_eq!(refused(&c, "organize_email", args).await, "is_draft");
         }
     }
     let stored = s.email(id, &["mailboxIds", "keywords"]).await;
@@ -851,7 +875,7 @@ async fn nothing_is_moved_into_the_drafts_mailbox() {
     assert_eq!(
         refused(
             &c,
-            "update_email",
+            "organize_email",
             json!({"id": id, "move_to_mailbox_id": mail.drafts, "flagged": true})
         )
         .await,
@@ -868,7 +892,7 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
     let (s, _mail) = stalwart().await;
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
-    ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    ok(&c, "organize_email", json!({"id": id, "flagged": true})).await;
     let created = s
         .jmap_calls(
             Creds::Account,
@@ -881,7 +905,7 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
     let fresh = created[0]["created"]["n"]["id"].as_str().expect("mailbox");
     let out = ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": id, "move_to_mailbox_id": fresh}),
     )
     .await;
@@ -901,35 +925,35 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
     let first = inbox_message(s).await;
     let second = inbox_message(s).await;
     // Not counted: flags, a move elsewhere, and a refused or failed call.
-    ok(&c, "update_email", json!({"id": first, "flagged": true})).await;
+    ok(&c, "organize_email", json!({"id": first, "flagged": true})).await;
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": first, "move_to_mailbox_id": mail.archive}),
     )
     .await;
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": first, "move_to_trash": false, "unread": false}),
     )
     .await;
     fails(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": "zzzzzzzzzz", "move_to_trash": true}),
     )
     .await;
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": first, "move_to_trash": true}),
     )
     .await;
     assert_eq!(
         refused(
             &c,
-            "update_email",
+            "organize_email",
             json!({"id": second, "move_to_trash": true})
         )
         .await,
@@ -938,7 +962,7 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
     let stored = s.email(&second, &["mailboxIds"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
     // Still possible once the deletions are used up.
-    ok(&c, "update_email", json!({"id": second, "flagged": true})).await;
+    ok(&c, "organize_email", json!({"id": second, "flagged": true})).await;
     // One count for both kinds.
     let draft = ok(
         &c,
@@ -964,13 +988,13 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
     }
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": ids[0], "move_to_mailbox_id": mail.trash}),
     )
     .await;
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": ids[1], "move_to_mailbox_id": mail.junk}),
     )
     .await;
@@ -978,7 +1002,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
         assert_eq!(
             refused(
                 &c,
-                "update_email",
+                "organize_email",
                 json!({"id": ids[2], "move_to_mailbox_id": destination})
             )
             .await,
@@ -988,7 +1012,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
     assert_eq!(
         refused(
             &c,
-            "update_email",
+            "organize_email",
             json!({"id": ids[2], "move_to_trash": true})
         )
         .await,
@@ -1003,13 +1027,13 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
     // Elsewhere it still moves, and out of the trash too.
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": ids[2], "move_to_mailbox_id": mail.archive}),
     )
     .await;
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": ids[0], "move_to_mailbox_id": mail.inbox}),
     )
     .await;
@@ -1031,7 +1055,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
     assert_eq!(
         refused(
             &c,
-            "update_email",
+            "organize_email",
             json!({"id": draft["id"], "move_to_mailbox_id": mail.trash})
         )
         .await,
@@ -1040,7 +1064,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
     assert_eq!(
         fails(
             &c,
-            "update_email",
+            "organize_email",
             json!({"id": "zzzzzzzzzz", "move_to_mailbox_id": mail.junk})
         )
         .await["error"],
@@ -1048,7 +1072,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
     );
     ok(
         &c,
-        "update_email",
+        "organize_email",
         json!({"id": id, "move_to_mailbox_id": mail.trash}),
     )
     .await;
@@ -1067,13 +1091,13 @@ async fn drafts_and_updates_count_toward_the_daily_writes() {
     )
     .await;
     let id = inbox_message(s).await;
-    ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
+    ok(&c, "organize_email", json!({"id": id, "flagged": true})).await;
     for (tool, args) in [
         (
             "create_draft",
             json!({"to": bob(), "subject": "Write budget two", "body": "x"}),
         ),
-        ("update_email", json!({"id": id, "flagged": false})),
+        ("organize_email", json!({"id": id, "flagged": false})),
     ] {
         let out = fails(&c, tool, args).await;
         assert_eq!(out["reason"], "limit_reached", "{tool}: {out}");

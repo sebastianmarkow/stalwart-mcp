@@ -660,7 +660,7 @@ async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<
         "get_thread" => mail::get_thread(ctx, args).await,
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
-        "update_email" => mail_write::update_email(ctx, caller, args).await,
+        "organize_email" => mail_write::organize_email(ctx, caller, args).await,
         other => Err(ToolError::invalid(format!("unknown tool {other:?}"))),
     }
 }
@@ -758,7 +758,7 @@ mod tests {
     fn the_mail_tools_of_each_level() {
         let seen = |mail| names(visible(specs(), No, No, mail));
         let read = ["list_mailboxes", "search_emails", "get_email", "get_thread"];
-        let write = ["create_draft", "delete_draft", "update_email"];
+        let write = ["create_draft", "delete_draft", "organize_email"];
         assert_eq!(seen(MailAccess::Read), read);
         assert_eq!(seen(MailAccess::Write), [&read[..], &write[..]].concat());
         assert_eq!(
@@ -948,7 +948,7 @@ mod tests {
             // A repeat makes a second draft.
             ("create_draft", false, false, false),
             ("delete_draft", false, true, false),
-            ("update_email", false, true, true),
+            ("organize_email", false, true, true),
             // Sent mail cannot be taken back; sending twice sends twice.
             ("send_draft", false, true, false),
         ];

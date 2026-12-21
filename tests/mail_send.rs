@@ -166,7 +166,7 @@ async fn send_key_lists_and_uses_the_read_and_write_tools() {
         "get_thread",
         "create_draft",
         "delete_draft",
-        "update_email",
+        "organize_email",
         "send_draft",
     ] {
         assert!(names.contains(&tool.to_string()), "{tool} in {names:?}");
@@ -203,7 +203,7 @@ async fn send_key_lists_and_uses_the_read_and_write_tools() {
     for flagged in [true, false] {
         ok(
             &sender,
-            "update_email",
+            "organize_email",
             json!({"id": mail.plain.id, "flagged": flagged}),
         )
         .await;
@@ -715,31 +715,31 @@ async fn logs_hold_no_mail_content() {
     // Organising.
     ok(
         &writer,
-        "update_email",
+        "organize_email",
         json!({"id": message.id, "flagged": true, "unread": false}),
     )
     .await;
     ok(
         &writer,
-        "update_email",
+        "organize_email",
         json!({"id": message.id, "move_to_trash": true}),
     )
     .await;
     fails(
         &writer,
-        "update_email",
+        "organize_email",
         json!({"id": message.id, "move_to_mailbox_id": "../mussel-marker"}),
     )
     .await;
     fails(
         &writer,
-        "update_email",
+        "organize_email",
         json!({"id": "scallop-marker", "flagged": true}),
     )
     .await;
     fails(
         &writer,
-        "update_email",
+        "organize_email",
         json!({"id": sent_id, "flagged": true}),
     )
     .await;
@@ -783,7 +783,7 @@ async fn logs_hold_no_mail_content() {
     for expected in [
         "tool call",
         "create_draft",
-        "update_email",
+        "organize_email",
         "delete_draft",
         "mail sent",
         "send refused",

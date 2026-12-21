@@ -49,7 +49,7 @@ const DELETE_DRAFT: Hints = Hints {
 };
 
 /// Repeating an update leaves the message as the first one did.
-const UPDATE_EMAIL: Hints = Hints {
+const ORGANIZE_EMAIL: Hints = Hints {
     read_only: false,
     destructive: true,
     idempotent: true,
@@ -82,18 +82,18 @@ pub fn specs() -> Vec<ToolSpec> {
             DELETE_DRAFT,
         )
         .budget(Budget::Delete),
-        ToolSpec::new::<UpdateEmailArgs>(
-            "update_email",
+        ToolSpec::new::<OrganizeEmailArgs>(
+            "organize_email",
             "Organise a message",
-            "Change a message's state: mark it read or unread, flag or unflag it, or move it \
-             to another mailbox or to the trash. A move takes the message out of every mailbox \
-             it was in; nothing is deleted. Give at least one change. Drafts are not changed \
-             here.",
+            "Organise a received message: mark it read or unread, flag or unflag it, or move \
+             it to another mailbox or to the trash. Its content is never changed. A move takes \
+             the message out of every mailbox it was in; nothing is deleted. Give at least one \
+             change. Drafts are not organised here.",
             MAIL_WRITE,
-            UPDATE_EMAIL,
+            ORGANIZE_EMAIL,
         )
         // A move into the trash or into Junk takes a deletion as well
-        // (`update_email`).
+        // (`organize_email`).
         .budget(Budget::Write),
     ]
 }
@@ -135,7 +135,7 @@ struct IdArgs {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct UpdateEmailArgs {
+struct OrganizeEmailArgs {
     /// Id of the message, from search_emails, get_email or get_thread.
     id: String,
     /// true: mark as unread; false: mark as read.
@@ -546,8 +546,12 @@ pub async fn delete_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     Err(ToolError::Conflict)
 }
 
-pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
-    let a: UpdateEmailArgs = parse(args)?;
+pub async fn organize_email(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    args: Value,
+) -> Result<Value, ToolError> {
+    let a: OrganizeEmailArgs = parse(args)?;
     let id = valid_id(&a.id)?;
     let to_trash = a.move_to_trash == Some(true);
     let to_mailbox = a.move_to_mailbox_id.as_deref().map(valid_id).transpose()?;
@@ -583,7 +587,7 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     if boxes.draft_like(email) {
         return Err(ToolError::refused(
             "is_draft",
-            "drafts are not changed with update_email; use delete_draft to remove one",
+            "drafts are not changed with organize_email; use delete_draft to remove one",
         ));
     }
     let destination = match to_mailbox {
@@ -637,7 +641,7 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     }
 }
 
-/// What update_email can change of a message.
+/// What organize_email can change of a message.
 #[derive(PartialEq, Eq)]
 struct Flags {
     unread: bool,
@@ -659,7 +663,7 @@ impl Flags {
         }
     }
 
-    /// The fields of update_email that differ from `after`, a move under
+    /// The fields of organize_email that differ from `after`, a move under
     /// the name `moved`.
     fn changed(&self, after: &Flags, moved: &'static str) -> Vec<&'static str> {
         [

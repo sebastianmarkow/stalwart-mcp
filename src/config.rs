@@ -226,10 +226,10 @@ struct RawMail {
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Calls that change data without deleting it (create_event,
-    /// update_event, create_task, update_task, create_draft, update_email)
+    /// update_event, create_task, update_task, create_draft, organize_email)
     /// per key per UTC day.
     pub writes_per_day: u32,
-    /// Deletions (delete_item, delete_draft, update_email into the trash
+    /// Deletions (delete_item, delete_draft, organize_email into the trash
     /// or Junk) per key per UTC day.
     pub deletes_per_day: u32,
 }

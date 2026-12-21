@@ -124,7 +124,7 @@ The main ones:
 | tasks `read` | `list_tasks`, and `list_collections`, `get_item` for tasks |
 | tasks `write` | adds `create_task`, `update_task`, and `delete_item` for tasks |
 | mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
-| mail `write` | adds `create_draft`, `delete_draft`, `update_email` |
+| mail `write` | adds `create_draft`, `delete_draft`, `organize_email` |
 | mail `send` | adds `send_draft` |
 
 The calendar and task levels are independent: a key with only `tasks =

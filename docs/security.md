@@ -77,7 +77,7 @@ passwords, expired ones included.
 ## Mail
 
 - **Drafts stay drafts.** `create_draft` writes into the Drafts mailbox only,
-  `delete_draft` destroys only drafts, and `update_email` neither changes
+  `delete_draft` destroys only drafts, and `organize_email` neither changes
   drafts nor moves anything into Drafts.
 - **Sending is fail-closed.** `send_draft` needs the key's `send` level, and:
   - an allowlist (`send_allowed_recipients`) that covers every recipient
