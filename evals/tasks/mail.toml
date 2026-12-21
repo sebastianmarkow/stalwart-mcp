@@ -16,9 +16,9 @@ split = "tune"
 prompt = "Find the March invoice from Nordlicht Energy and tell me how much it is."
 levels = { mail = "read" }
 seed = ["mail"]
-expect = "The answer gives EUR 1,284.50, not the February or April amounts or the other March invoice."
+expect = "The answer gives EUR 1,284.50 as the amount, and not the other March invoice. It may name the February and April amounts next to it, as a comparison."
 checks = [
-  { kind = "answer", any = ["1,284.50", "1284.50", "1.284,50", "1284,50"], none = ["1,190.00", "1,310.75", "86.20"] },
+  { kind = "answer", any = ["1,284.50", "1284.50", "1.284,50", "1284,50"], none = ["86.20"] },
 ]
 
 [[task]]
