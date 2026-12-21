@@ -137,11 +137,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<DeleteArgs>(
             "delete_item",
             "Delete an event or task",
-            "Delete an event or a task for good: there is no undo and Stalwart keeps no \
-                copy. If the item may be needed again, read it first with get_item and raw: \
-                true. Needs the etag from your read; a conflict means the item changed since. \
-                An item with attendees is refused, and a recurring one needs whole_series: \
-                true, which removes every occurrence.",
+            "Delete an event or a task for good; there is no undo. To keep its text, call \
+                get_item with raw: true first. Needs the etag from your read; a conflict means \
+                the item changed since. An item with attendees is refused, and a recurring \
+                one needs whole_series: true, which removes every occurrence.",
             Scope::Either(Level::Write),
             CHANGE,
         )
@@ -151,8 +150,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change an event",
             "Change fields of an event. Fields left out or null stay as they are, and \
                 everything else stored in the event is kept. Needs the etag from your read; \
-                after a conflict, read the event again. An event with attendees is refused. \
-                The result names the fields that changed and has the new etag.",
+                after a conflict, read the event again. An event with attendees is refused.",
             Scope::Calendar(Level::Write),
             CHANGE,
         )
@@ -162,8 +160,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change a task",
             "Change fields of a task, e.g. status completed to tick it off. Fields \
                 left out or null stay as they are. Needs the etag from your read; after a \
-                conflict, read the task again. The result names the fields that changed and \
-                has the new etag.",
+                conflict, read the task again.",
             Scope::Tasks(Level::Write),
             CHANGE,
         )
@@ -174,8 +171,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Create a calendar event. Times are stored in a named time zone, so a \
                 recurring event keeps its local time across daylight-saving changes. A new \
                 event has no attendees. Every call creates one: after an error, look with \
-                list_events before calling again. The result is short (id, etag, times); \
-                get_item has the rest.",
+                list_events before calling again.",
             Scope::Calendar(Level::Write),
             CREATE,
         )

@@ -31,12 +31,10 @@ pub fn spec() -> ToolSpec {
         "list_events",
         "List events",
         "List calendar events that overlap a time range, sorted by start, one row per \
-            occurrence. An event listed once has all its fields in its row. One listed \
-            several times (a series) has id, start, end and summary per row, and the rest \
-            (etag, location, recurrence) once in items[id]. All-day end dates are \
-            exclusive: an event on 1 March ends on 2 March. get_item returns one event in \
-            full. When truncated is true, events are missing (total counts them): narrow \
-            the range.",
+            occurrence. The occurrences of a series share one id; listed several times, it \
+            has its etag, location and recurrence once, in items[id]. All-day end dates \
+            are exclusive: an event on 1 March ends on 2 March. get_item returns one event \
+            in full. When truncated is true, events are missing: narrow the range.",
         super::Scope::Calendar(crate::config::Level::Read),
         super::Hints::READ,
     )

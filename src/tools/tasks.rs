@@ -25,12 +25,12 @@ struct Args {
     /// Which tasks: "open" (default), "completed" or "all".
     #[serde(default)]
     status: StatusFilter,
-    /// Only tasks due at or after this point (inclusive): YYYY-MM-DD or a
+    /// Only tasks due at or after this point (inclusive), same forms as
+    /// due_before.
+    due_after: Option<String>,
+    /// Only tasks due before this point (exclusive): YYYY-MM-DD or a
     /// date-time in the server's time zone, or RFC 3339. Tasks without a
     /// due date are left out.
-    due_after: Option<String>,
-    /// Only tasks due before this point (exclusive), same forms. With
-    /// due_after: a range, e.g. Monday to next Monday for "this week".
     due_before: Option<String>,
     /// Only these collections (ids from list_collections). Default: all that
     /// hold tasks.
@@ -47,10 +47,9 @@ pub fn spec() -> ToolSpec {
     ToolSpec::new::<Args>(
         "list_tasks",
         "List tasks",
-        "List tasks (to-dos), sorted by due date, undated ones last. Descriptions are \
-            shortened; get_item returns one task in full. due_after (inclusive) and \
-            due_before (exclusive) give the tasks due in a range. When truncated is true, \
-            ask for the next page with offset.",
+        "List tasks (to-dos), sorted by due date, undated ones last. A row has the start \
+            of the task's description if it has one; get_item returns one task in full. \
+            When truncated is true, ask for the next page with offset.",
         super::Scope::Tasks(crate::config::Level::Read),
         super::Hints::READ,
     )

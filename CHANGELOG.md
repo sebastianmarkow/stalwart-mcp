@@ -85,8 +85,9 @@ a prompt, a script or a test that relied on a field listed above.
   to keep the item's text first. The deletion is still refused for an item
   with attendees, for a series without `whole_series: true`, for a stale
   etag, and for an item too large to be read back first.
-- The descriptions of `list_events`, `list_tasks`, `get_thread` and the write
-  tools say what their results hold now.
+- The descriptions of `list_events`, `list_tasks` and `get_thread` say what
+  their results hold now. All tool descriptions together grew by about 250
+  characters, which a client reads on every connection.
 - Evaluations: four more tasks (a deletion, the tasks due in the next seven
   days, a week with recurring events, the dates of a series), and a new
   baseline in `evals/baseline.md`.
