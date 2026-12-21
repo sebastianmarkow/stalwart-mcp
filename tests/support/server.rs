@@ -151,8 +151,13 @@ pub async fn spawn_with(
 pub type McpClient = rmcp::service::RunningService<rmcp::RoleClient, ()>;
 
 pub async fn client(server: &TestServer, key: &str) -> McpClient {
+    client_at(&server.url(), key).await
+}
+
+/// A client of the server at `url` (its `/mcp` endpoint) with `key`.
+pub async fn client_at(url: &str, key: &str) -> McpClient {
     let cfg =
-        StreamableHttpClientTransportConfig::with_uri(server.url()).auth_header(key.to_string());
+        StreamableHttpClientTransportConfig::with_uri(url.to_string()).auth_header(key.to_string());
     ().serve(StreamableHttpClientTransport::from_config(cfg))
         .await
         .unwrap()
