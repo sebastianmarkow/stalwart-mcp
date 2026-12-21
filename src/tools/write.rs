@@ -151,7 +151,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change an event",
             "Change fields of an event. Fields left out or null stay as they are, and \
                 everything else stored in the event is kept. Needs the etag from your read; \
-                after a conflict, read the event again. An event with attendees is refused.",
+                after a conflict, read the event again. An event with attendees is refused. \
+                The result names the fields that changed and has the new etag.",
             Scope::Calendar(Level::Write),
             CHANGE,
         )
@@ -161,7 +162,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change a task",
             "Change fields of a task, e.g. status completed to tick it off. Fields \
                 left out or null stay as they are. Needs the etag from your read; after a \
-                conflict, read the task again.",
+                conflict, read the task again. The result names the fields that changed and \
+                has the new etag.",
             Scope::Tasks(Level::Write),
             CHANGE,
         )
@@ -172,7 +174,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Create a calendar event. Times are stored in a named time zone, so a \
                 recurring event keeps its local time across daylight-saving changes. A new \
                 event has no attendees. Every call creates one: after an error, look with \
-                list_events before calling again.",
+                list_events before calling again. The result is short (id, etag, times); \
+                get_item has the rest.",
             Scope::Calendar(Level::Write),
             CREATE,
         )
@@ -277,8 +280,76 @@ fn resource_name() -> String {
     format!("{}.ics", crate::keys::hex(&rand::random::<[u8; 16]>()))
 }
 
-/// Stores a new item under a name of its own and returns it as get_item
-/// does. A create is not retry-safe: a second call makes a second item.
+/// The fields of `update_event` and of `update_task` that say something
+/// of the item, in the order a result names them as changed.
+const EVENT_FIELDS: [&str; 8] = [
+    "summary",
+    "start",
+    "end",
+    "time_zone",
+    "location",
+    "description",
+    "recurrence_rule",
+    "alarms",
+];
+const TASK_FIELDS: [&str; 6] = [
+    "summary",
+    "due",
+    "start",
+    "priority",
+    "description",
+    "status",
+];
+
+/// What a write tool says of the item it wrote: its id, the etag the next
+/// change needs, and the core fields as they are stored now. The item is
+/// read back for it through `item::load`, so the key's level for what is
+/// stored is checked before anything about it is returned. Also returns
+/// the stored text.
+async fn written(
+    ctx: &Ctx,
+    caller: Caller<'_>,
+    id: &str,
+) -> Result<(serde_json::Map<String, Value>, String), ToolError> {
+    let stored = super::item::load(ctx, caller, id).await?.item;
+    let content = super::item::content(&stored.ical, ctx.cfg.default_timezone, 0);
+    let mut out = serde_json::Map::new();
+    // The warning first: it has to be read before the content.
+    out.insert(
+        "content_warning".into(),
+        super::CALENDAR_CONTENT_WARNING.into(),
+    );
+    out.insert("id".into(), id.into());
+    out.insert("etag".into(), stored.etag.into());
+    // The write tools store events and tasks; anything else would have
+    // its ids alone.
+    if let Some(content) = content {
+        out.extend(content.core());
+    }
+    Ok((out, stored.ical))
+}
+
+/// The names among `fields` whose value differs between the item's text
+/// `before` and `after`, all of each value compared.
+fn changed(before: &str, after: &str, tz: chrono_tz::Tz, fields: &[&str]) -> Vec<String> {
+    let of = |text| super::item::content(text, tz, usize::MAX).map(|c| c.fields);
+    let (before, after) = (of(before), of(after));
+    let value = |side: &Option<serde_json::Map<String, Value>>, name: &str| {
+        side.as_ref()
+            .and_then(|fields| fields.get(name))
+            .filter(|v| !v.is_null())
+            .cloned()
+    };
+    fields
+        .iter()
+        .filter(|name| value(&before, name) != value(&after, name))
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// Stores a new item under a name of its own and returns what `written`
+/// says of it. A create is not retry-safe: a second call makes a second
+/// item.
 async fn store_new(
     ctx: &Ctx,
     caller: Caller<'_>,
@@ -297,9 +368,7 @@ async fn store_new(
             other => other,
         })?;
     tracing::info!(item = %id, "created");
-    let mut out = super::item::item_json(ctx, caller, &id, false).await?;
-    out["collection_name"] = serde_json::json!(collection.name);
-    Ok(out)
+    Ok(Value::Object(written(ctx, caller, &id).await?.0))
 }
 
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
@@ -384,6 +453,8 @@ async fn load_for_change(
 
 /// Loads the item for a change (`load_for_change`), applies `patch` and
 /// stores the result on the condition that the item is still the one read.
+/// Returns what `written` says of it, and `changed`: the tool's fields
+/// whose stored value is another now.
 async fn change(
     ctx: &Ctx,
     caller: Caller<'_>,
@@ -403,7 +474,14 @@ async fn change(
         )
         .await?;
     tracing::info!(item = %id, "updated");
-    super::item::item_json(ctx, caller, id, false).await
+    let (mut out, stored) = written(ctx, caller, id).await?;
+    let fields: &[&str] = match kind {
+        Comp::Event => &EVENT_FIELDS,
+        Comp::Task => &TASK_FIELDS,
+    };
+    let changed = changed(&current.ical, &stored, ctx.cfg.default_timezone, fields);
+    out.insert("changed".into(), changed.into());
+    Ok(Value::Object(out))
 }
 
 pub async fn update_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {

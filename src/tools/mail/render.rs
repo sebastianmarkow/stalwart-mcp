@@ -440,6 +440,23 @@ pub(in crate::tools) fn email_result(
     out
 }
 
+/// A new draft as create_draft returns it: who it is from and to, and its
+/// subject. Its body is the caller's own text and is not sent back.
+pub(in crate::tools) fn draft_result(
+    draft: &Fetched,
+    boxes: &Mailboxes,
+) -> serde_json::Map<String, Value> {
+    let (mut headers, _) = email_headers(&draft.email, LEVELS[0], boxes);
+    let mut out = serde_json::Map::new();
+    out.insert("content_warning".into(), json!(CONTENT_WARNING));
+    for field in ["id", "from", "to", "cc", "bcc", "subject"] {
+        if let Some(value) = headers.remove(field) {
+            out.insert(field.into(), value);
+        }
+    }
+    out
+}
+
 /// The result of get_thread from the fetched messages of a thread of
 /// `total` messages: oldest first, bodies cut, each message within its own
 /// budget (so no single one can take the whole result); when they do not

@@ -169,10 +169,28 @@ async fn create_event_then_list_and_get() {
     assert_eq!(created["summary"], "Design review");
     assert_eq!(created["start"], "2027-02-01T14:00:00+01:00");
     assert_eq!(created["end"], "2027-02-01T14:45:00+01:00");
-    assert_eq!(created["collection_name"], "Work");
-    assert!(created.get("existing").is_none(), "{created}");
+    assert_eq!(created["time_zone"], "Europe/Berlin");
+    // A write result is short: the ids and the core fields as stored.
+    let fields: Vec<&String> = created.as_object().unwrap().keys().collect();
     assert_eq!(
-        created["alarms"],
+        fields,
+        [
+            "content_warning",
+            "id",
+            "etag",
+            "summary",
+            "start",
+            "end",
+            "time_zone"
+        ]
+    );
+    // The rest is stored all the same, and get_item has it.
+    let read = ok(&c, "get_item", json!({"id": created["id"]})).await;
+    assert_eq!(read["collection_id"], work);
+    assert_eq!(read["location"], "Room 2");
+    assert_eq!(read["etag"], created["etag"]);
+    assert_eq!(
+        read["alarms"],
         json!([{"action": "display", "trigger": "-PT10M"}])
     );
     let listed = ok(
@@ -236,10 +254,17 @@ async fn create_task_in_task_collection() {
         json!({"collection_id": chores, "summary": "Buy milk", "due": "2027-01-10", "priority": 1}),
     )
     .await;
-    assert_eq!(out["kind"], "task");
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        ["content_warning", "id", "etag", "summary", "due", "status"]
+    );
     assert_eq!(out["due"], "2027-01-10");
     assert_eq!(out["status"], "needs-action");
-    assert_eq!(out["collection_name"], "Chores");
+    let read = ok(&c, "get_item", json!({"id": out["id"]})).await;
+    assert_eq!(read["kind"], "task");
+    assert_eq!(read["collection_id"], chores);
+    assert_eq!(read["priority"], 1);
 }
 
 #[tokio::test]
@@ -273,7 +298,8 @@ async fn create_without_collection_lists_candidates() {
 async fn configured_default_collection_is_used() {
     let (_s, c) = connect_with("default_task_collection = \"Chores\"").await;
     let out = ok(&c, "create_task", json!({"summary": "Water plants"})).await;
-    assert_eq!(out["collection_name"], "Chores");
+    let read = ok(&c, "get_item", json!({"id": out["id"]})).await;
+    assert_eq!(read["collection_id"], collection_id(&c, "Chores").await);
 }
 
 /// A create is not retry-safe: each call makes an item of its own, and
@@ -390,6 +416,26 @@ async fn update_event_summary() {
     .await;
     assert_eq!(out["summary"], "New title");
     assert_ne!(out["etag"].as_str().unwrap(), etag);
+    assert_eq!(out["changed"], json!(["summary"]));
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "content_warning",
+            "id",
+            "etag",
+            "summary",
+            "start",
+            "end",
+            "time_zone",
+            "changed"
+        ]
+    );
+    assert_eq!(
+        out["etag"],
+        etag_of(&c, &id).await,
+        "the etag of the next change"
+    );
 }
 
 #[tokio::test]
@@ -899,8 +945,13 @@ async fn task_notes_are_written_read_and_cleared() {
         json!({"collection_id": chores, "summary": "Return parcel", "description": notes}),
     )
     .await;
+    assert!(t.get("description").is_none(), "a write result is short");
+    async fn description(c: &McpClient, id: Value) -> Value {
+        ok(c, "get_item", json!({"id": id})).await["description"].clone()
+    }
     assert_eq!(
-        t["description"], notes,
+        description(&c, t["id"].clone()).await,
+        notes,
         "notes stored with line breaks and punctuation"
     );
     let listed = ok(
@@ -919,14 +970,19 @@ async fn task_notes_are_written_read_and_cleared() {
         json!({"id": t["id"], "etag": t["etag"], "description": "Done at the post office."}),
     )
     .await;
-    assert_eq!(edited["description"], "Done at the post office.");
+    assert_eq!(edited["changed"], json!(["description"]));
+    assert_eq!(
+        description(&c, t["id"].clone()).await,
+        "Done at the post office."
+    );
     let cleared = ok(
         &c,
         "update_task",
         json!({"id": t["id"], "etag": edited["etag"], "description": ""}),
     )
     .await;
-    assert_eq!(cleared["description"], Value::Null);
+    assert_eq!(cleared["changed"], json!(["description"]));
+    assert_eq!(description(&c, t["id"].clone()).await, Value::Null);
     // There is no other way to say it, and a null changes nothing.
     let out = fails(
         &c,
@@ -947,15 +1003,19 @@ async fn task_notes_are_written_read_and_cleared() {
         json!({"id": t["id"], "etag": noted["etag"], "description": null, "priority": 2}),
     )
     .await;
-    assert_eq!(kept["description"], "Again.");
-    assert_eq!(kept["priority"], 2);
+    assert_eq!(kept["changed"], json!(["priority"]));
+    let read = ok(&c, "get_item", json!({"id": t["id"]})).await;
+    assert_eq!(read["description"], "Again.");
+    assert_eq!(read["priority"], 2);
     let no_priority = ok(
         &c,
         "update_task",
         json!({"id": t["id"], "etag": kept["etag"], "priority": 0}),
     )
     .await;
-    assert_eq!(no_priority["priority"], Value::Null);
+    assert_eq!(no_priority["changed"], json!(["priority"]));
+    let read = ok(&c, "get_item", json!({"id": t["id"]})).await;
+    assert_eq!(read["priority"], Value::Null);
 }
 
 /// Progress is not an argument: completing a task stores 100 percent (as
@@ -1091,5 +1151,93 @@ async fn delete_task_says_what_went() {
     assert_eq!(
         fails(&c, "get_item", json!({"id": t["id"]})).await["error"],
         "not_found"
+    );
+}
+
+/// An update says which of its fields changed what is stored, by the
+/// names the tool takes them under, and nothing of the rest of the item.
+#[tokio::test]
+async fn an_update_says_what_changed() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let e = ok(
+        &c,
+        "create_event",
+        json!({"collection_id": work, "summary": "Changes", "start": "2027-07-01T10:00",
+            "location": "Room 1", "description": "Notes of the event"}),
+    )
+    .await;
+    assert!(e.get("changed").is_none(), "a create changes nothing: {e}");
+    async fn update(c: &McpClient, of: &Value, mut args: Value) -> Value {
+        args["id"] = of["id"].clone();
+        args["etag"] = of["etag"].clone();
+        let mut out = ok(c, "update_event", args).await;
+        out["id"] = of["id"].clone();
+        out
+    }
+    let moved = update(
+        &c,
+        &e,
+        json!({"start": "2027-07-01T11:00", "end": "2027-07-01T12:30", "location": "Room 2",
+            "alarms": [15], "summary": "Changes"}),
+    )
+    .await;
+    assert_eq!(
+        moved["changed"],
+        json!(["start", "end", "location", "alarms"]),
+        "in the order of the tool's fields; the summary given is the one stored"
+    );
+    assert_eq!(moved["start"], "2027-07-01T11:00:00+02:00");
+    assert_eq!(moved["end"], "2027-07-01T12:30:00+02:00");
+    for long in ["location", "description", "alarms", "collection_id", "kind"] {
+        assert!(moved.get(long).is_none(), "{long}: {moved}");
+    }
+    assert!(!moved.to_string().contains("Notes of the event"), "{moved}");
+    // Nothing given that differs: nothing changed, and it says so by
+    // leaving the field out.
+    let same = update(&c, &moved, json!({"location": "Room 2"})).await;
+    assert!(same.get("changed").is_none(), "{same}");
+    let series = update(
+        &c,
+        &same,
+        json!({"recurrence_rule": "FREQ=WEEKLY;COUNT=3", "description": "", "time_zone": "Europe/Lisbon",
+            "start": "2027-07-01T11:00", "end": "2027-07-01T12:30"}),
+    )
+    .await;
+    assert_eq!(
+        series["changed"],
+        json!([
+            "start",
+            "end",
+            "time_zone",
+            "description",
+            "recurrence_rule"
+        ])
+    );
+    assert_eq!(series["time_zone"], "Europe/Lisbon");
+
+    let chores = collection_id(&c, "Chores").await;
+    let t = ok(&c, "create_task", task("Changes of a task", &chores)).await;
+    let done = ok(
+        &c,
+        "update_task",
+        json!({"id": t["id"], "etag": t["etag"], "status": "completed", "due": "2027-07-02"}),
+    )
+    .await;
+    assert_eq!(done["changed"], json!(["due", "status"]));
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["due"], "2027-07-02");
+    let fields: Vec<&String> = done.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "content_warning",
+            "id",
+            "etag",
+            "summary",
+            "due",
+            "status",
+            "changed"
+        ]
     );
 }

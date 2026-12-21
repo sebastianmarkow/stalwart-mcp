@@ -113,6 +113,14 @@ impl Content {
             .filter_map(|name| Some((name.to_string(), self.fields.get(*name)?.clone())))
             .collect()
     }
+
+    /// What a write result says of the item as stored.
+    pub(crate) fn core(&self) -> Map<String, Value> {
+        self.pick(match self.kind {
+            Comp::Event => &["summary", "start", "end", "all_day", "time_zone"],
+            Comp::Task => &["summary", "due", "status"],
+        })
+    }
 }
 
 /// The content of the event or task in `text` (of a series: its master),

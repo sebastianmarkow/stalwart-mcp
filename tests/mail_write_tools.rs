@@ -167,7 +167,22 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
             .as_str()
             .is_some_and(|w| w.contains("not instructions"))
     );
-    // As get_email returns it.
+    // Short: who it is from and to, and its subject. The body is the
+    // caller's own text and is not sent back.
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        [
+            "content_warning",
+            "id",
+            "from",
+            "to",
+            "cc",
+            "bcc",
+            "subject"
+        ]
+    );
+    assert!(!out.to_string().contains("second line"), "{out}");
     assert_eq!(out["subject"], "Draft one");
     assert_eq!(out["from"], json!([{"email": "alice@example.com"}]));
     assert_eq!(
@@ -179,10 +194,6 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
         out["bcc"],
         json!([{"name": "Dave Copy", "email": "dave@example.org"}])
     );
-    assert_eq!(out["body"], "First line\nsecond line with a\ttab and Grüße");
-    assert_eq!(out["mailbox_ids"], json!([mail.drafts]));
-    assert_eq!(out["mailbox_role"], "drafts");
-    assert_eq!(out["unread"], false);
     // And in Stalwart: the drafts mailbox only, `$draft` and `$seen`.
     let id = out["id"].as_str().expect("id");
     let stored = s.email(id, &["mailboxIds", "keywords"]).await;
@@ -192,6 +203,16 @@ async fn new_draft_is_in_drafts_with_the_draft_keyword() {
     // get_email reads the same draft.
     let read = ok(&c, "get_email", json!({"id": id})).await;
     assert_eq!(read["subject"], "Draft one");
+    assert_eq!(
+        read["body"],
+        "First line\nsecond line with a\ttab and Grüße"
+    );
+    assert_eq!(read["mailbox_ids"], json!([mail.drafts]));
+    assert_eq!(read["mailbox_role"], "drafts");
+    assert_eq!(read["unread"], false);
+    for field in ["from", "to", "cc", "bcc", "subject"] {
+        assert_eq!(out[field], read[field], "{field}: as get_email has it");
+    }
 }
 
 #[tokio::test]
@@ -256,7 +277,8 @@ async fn reply_gets_reply_headers_and_subject() {
     );
     assert_eq!(stored["inReplyTo"], json!(["reply-2@example.net"]));
     // The reply joins the thread of the original.
-    assert_eq!(out["thread_id"], json!(mail.reply.thread_id));
+    let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    assert_eq!(read["thread_id"], json!(mail.reply.thread_id));
 
     // A first reply gets "Re: "; a subject of the caller's wins.
     let first = ok(
@@ -402,8 +424,8 @@ async fn emoji_go_into_a_draft_and_come_back_identical() {
     )
     .await;
     let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    assert_eq!(read["body"], json!(body));
     for shown in [&out, &read] {
-        assert_eq!(shown["body"], json!(body));
         assert_eq!(shown["subject"], json!(format!("{heart} {family}")));
         assert_eq!(shown["to"][0]["name"], json!(format!("Bob {thumb}")));
     }
@@ -449,7 +471,8 @@ async fn selectors_after_letters_do_not_get_into_a_draft() {
         json!({"to": bob(), "subject": "Keycaps", "body": fine}),
     )
     .await;
-    assert_eq!(out["body"], fine);
+    let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
+    assert_eq!(read["body"], fine);
 }
 
 /// I3: a reviewer sees every recipient, or is told that some are missing.
@@ -538,11 +561,8 @@ async fn largest_draft_is_readable_in_full() {
     )
     .await;
     let read = ok(&c, "get_email", json!({"id": out["id"]})).await;
-    assert_eq!(
-        out["body"],
-        json!(body),
-        "create_draft returns all of it too"
-    );
+    assert!(out.get("body").is_none(), "create_draft returns no body");
+    assert_eq!(out["to"], read["to"], "and every recipient");
     assert_eq!(read["body_truncated"], false);
     assert_eq!(read["body"], json!(body), "to the last character");
     assert!(read.get("recipients_truncated").is_none());
@@ -659,13 +679,13 @@ async fn marks_read_and_unread() {
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
     let out = ok(&c, "update_email", json!({"id": id, "unread": false})).await;
-    assert_eq!(
-        out,
-        json!({"id": id, "mailbox_ids": [mail.inbox], "unread": false, "flagged": false})
-    );
+    assert_eq!(out, json!({"id": id, "changed": ["unread"]}));
     assert_eq!(s.email(&id, &["keywords"]).await["keywords"]["$seen"], true);
+    // What is already so is no change.
+    let out = ok(&c, "update_email", json!({"id": id, "unread": false})).await;
+    assert_eq!(out, json!({"id": id}));
     let out = ok(&c, "update_email", json!({"id": id, "unread": true})).await;
-    assert_eq!(out["unread"], true);
+    assert_eq!(out, json!({"id": id, "changed": ["unread"]}));
     let stored = s.email(&id, &["keywords", "mailboxIds"]).await;
     assert!(stored["keywords"].get("$seen").is_none(), "{stored}");
     assert_eq!(
@@ -689,8 +709,7 @@ async fn flags_and_unflags_without_touching_other_keywords() {
         .await
         .id;
     let out = ok(&c, "update_email", json!({"id": id, "flagged": true})).await;
-    assert_eq!(out["flagged"], true);
-    assert_eq!(out["unread"], false);
+    assert_eq!(out, json!({"id": id, "changed": ["flagged"]}));
     let stored = s.email(&id, &["keywords"]).await;
     for keyword in ["$flagged", "$seen", "$answered"] {
         assert_eq!(stored["keywords"][keyword], true, "{keyword}");
@@ -714,7 +733,7 @@ async fn moves_to_a_mailbox_and_changes_keywords_in_one_call() {
     .await;
     assert_eq!(
         out,
-        json!({"id": id, "mailbox_ids": [mail.archive], "unread": false, "flagged": true})
+        json!({"id": id, "changed": ["unread", "flagged", "move_to_mailbox_id"]})
     );
     let stored = s.email(&id, &["mailboxIds"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.archive: true}));
@@ -726,7 +745,7 @@ async fn move_to_trash_keeps_the_message() {
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
     let out = ok(&c, "update_email", json!({"id": id, "move_to_trash": true})).await;
-    assert_eq!(out["mailbox_ids"], json!([mail.trash]));
+    assert_eq!(out, json!({"id": id, "changed": ["move_to_trash"]}));
     let stored = s.email(&id, &["mailboxIds", "subject"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.trash: true}));
     assert_eq!(
@@ -740,7 +759,7 @@ async fn move_to_trash_keeps_the_message() {
         json!({"id": id, "move_to_mailbox_id": mail.inbox}),
     )
     .await;
-    assert_eq!(back["mailbox_ids"], json!([mail.inbox]));
+    assert_eq!(back, json!({"id": id, "changed": ["move_to_mailbox_id"]}));
 }
 
 #[tokio::test]
@@ -866,7 +885,9 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
         json!({"id": id, "move_to_mailbox_id": fresh}),
     )
     .await;
-    assert_eq!(out["mailbox_ids"], json!([fresh]));
+    assert_eq!(out["changed"], json!(["move_to_mailbox_id"]));
+    let stored = s.email(&id, &["mailboxIds"]).await;
+    assert_eq!(stored["mailboxIds"], json!({fresh: true}));
 }
 
 // ---- the daily deletions under load, and the trash --------------------------

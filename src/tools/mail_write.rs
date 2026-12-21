@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use super::mail::{
-    ALWAYS_SHOWN_BODY_CHARS, BODY_CHARS, Mailboxes, email_result, fetch_email, has_keyword, list,
-    mailbox_ids, off_the_runtime,
+    ALWAYS_SHOWN_BODY_CHARS, BODY_CHARS, Mailboxes, draft_result, fetch_email, has_keyword, list,
+    mailbox_ids,
 };
 use super::{Budget, Caller, Ctx, Hints, Scope, ToolSpec, parse};
 use crate::error::ToolError;
@@ -481,8 +481,7 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         });
     };
     let stored = fetch_email(ctx, valid_id(id).map_err(|_| ToolError::Upstream)?).await?;
-    let out = off_the_runtime(move || email_result(&stored, BODY_CHARS, &boxes)).await?;
-    Ok(Value::Object(out))
+    Ok(Value::Object(draft_result(&stored, &boxes)))
 }
 
 /// Times `delete_draft` checks the draft and tries to destroy it before it
@@ -624,7 +623,13 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     }
     // A move into the trash or into Junk counts as a deletion, however the
     // mailbox was named: Stalwart may empty both by itself.
-    let update = apply_update(jmap, id, patch);
+    let before = Flags::of(email);
+    let moved = if to_trash {
+        "move_to_trash"
+    } else {
+        "move_to_mailbox_id"
+    };
+    let update = apply_update(jmap, id, patch, before, moved);
     if destination.is_some_and(|(_, emptied)| emptied) {
         ctx.counted(Budget::Delete, caller.name, update).await
     } else {
@@ -632,11 +637,50 @@ pub async fn update_email(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
     }
 }
 
-/// Applies `patch` to the message `id` and returns its state afterwards.
+/// What update_email can change of a message.
+#[derive(PartialEq, Eq)]
+struct Flags {
+    unread: bool,
+    flagged: bool,
+    mailboxes: Vec<String>,
+}
+
+impl Flags {
+    fn of(email: &Value) -> Flags {
+        let mut mailboxes: Vec<String> = mailbox_ids(email, usize::MAX)
+            .into_iter()
+            .cloned()
+            .collect();
+        mailboxes.sort();
+        Flags {
+            unread: !has_keyword(email, "$seen"),
+            flagged: has_keyword(email, "$flagged"),
+            mailboxes,
+        }
+    }
+
+    /// The fields of update_email that differ from `after`, a move under
+    /// the name `moved`.
+    fn changed(&self, after: &Flags, moved: &'static str) -> Vec<&'static str> {
+        [
+            (self.unread != after.unread, "unread"),
+            (self.flagged != after.flagged, "flagged"),
+            (self.mailboxes != after.mailboxes, moved),
+        ]
+        .into_iter()
+        .filter_map(|(differs, name)| differs.then_some(name))
+        .collect()
+    }
+}
+
+/// Applies `patch` to the message `id`, which was as `before`, and returns
+/// its id and the fields of the tool that changed it (a move as `moved`).
 async fn apply_update(
     jmap: &Jmap,
     id: &str,
     patch: serde_json::Map<String, Value>,
+    before: Flags,
+    moved: &'static str,
 ) -> Result<Value, ToolError> {
     let responses = jmap
         .call(vec![
@@ -664,9 +708,7 @@ async fn apply_update(
         .ok_or(ToolError::NotFound)?;
     Ok(json!({
         "id": id,
-        "mailbox_ids": mailbox_ids(after, usize::MAX),
-        "unread": !has_keyword(after, "$seen"),
-        "flagged": has_keyword(after, "$flagged"),
+        "changed": before.changed(&Flags::of(after), moved),
     }))
 }
 
