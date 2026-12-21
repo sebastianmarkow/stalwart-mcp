@@ -85,10 +85,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new::<OrganizeEmailArgs>(
             "organize_email",
             "Organise a message",
-            "Organise a received message: mark it read or unread, flag or unflag it, or move \
-             it to another mailbox or to the trash. Its content is never changed. A move takes \
-             the message out of every mailbox it was in; nothing is deleted. Give at least one \
-             change. Drafts are not organised here.",
+            "Organise a message that is not a draft: mark it read or unread, flag or unflag \
+             it, or move it to another mailbox or to the trash. Its content is never changed. \
+             A move takes the message out of every mailbox it was in; nothing is deleted. Give \
+             at least one change.",
             MAIL_WRITE,
             ORGANIZE_EMAIL,
         )

@@ -43,10 +43,12 @@ Stalwart       CalDAV (calendars, tasks)   JMAP (mail)
 One Rust binary built on [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
 (stateless Streamable HTTP, MCP 2026-07-28 and older), axum and reqwest.
 Tasks are only reachable over CalDAV in Stalwart, so calendars and tasks use
-CalDAV, mail uses JMAP. Both clients share one transport: a semaphore that
-keeps at most 3 requests in flight (Stalwart allows 4 per account, shared with
-the user's other devices), retries when Stalwart is busy, a 32 MiB cap on
-responses, redirects only to Stalwart's own origin, and the login pause.
+CalDAV, mail uses JMAP. Both clients are built on one transport, each with a
+limit of its own on the requests it has in flight: 2 for CalDAV and 1 for
+JMAP, so at most 3 together (Stalwart allows 4 per account, shared with the
+user's other devices). The transport also retries when Stalwart is busy, caps
+responses at 32 MiB, follows redirects only to Stalwart's own origin, and
+holds the login pause, which the two clients share.
 
 ## Access
 

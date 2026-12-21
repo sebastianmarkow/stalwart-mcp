@@ -45,9 +45,10 @@ listed occurrences share it; otherwise each row carries its own.
 ```
 
 Ranges, all-day and floating times are read in `default_timezone`, which
-`list_events` and `list_tasks` name once, as `time_zone` at the top. A row
-has a `time_zone` of its own only when its zone is another; `start` and `end`
-carry their offsets either way.
+`list_events` and `list_tasks` name once, as `time_zone` at the top. A row of
+`list_events` has a `time_zone` of its own only when its zone is another;
+`start` and `end` carry their offsets either way. A row of `list_tasks` has
+none.
 `create_event` and `update_event` take a `time_zone` for the event itself.
 
 ## Tasks

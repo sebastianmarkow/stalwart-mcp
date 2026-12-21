@@ -20,7 +20,11 @@ they used to say per row, with every guard as it was.
   (`default/dentist`). A name of another form is written whole after a `~`
   (`default/~dentist.vcs`). The ids of 0.2.0 (base64url of the path) are no
   longer accepted: as an item they answer `invalid_argument`, as a collection
-  `not_found`. Mail ids are Stalwart's own and did not change.
+  `not_found`. Mail ids are Stalwart's own and did not change. An id has one
+  spelling: a character Stalwart encodes in a name (a space, `%`, anything
+  outside ASCII) stays encoded as Stalwart writes it (`default/caf%C3%A9`),
+  and any other spelling, such as `%61` for `a`, is `invalid_argument`, as
+  is an id over 1,024 bytes.
   Migration: drop any id kept from 0.2.0 and read it again with
   `list_collections`, `list_events` or `list_tasks`. If
   `default_event_collection` or `default_task_collection` in the
@@ -67,7 +71,12 @@ upgrade works as before; one that holds ids from before has to list again.
 
 - New events and tasks are stored under twelve random letters and digits
   (71 bits) in place of 32 hex digits. A name that is taken is still never
-  written over; the create now tries one other name before it fails.
+  written over; the create now tries one other name before it fails. If the
+  name is taken by the item this very create stored (Stalwart stored it and
+  its answer was lost), that item is the result and no second one is made.
+- `default_event_collection` and `default_task_collection` are matched as an
+  id first and as a display name second, so a collection named like another
+  one's id is no longer chosen in its place.
 - With the shorter ids and the zone named once, a `list_events` result on
   the evaluation calendar is 16 % (one day) to 29 % (a quarter) smaller than
   in 0.2.0, and a `list_tasks` result 17 % smaller, for items the server

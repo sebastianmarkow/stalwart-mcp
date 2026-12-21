@@ -990,6 +990,15 @@ mod tests {
         assert!(send.description.contains("do not call again unasked"));
     }
 
+    /// `organize_email` acts on every message that is no draft, sent
+    /// ones too, and says so.
+    #[test]
+    fn organize_email_says_which_messages_it_takes() {
+        let spec = specs().iter().find(|s| s.name == "organize_email").unwrap();
+        assert!(spec.description.contains("a message that is not a draft"));
+        assert!(!spec.description.contains("received"));
+    }
+
     /// Every schema object of a tool's input, with the path to it.
     fn schema_objects<'a>(
         path: String,
