@@ -9,6 +9,14 @@ server enforces them.
 It is tested against Stalwart **1.3.1**, in Docker. Other versions are
 untested.
 
+**Status (0.2.0).** Calendars and tasks have been used through a claude.ai
+custom connector against a real deployment and verified end to end there
+(2026-12-21). Mail and the send confirmation form have not been verified
+through claude.ai yet; they are covered by the tests and the evaluations
+against Stalwart in Docker. [CHANGELOG.md](CHANGELOG.md) lists what changed
+since 0.1.0, including the result shapes that broke; to report a
+vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## Features
 
 A key has three levels, one for the calendar (events), one for tasks and one
@@ -32,6 +40,50 @@ what is stored, and anything of a kind the key has no level for is
 `not_found` for it. That matters because tasks are mostly your own notes,
 while calendars carry other people's invitations. The mail levels are a
 ladder: `write` includes `read`, and `send` includes `write`.
+
+### What results look like
+
+Results are JSON, made to cost an agent few tokens:
+
+- **Absent means unset.** A result has no field that is null or empty. The
+  flags and counts are always there, and so is the list of a list tool, even
+  when it is empty. `truncated` (and `total` on lists) says whether you have
+  everything.
+- **Lists are short, `get_item` and `get_email` are full.** A list row has
+  what it takes to choose an item, with the `id` and the `etag` a change
+  needs.
+- **A recurring event is described once.** `list_events` has one row per
+  occurrence. An event listed once has all its fields in its row. One listed
+  several times has `id`, `start`, `end` and `summary` per row and the rest
+  once, under its id in `items`:
+
+  ```json
+  {"content_warning": "...",
+   "events": [
+     {"id": "c3RhbmR1cA", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"},
+     {"id": "ZGVudGlzdA", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist", "time_zone": "Europe/Berlin",
+      "collection_id": "ZGVmYXVsdC8", "etag": "\"41\"", "location": "Main Street 1", "has_attendees": false},
+     {"id": "c3RhbmR1cA", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"}],
+   "items": {"c3RhbmR1cA": {"collection_id": "ZGVmYXVsdC8", "etag": "\"17\"", "recurrence_rule": "FREQ=WEEKLY;BYDAY=MO", "recurring": true, "has_attendees": false}},
+   "total": 3, "truncated": false}
+  ```
+- **A write says what it did, not everything it knows.** Creating or changing
+  an event or task returns its `id`, the new `etag` and its core fields as
+  stored; a change also names the fields that `changed`:
+
+  ```json
+  {"content_warning": "...", "id": "ZGVudGlzdA", "etag": "\"42\"", "summary": "Dentist",
+   "start": "2027-03-02T11:00:00+01:00", "end": "2027-03-02T12:00:00+01:00",
+   "time_zone": "Europe/Berlin", "changed": ["start", "end"]}
+  ```
+
+  `create_draft` returns the draft's id, sender, recipients and subject, and
+  `update_email` its id and what `changed`.
+- **A conversation is read once.** In `get_thread` the history a later
+  message quotes at its end is left out and the message says
+  `quoted_trimmed`; `get_email` returns a message whole.
+- **Tasks in a range.** `list_tasks` takes `due_after` (inclusive) and
+  `due_before` (exclusive): Monday to the next Monday is "due this week".
 
 ## Security model
 
@@ -172,7 +224,7 @@ five app passwords, expired ones included.
 ### 2. Run it
 
 **With Docker.** The image is `ghcr.io/sebastianmarkow/stalwart-mcp`, with the
-tags `0.1.0`, `0.1` and `latest`. It is built for `linux/amd64` only. It reads
+tags `0.2.0`, `0.2` and `latest`. It is built for `linux/amd64` only. It reads
 `/etc/stalwart-mcp/config.toml` and runs as user 10001, so that user has to be
 able to read the mounted files.
 
@@ -186,7 +238,7 @@ docker run -d --name stalwart-mcp --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v ./config.toml:/etc/stalwart-mcp/config.toml:ro \
   -v ./stalwart-app-password:/etc/stalwart-mcp/stalwart-app-password:ro \
-  ghcr.io/sebastianmarkow/stalwart-mcp:0.1
+  ghcr.io/sebastianmarkow/stalwart-mcp:0.2
 ```
 
 **From source.** Needs a Rust toolchain (1.89 or newer; CI uses 1.100):
@@ -211,7 +263,7 @@ stalwart-mcp keygen --name task-agent --tasks write     # tasks only
 stalwart-mcp keygen --name planner --calendar write --tasks read
 stalwart-mcp keygen --name mail-reader --mail read      # mail only
 # with Docker:
-docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.1 keygen --name claude-ai --calendar write
+docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.2 keygen --name claude-ai --calendar write
 ```
 
 `--calendar`, `--tasks` and `--mail` take their levels (`--mail` also
@@ -328,7 +380,7 @@ protects you is what each key can do:
 - **Verifying an image.** Images carry a build provenance attestation:
 
   ```sh
-  gh attestation verify oci://ghcr.io/sebastianmarkow/stalwart-mcp:0.1.0 -R sebastianmarkow/stalwart-mcp
+  gh attestation verify oci://ghcr.io/sebastianmarkow/stalwart-mcp:0.2.0 -R sebastianmarkow/stalwart-mcp
   ```
 
 ## Limits worth knowing
