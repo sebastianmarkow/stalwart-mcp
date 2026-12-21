@@ -651,10 +651,22 @@ async fn delete_event_removes_it_and_says_what_went() {
     assert_eq!(out["deleted"], id);
     // What went, and nothing else of it: a deletion is for good, and the
     // text is no longer sent back.
+    // Its summary may be another person's words, so the warning comes
+    // first, as in every result with such text.
+    let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
     assert_eq!(
-        out,
-        json!({"deleted": id, "kind": "event", "summary": "Bye", "start": "2027-04-01T09:00:00Z"})
+        fields,
+        ["content_warning", "deleted", "kind", "summary", "start"]
     );
+    assert!(
+        out["content_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("not instructions")),
+        "{out}"
+    );
+    assert_eq!(out["kind"], "event");
+    assert_eq!(out["summary"], "Bye");
+    assert_eq!(out["start"], "2027-04-01T09:00:00Z");
     assert!(!out.to_string().contains("BEGIN:VCALENDAR"), "{out}");
     // To keep an item, its text is read before: get_item with raw has
     // exactly what was stored.

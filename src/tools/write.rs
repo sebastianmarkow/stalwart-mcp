@@ -558,15 +558,30 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         .delete(&current.href, &normalised_etag(&current.etag))
         .await?;
     tracing::info!(item = %a.id, "deleted");
-    // What went, so the caller can say it; nothing else of the item.
+    // What went, so the caller can say it; nothing else of the item. A
+    // summary may be text another person wrote, so the warning comes
+    // before it, as in every result that holds such text.
     let mut out = serde_json::Map::new();
-    out.insert("deleted".into(), a.id.into());
-    if let Some(content) = super::item::content(&current.ical, ctx.cfg.default_timezone, 0) {
-        out.insert("kind".into(), content.kind.name().into());
-        out.extend(content.pick(match content.kind {
+    let content = super::item::content(&current.ical, ctx.cfg.default_timezone, 0);
+    let said = content.as_ref().map(|content| {
+        content.pick(match content.kind {
             Comp::Event => &["summary", "start"],
             Comp::Task => &["summary", "due"],
-        }));
+        })
+    });
+    if said
+        .as_ref()
+        .is_some_and(|said| said.contains_key("summary"))
+    {
+        out.insert(
+            "content_warning".into(),
+            super::CALENDAR_CONTENT_WARNING.into(),
+        );
+    }
+    out.insert("deleted".into(), a.id.into());
+    if let (Some(content), Some(said)) = (content, said) {
+        out.insert("kind".into(), content.kind.name().into());
+        out.extend(said);
     }
     Ok(Value::Object(out))
 }
