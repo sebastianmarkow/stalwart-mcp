@@ -312,9 +312,10 @@ fn details(comp: &calcard::icalendar::ICalendarComponent) -> [(&'static str, Opt
 /// A row says when and what: `id`, `start`, `end`, `summary`, and
 /// `all_day` and `time_zone` where set. Everything else comes once, in
 /// the item: taken from the master of a series (or, where the object has
-/// none, from its first occurrence in the range). An occurrence that
-/// differs from that in its location, status or description says so in
-/// its row. An item that ends up with one row is put into that row
+/// none, from its first occurrence in the range). A location, status or
+/// description is in the item only when every occurrence in the range
+/// has the same; otherwise each row has its own.
+/// An item that ends up with one row is put into that row
 /// (`inline_single_rows`).
 fn occurrences_of(
     item: &crate::caldav::RawItem,
@@ -335,6 +336,10 @@ fn occurrences_of(
         c.component_type == ICalendarComponentType::VEvent && !c.is_recurrence_override()
     });
     let mut shared: Option<[(&'static str, Option<String>); 3]> = None;
+    // What each row's own component says, and which of the details some
+    // row says otherwise than the item (also by not saying it at all).
+    let mut own_details = Vec::new();
+    let mut differs = [false; 3];
     let mut recurring = false;
     for o in occurrences {
         let summary = ical::text(o.comp, ICalendarProperty::Summary);
@@ -345,7 +350,7 @@ fn occurrences_of(
         recurring |= o.recurrence_id.is_some();
         let shared =
             shared.get_or_insert_with(|| details(master.map_or(o.comp, |at| &cal.components[at])));
-        let mut value = json!({
+        let value = json!({
             "id": id,
             "start": ical::format_time(&o.start, &o.anchor),
             "end": ical::format_time(&o.end, &o.anchor),
@@ -353,11 +358,11 @@ fn occurrences_of(
             "all_day": (o.anchor == ical::Anchor::AllDay).then_some(true),
             "time_zone": ical::time_zone_name(&o.anchor),
         });
-        for ((name, own), (_, of_item)) in details(o.comp).into_iter().zip(shared.iter()) {
-            if own.is_some() && own != *of_item {
-                value[name] = json!(own);
-            }
+        let own = details(o.comp);
+        for (at, ((_, own), (_, of_item))) in own.iter().zip(shared.iter()).enumerate() {
+            differs[at] |= own != of_item;
         }
+        own_details.push(own);
         found.rows.push(Row {
             start: o.start.with_timezone(&chrono::Utc),
             summary: summary.unwrap_or_default(),
@@ -366,7 +371,23 @@ fn occurrences_of(
         });
     }
     found.total = found.rows.len();
-    if let Some(shared) = shared {
+    // A detail the rows do not agree on is no detail of the item: each row
+    // says its own, and a row that has none says nothing. Shared with the
+    // item, a location an occurrence was changed to have no more would
+    // come back from the series.
+    for (row, own) in found.rows.iter_mut().zip(own_details) {
+        for ((name, value), differs) in own.into_iter().zip(differs) {
+            if differs && value.is_some() {
+                row.value[name] = json!(value);
+            }
+        }
+    }
+    if let Some(mut shared) = shared {
+        for ((_, value), differs) in shared.iter_mut().zip(differs) {
+            if differs {
+                *value = None;
+            }
+        }
         let of_item = master.map(|at| &cal.components[at]);
         let alarms = master.map_or(0, |at| cal.alarms_for_id(at as u32).count());
         let mut entry = json!({"collection_id": collection_id, "etag": item.etag});
@@ -470,8 +491,8 @@ mod tests {
         assert_eq!(found.items.len(), 1);
     }
 
-    /// A series is described once: its rows say when and what, and an
-    /// occurrence that was moved somewhere else says where.
+    /// A series is described once: its rows say when and what. Where one
+    /// occurrence was moved somewhere else, every row says where it is.
     #[test]
     fn a_series_is_described_once_and_an_exception_says_what_differs() {
         let ics = format!(
@@ -485,23 +506,81 @@ mod tests {
             rows,
             [
                 format!(
-                    r#"{{"id":"{id}","start":"2026-01-01T09:00:00Z","end":"2026-01-01T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC"}}"#
+                    r#"{{"id":"{id}","start":"2026-01-01T09:00:00Z","end":"2026-01-01T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","location":"Room 1"}}"#
                 ),
                 format!(
                     r#"{{"id":"{id}","start":"2026-01-02T11:00:00Z","end":"2026-01-02T12:00:00Z","summary":"x moved","all_day":null,"time_zone":"UTC","location":"Room 9"}}"#
                 ),
                 format!(
-                    r#"{{"id":"{id}","start":"2026-01-03T09:00:00Z","end":"2026-01-03T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","status":"cancelled"}}"#
+                    r#"{{"id":"{id}","start":"2026-01-03T09:00:00Z","end":"2026-01-03T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","location":"Room 1","status":"cancelled"}}"#
                 ),
             ]
         );
+        // Where the occurrences differ, each row has its own, and the item
+        // has none for all of them.
         let entry = &found.items[&id];
-        assert_eq!(entry["location"], "Room 1");
+        assert!(entry["location"].is_null() && entry["status"].is_null());
         assert_eq!(entry["recurrence_rule"], "FREQ=DAILY");
         assert_eq!(entry["recurring"], true);
         assert_eq!(entry["etag"], "\"1\"");
         assert_eq!(entry["collection_id"], "c");
         assert_eq!(entry["has_attendees"], false);
+    }
+
+    /// An occurrence that was changed to have no location, description or
+    /// status must not get the series' ones back: not from the item it
+    /// shares with the other rows, and not when it is the only row and
+    /// the item is put into it.
+    #[test]
+    fn an_exception_that_clears_a_field_does_not_show_the_series_value() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:w\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Workshop\r\nLOCATION:Room 1\r\nDESCRIPTION:Bring laptops\r\nSTATUS:TENTATIVE\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:w\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260112T090000Z\r\nDTSTART:20260112T090000Z\r\nDTEND:20260112T100000Z\r\nSUMMARY:Workshop, remote\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let listed = |from: &str, to: &str| {
+            let window = window(from, to);
+            let (mut found, _) =
+                occurrences_json(vec![item("w", ics.into())], HOME, "c", &window, 4096, 10);
+            found.sort();
+            let (mut rows, mut items, _) = fit_rows(found, 10);
+            inline_single_rows(&mut rows, &mut items);
+            let mut out = json!({"events": rows, "items": items});
+            crate::tools::absent_means_unset(&mut out);
+            out
+        };
+        // Three weeks: the series, with the changed one in the middle.
+        let out = listed("2026-01-05T00:00:00Z", "2026-01-20T00:00:00Z");
+        let rows = out["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let entry = &out["items"][id_of("w")];
+        for field in ["location", "description", "status"] {
+            assert!(rows[1].get(field).is_none(), "{field}: {}", rows[1]);
+            assert!(entry.get(field).is_none(), "{field}: {entry}");
+        }
+        assert_eq!(rows[1]["summary"], "Workshop, remote");
+        for row in [&rows[0], &rows[2]] {
+            assert_eq!(row["location"], "Room 1");
+            assert_eq!(row["description"], "Bring laptops");
+            assert_eq!(row["status"], "tentative");
+        }
+        assert_eq!(entry["recurrence_rule"], "FREQ=WEEKLY");
+        // The changed one alone: nothing of the series' details.
+        let out = listed("2026-01-12T00:00:00Z", "2026-01-13T00:00:00Z");
+        let rows = out["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(out.get("items").is_none(), "{out}");
+        for field in ["location", "description", "status"] {
+            assert!(rows[0].get(field).is_none(), "{field}: {}", rows[0]);
+        }
+        assert_eq!(rows[0]["etag"], "\"1\"");
+        assert_eq!(rows[0]["recurrence_rule"], "FREQ=WEEKLY");
+        // Rows that all say the same still say it once.
+        let out = listed("2026-01-19T00:00:00Z", "2026-02-03T00:00:00Z");
+        assert_eq!(out["items"][id_of("w")]["location"], "Room 1");
+        assert!(
+            out["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("location").is_none())
+        );
     }
 
     /// The rows and the map of items stay within the budget of a list
