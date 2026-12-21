@@ -12,6 +12,10 @@ use stalwart_mcp::error::ToolError;
 use stalwart_mcp::jmap::Jmap;
 
 const PAUSE: Duration = Duration::from_millis(300);
+/// The storm test builds twenty clients (TLS set-up included) while the latch
+/// is closed; on a slow CI runner that can outlast a short pause, so it gets
+/// a pause no runner outlasts.
+const STORM_PAUSE: Duration = Duration::from_secs(3);
 
 /// What discovery needs: a principal and a calendar home.
 const MULTISTATUS: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/p/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/p/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
@@ -112,7 +116,7 @@ async fn storm(s: &StandIn, latch: &Arc<AuthLatch>) -> usize {
 #[tokio::test]
 async fn after_the_pause_exactly_one_request_probes() {
     let s = StandIn::start(401, 401).await;
-    let latch = Arc::new(AuthLatch::with_pause(PAUSE));
+    let latch = Arc::new(AuthLatch::with_pause(STORM_PAUSE));
     let first = Jmap::connect_with(&s.cfg, latch.clone()).await;
     assert_eq!(first.err(), Some(ToolError::UpstreamAuth));
     assert_eq!(s.hits(), 1);
@@ -122,7 +126,7 @@ async fn after_the_pause_exactly_one_request_probes() {
     // After it, one request of the twenty finds out; it is rejected, and the
     // pause starts again.
     for round in 2..=3 {
-        tokio::time::sleep(PAUSE + Duration::from_millis(100)).await;
+        tokio::time::sleep(STORM_PAUSE + Duration::from_millis(100)).await;
         assert_eq!(storm(&s, &latch).await, 0);
         assert_eq!(s.hits(), round, "one probe per pause");
         assert!(latch.tripped());
