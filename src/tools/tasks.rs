@@ -26,11 +26,12 @@ struct Args {
     #[serde(default)]
     status: StatusFilter,
     /// Only tasks due at or after this point (inclusive), same forms as
-    /// due_before.
+    /// due_before. A task due on a date counts until that day ends.
     due_after: Option<String>,
     /// Only tasks due before this point (exclusive): YYYY-MM-DD or a
-    /// date-time in the server's time zone, or RFC 3339. Tasks without a
-    /// due date are left out.
+    /// date-time in the server's time zone, or RFC 3339. A task due on a
+    /// date counts from the start of that day. Tasks without a due date
+    /// are left out.
     due_before: Option<String>,
     /// Only these collections (ids from list_collections). Default: all that
     /// hold tasks.
@@ -106,11 +107,26 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
             }
             let due = ical::prop_time(&cal, comp, ICalendarProperty::Due, tz);
             let due_utc = due.as_ref().map(|(t, _)| t.with_timezone(&chrono::Utc));
+            // A task due on a date is due all that day: until the next
+            // day begins in the server's zone.
+            let day_ends = due
+                .as_ref()
+                .filter(|(_, anchor)| *anchor == ical::Anchor::AllDay)
+                .and_then(|(start, _)| {
+                    use chrono::TimeZone;
+                    let next = start.date_naive().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                    let next = start.timezone().from_local_datetime(&next).earliest()?;
+                    Some(next.with_timezone(&chrono::Utc))
+                });
             // From `due_after` on (inclusive) and up to `due_before`
-            // (exclusive); a task without a due date is in no range.
+            // (exclusive); a task without a due date is in no range. For
+            // `due_after` a date counts until its day ends; for
+            // `due_before` from where the day begins, as it always did.
             let in_range = |d: chrono::DateTime<chrono::Utc>| {
-                due_after.is_none_or(|after| d >= after)
-                    && due_before.is_none_or(|before| d < before)
+                due_after.is_none_or(|after| match day_ends {
+                    Some(end) => end > after,
+                    None => d >= after,
+                }) && due_before.is_none_or(|before| d < before)
             };
             if (due_after.is_some() || due_before.is_some()) && !due_utc.is_some_and(in_range) {
                 continue;

@@ -852,3 +852,33 @@ async fn a_task_due_on_a_date_is_all_day() {
     let read = get(&c, json!({"id": report["id"]})).await;
     assert!(read.get("all_day").is_none(), "{read}");
 }
+
+/// A task due on a date is due all that day: asked in the afternoon for
+/// what is due from now on, today's task is still in. `due_before` reads
+/// the date as the start of its day, as it always did.
+#[tokio::test]
+async fn a_task_due_on_a_date_is_due_until_the_day_ends() {
+    let (_s, c) = connect().await;
+    // "Pick up parcel" is due on 2026-12-19, a date.
+    let afternoon = tasks(&c, json!({"due_after": "2026-12-19T15:00:00"})).await;
+    assert_eq!(summaries(&afternoon), ["Pick up parcel", "Buy milk"]);
+    let last_second = tasks(&c, json!({"due_after": "2026-12-19T23:59:59"})).await;
+    assert_eq!(summaries(&last_second), ["Pick up parcel", "Buy milk"]);
+    let next_day = tasks(&c, json!({"due_after": "2026-12-20"})).await;
+    assert_eq!(summaries(&next_day), ["Buy milk"], "the day is over");
+    // The rest of that day, as a range.
+    let rest = tasks(
+        &c,
+        json!({"due_after": "2026-12-19T15:00:00", "due_before": "2026-12-20"}),
+    )
+    .await;
+    assert_eq!(summaries(&rest), ["Pick up parcel"]);
+    // due_before: before the day begins is before the task is due.
+    let before = tasks(&c, json!({"due_before": "2026-12-19"})).await;
+    assert_eq!(summaries(&before), ["Write report"]);
+    let during = tasks(&c, json!({"due_before": "2026-12-19T00:00:01"})).await;
+    assert_eq!(summaries(&during), ["Write report", "Pick up parcel"]);
+    // A task due at a time is compared at that time, as before.
+    let timed = tasks(&c, json!({"due_after": "2026-12-18T10:00:01"})).await;
+    assert_eq!(summaries(&timed), ["Pick up parcel", "Buy milk"]);
+}
