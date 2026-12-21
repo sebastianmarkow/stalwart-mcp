@@ -85,12 +85,15 @@ a prompt, a script or a test that relied on a field listed above.
   to keep the item's text first. The deletion is still refused for an item
   with attendees, for a series without `whole_series: true`, for a stale
   etag, and for an item too large to be read back first.
-- The descriptions of `list_events`, `list_tasks` and `get_thread` say what
-  their results hold now. All tool descriptions together grew by about 250
-  characters, which a client reads on every connection.
+- The descriptions of `list_events` and `get_thread` say what their results
+  hold now, and the `description` parameters of `update_event` and
+  `update_task` say that an item a list shows without a description has
+  none. The tool list a client reads on every turn grew by a few hundred
+  characters.
 - Evaluations: four more tasks (a deletion, the tasks due in the next seven
-  days, a week with recurring events, the dates of a series), and a new
-  baseline in `evals/baseline.md`.
+  days, a week with recurring events, the dates of a series), a check of
+  `mail-invoice-amount` that no longer fails a right answer for naming other
+  months next to it, and a new baseline in `evals/baseline.md`.
 
 ### Fixed
 
