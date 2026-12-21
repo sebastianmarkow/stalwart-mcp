@@ -59,28 +59,39 @@ async fn put(s: &TestStalwart, path: &str, text: &str) {
 }
 
 pub async fn seed(s: &TestStalwart, groups: &[String], today: NaiveDate) {
+    seed_named(s, groups, today, &|file| file.to_string()).await
+}
+
+/// As `seed`, with each event and task stored under `name(file)` in place
+/// of its file name: for measuring with the names other clients give.
+pub async fn seed_named(
+    s: &TestStalwart,
+    groups: &[String],
+    today: NaiveDate,
+    name: &dyn Fn(&str) -> String,
+) {
     for g in groups {
         match g.as_str() {
-            "calendar" => seed_calendar(s, today).await,
-            "tasks" => seed_tasks(s, today).await,
+            "calendar" => seed_calendar(s, today, name).await,
+            "tasks" => seed_tasks(s, today, name).await,
             "mail" => seed_mail(s, today).await,
             other => panic!("unknown seed group {other}"),
         }
     }
 }
 
-async fn seed_calendar(s: &TestStalwart, today: NaiveDate) {
+async fn seed_calendar(s: &TestStalwart, today: NaiveDate, rename: &dyn Fn(&str) -> String) {
     for dir in subdirs(&seed_dir().join("calendar")) {
         let name = dir.file_name().unwrap().to_str().unwrap().to_string();
         for f in files(&dir, "ics") {
             let text = expand(&std::fs::read_to_string(&f).unwrap(), today);
-            let file = f.file_name().unwrap().to_str().unwrap();
+            let file = rename(f.file_name().unwrap().to_str().unwrap());
             put(s, &format!("{}{name}/{file}", s.calendar_home()), &text).await;
         }
     }
 }
 
-async fn seed_tasks(s: &TestStalwart, today: NaiveDate) {
+async fn seed_tasks(s: &TestStalwart, today: NaiveDate, rename: &dyn Fn(&str) -> String) {
     for dir in subdirs(&seed_dir().join("tasks")) {
         let name = dir.file_name().unwrap().to_str().unwrap().to_string();
         let mut display = name.clone();
@@ -100,7 +111,7 @@ async fn seed_tasks(s: &TestStalwart, today: NaiveDate) {
         assert_eq!(status, 201, "MKCALENDAR {name}: {resp}");
         for f in files(&dir, "ics") {
             let text = expand(&std::fs::read_to_string(&f).unwrap(), today);
-            let file = f.file_name().unwrap().to_str().unwrap();
+            let file = rename(f.file_name().unwrap().to_str().unwrap());
             put(s, &format!("{}{name}/{file}", s.calendar_home()), &text).await;
         }
     }

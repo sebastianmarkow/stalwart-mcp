@@ -272,10 +272,19 @@ async fn target(
     Ok(c.clone())
 }
 
-/// The resource name of a new item: 128 random bits. The name is the
-/// item's id, so it says nothing about the item.
-fn resource_name() -> String {
-    format!("{}.ics", crate::keys::hex(&rand::random::<[u8; 16]>()))
+/// The letters and digits a new item's name is made of.
+const NAME_ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Length of a new item's name: 12 of 62 are 71 random bits.
+const NAME_LEN: usize = 12;
+
+/// The name of a new item, without `.ics`: random letters and digits. The
+/// name is the item's id, so it says nothing about the item, and it is
+/// short because every list result carries it.
+pub(super) fn resource_name() -> String {
+    (0..NAME_LEN)
+        .map(|_| NAME_ALPHABET[rand::random_range(0..NAME_ALPHABET.len())] as char)
+        .collect()
 }
 
 /// The fields of `update_event` and of `update_task` that say something
@@ -355,18 +364,22 @@ async fn store_new(
     ics: &str,
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
-    let href = format!("{}{}", collection.href, resource_name());
-    let id = ids::encode(dav.home(), &href)?;
-    // Never over an item that is there: a name taken (one chance in 2^128)
-    // is an error, not an overwrite.
-    dav.put(&href, ics, Precondition::IfNoneMatch)
-        .await
-        .map_err(|e| match e {
-            ToolError::Conflict => ToolError::Upstream,
-            other => other,
-        })?;
-    tracing::info!(item = %id, "created");
-    Ok(Value::Object(written(ctx, caller, &id).await?.0))
+    // Never over an item that is there (`If-None-Match: *`): a name that
+    // is taken (one chance in 2^71 per item stored) gets another, once.
+    for _ in 0..2 {
+        let href = format!("{}{}.ics", collection.href, (ctx.names)());
+        let id = ids::encode(dav.home(), &href)?;
+        match dav.put(&href, ics, Precondition::IfNoneMatch).await {
+            Ok(_) => {
+                tracing::info!(item = %id, "created");
+                return Ok(Value::Object(written(ctx, caller, &id).await?.0));
+            }
+            Err(ToolError::Conflict) => continue,
+            Err(other) => return Err(other),
+        }
+    }
+    tracing::warn!("two names for a new item were taken");
+    Err(ToolError::Upstream)
 }
 
 pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
@@ -610,12 +623,20 @@ mod tests {
         assert!(parse::<CreateEventArgs>(args).is_ok());
     }
 
+    /// Twelve letters and digits, each one of 62: more than 64 random
+    /// bits, nothing a URL has to escape, and every one in use.
     #[test]
-    fn resource_names_are_random() {
-        let name = resource_name();
-        assert_ne!(name, resource_name());
-        let hex = name.strip_suffix(".ics").expect("an .ics name");
-        assert_eq!(hex.len(), 32, "128 bits");
-        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    fn resource_names_are_short_and_random() {
+        assert!(62f64.powi(12).log2() >= 64.0);
+        let mut seen = std::collections::HashSet::new();
+        let mut letters = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let name = resource_name();
+            assert_eq!(name.len(), 12, "{name}");
+            assert!(name.bytes().all(|b| b.is_ascii_alphanumeric()), "{name}");
+            letters.extend(name.bytes());
+            assert!(seen.insert(name), "a name came twice");
+        }
+        assert_eq!(letters.len(), 62, "every letter and digit is used");
     }
 }

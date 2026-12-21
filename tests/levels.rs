@@ -276,12 +276,10 @@ fn assert_silent(out: &Value, summary: &str) {
 /// What `c` gets for a call that names an item its levels do not reach:
 /// `not_found`, and word for word what an id that does not exist gets.
 async fn not_there(c: &McpClient, tool: &str, args: Value) -> Value {
-    use base64::Engine;
     let out = refused(c, tool, args.clone()).await;
     assert_eq!(out["error"], "not_found", "{tool}: {out}");
     let mut missing = args;
-    missing["id"] =
-        json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/no-such-item.ics"));
+    missing["id"] = json!("default/no-such-item");
     assert_eq!(out, refused(c, tool, missing).await, "{tool}");
     out
 }
@@ -517,11 +515,10 @@ async fn each_key_works_on_its_own_side() {
 /// for it: naming it gives what a collection that is not there gives.
 #[tokio::test]
 async fn a_hidden_collection_is_not_found() {
-    use base64::Engine;
     let k = keys().await;
     let work = collection_id(&k.full, "Work").await;
     let chores = collection_id(&k.full, "Chores").await;
-    let nowhere = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("nope/");
+    let nowhere = "nope".to_string();
     let range = json!({"from": "2027-03-01", "to": "2027-03-02"});
     let with = |mut args: Value, id: &str| {
         args["collection_ids"] = json!([id]);
@@ -588,10 +585,10 @@ async fn a_hidden_collection_is_not_found() {
 }
 
 /// A created item gets a random id: a second, identical create makes a
-/// second item, and nothing of the request is in the id.
+/// second item, and nothing of the request is in the id. The id is short:
+/// the collection and twelve letters and digits.
 #[tokio::test]
 async fn a_created_item_gets_a_random_id() {
-    use base64::Engine;
     let k = keys().await;
     let default = collection_id(&k.full, DEFAULT).await;
     let request =
@@ -602,16 +599,11 @@ async fn a_created_item_gets_a_random_id() {
     for created in [&first, &second] {
         assert!(created.get("existing").is_none(), "{created}");
         let id = created["id"].as_str().unwrap();
-        let path = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(id)
-            .unwrap();
-        let name = String::from_utf8(path).unwrap();
-        let name = name
+        let name = id
             .strip_prefix("default/")
-            .and_then(|n| n.strip_suffix(".ics"))
-            .unwrap_or_else(|| panic!("{name}"));
-        assert_eq!(name.len(), 32, "128 bits as hex: {name}");
-        assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            .unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(name.len(), 12, "{name}");
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric()), "{name}");
     }
 }
 
@@ -619,7 +611,6 @@ async fn a_created_item_gets_a_random_id() {
 /// journal entry). Only a key with both sides may read or delete one.
 #[tokio::test]
 async fn an_item_of_neither_side_needs_both() {
-    use base64::Engine;
     let s = stalwart().await;
     let k = keys().await;
     let journal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VJOURNAL\r\n\
@@ -636,7 +627,7 @@ async fn an_item_of_neither_side_needs_both() {
         )
         .await;
     assert_eq!(status, 201, "{body}");
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/journal-1.ics");
+    let id = "default/journal-1";
     let etag = etag.unwrap_or_default();
     for c in [&k.tasks, &k.calendar] {
         let out = not_there(c, "get_item", json!({"id": id, "raw": true})).await;
@@ -743,7 +734,6 @@ async fn list_tools_return_no_item_of_the_other_side() {
 /// it was a task is closed to it once an event is stored there.
 #[tokio::test]
 async fn an_item_that_changes_kind_changes_sides() {
-    use base64::Engine;
     let s = stalwart().await;
     let k = keys().await;
     let wrap = |inner: &str| {
@@ -773,7 +763,7 @@ async fn an_item_that_changes_kind_changes_sides() {
             assert!(status == 201 || status == 204, "PUT: {status} {text}");
         }
     };
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/flip-1.ics");
+    let id = "default/flip-1";
     put(as_task).await;
     // A task: the tasks key reads it and holds its etag.
     let held = ok(&k.tasks, "get_item", json!({"id": id})).await;
@@ -782,7 +772,7 @@ async fn an_item_that_changes_kind_changes_sides() {
 
     // The same name and UID, now an event.
     put(as_event).await;
-    let now = current(&k, &id).await;
+    let now = current(&k, id).await;
     assert_eq!(now["kind"], "event");
     for etag in [&held["etag"], &now["etag"]] {
         for (tool, args) in [
@@ -797,7 +787,7 @@ async fn an_item_that_changes_kind_changes_sides() {
             assert_silent(&out, "Flip as event");
         }
     }
-    let after = current(&k, &id).await;
+    let after = current(&k, id).await;
     assert_eq!(after["etag"], now["etag"], "untouched");
     assert_eq!(after["summary"], "Flip as event");
     // And it is the calendar key's now.
@@ -821,5 +811,5 @@ async fn an_item_that_changes_kind_changes_sides() {
         let out = not_there(&k.calendar, tool, args).await;
         assert_silent(&out, "Flip back");
     }
-    assert_eq!(current(&k, &id).await["summary"], "Flip back");
+    assert_eq!(current(&k, id).await["summary"], "Flip back");
 }

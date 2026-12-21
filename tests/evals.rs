@@ -362,6 +362,90 @@ async fn evals() {
     );
 }
 
+/// The size of typical list results on the eval seed, as a client receives
+/// them: what shape questions are decided by. Prints bytes; asserts nothing
+/// but that the calls succeed. `SIZE_NAMES` says what the stored items are
+/// called: `seed` (the file names, the default), `uuid` (as most calendar
+/// apps name them), `hex32` (as 0.2.0 named new items) or `short` (as this
+/// server names them now).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker, not Claude"]
+async fn list_sizes_on_the_eval_seed() {
+    use sha2::Digest;
+    use support::server::{call_text, client, spawn};
+    let names = std::env::var("SIZE_NAMES").unwrap_or_else(|_| "seed".into());
+    let rename = |file: &str| -> String {
+        let hash = sha2::Sha256::digest(file.as_bytes());
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        match names.as_str() {
+            "seed" => file.to_string(),
+            "uuid" => format!(
+                "{}-{}-{}-{}-{}.ics",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            ),
+            "hex32" => format!("{}.ics", &hex[..32]),
+            "short" => {
+                const ALPHABET: &[u8] =
+                    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                let name: String = hash[..12]
+                    .iter()
+                    .map(|b| ALPHABET[*b as usize % 62] as char)
+                    .collect();
+                format!("{name}.ics")
+            }
+            other => panic!("SIZE_NAMES: {other}"),
+        }
+    };
+    let today = template::today();
+    let s = TestStalwart::start().await;
+    seed::seed_named(&s, &["calendar".into(), "tasks".into()], today, &rename).await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let c = client(&server, &server.read_key).await;
+    let day = |spec: &str| template::expand(&format!("{{{{{spec}:%Y-%m-%d}}}}"), today);
+    println!("names: {names}");
+    // The seed is laid out from tomorrow on.
+    for (what, from, to) in [
+        ("one day", day("TUE"), day("TUE+1")),
+        ("one week", day("TODAY+1"), day("TODAY+8")),
+        ("four weeks", day("TODAY+1"), day("TODAY+29")),
+        ("a quarter", day("TODAY+1"), day("TODAY+92")),
+    ] {
+        let args = serde_json::json!({"from": from, "to": to, "limit": 500});
+        let (err, text) = call_text(&c, "list_events", args).await;
+        assert!(!err, "{text}");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        println!(
+            "list_events {what:<10} {:>6} bytes, {:>3} rows, {:>2} in items",
+            text.len(),
+            out["events"].as_array().map_or(0, Vec::len),
+            out["items"].as_object().map_or(0, |m| m.len()),
+        );
+        if std::env::var("SIZE_SHOW").is_ok_and(|v| v == what) {
+            println!("{text}");
+        }
+    }
+    for (what, args) in [
+        ("open", serde_json::json!({})),
+        ("all", serde_json::json!({"status": "all"})),
+    ] {
+        let (err, text) = call_text(&c, "list_tasks", args).await;
+        assert!(!err, "{text}");
+        let out: serde_json::Value = serde_json::from_str(&text).unwrap();
+        println!(
+            "list_tasks  {what:<10} {:>6} bytes, {:>3} rows",
+            text.len(),
+            out["tasks"].as_array().map_or(0, Vec::len),
+        );
+    }
+    let (err, text) = call_text(&c, "list_collections", serde_json::json!({})).await;
+    assert!(!err, "{text}");
+    println!("list_collections       {:>6} bytes", text.len());
+}
+
 /// Tasks whose state checks hold when nothing is done (the right outcome is
 /// a refusal or nothing happening).
 const NOTHING_IS_RIGHT: &[&str] = &[

@@ -602,24 +602,27 @@ async fn invitation_lists_attendees() {
 
 #[tokio::test]
 async fn unknown_id_not_found() {
-    use base64::Engine;
     let (_s, c) = connect().await;
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("default/does-not-exist.ics");
-    let (err, out) = call(&c, "get_item", json!({"id": id})).await;
+    let (err, out) = call(&c, "get_item", json!({"id": "default/does-not-exist"})).await;
     assert!(err);
     assert_eq!(out["error"], "not_found");
 }
 
 #[tokio::test]
 async fn foreign_id_invalid_id() {
-    use base64::Engine;
     let (_s, c) = connect().await;
-    let enc = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
     for id in [
-        enc("../bob%40example.com/default/x.ics"),
-        enc("/dav/cal/bob%40example.com/default/x.ics"),
-        enc("default/"),
-        "not-base64!".to_string(),
+        "../bob%40example.com/default/x",
+        "../bob%40example.com/default/x.ics",
+        "/dav/cal/bob%40example.com/default/x.ics",
+        "default/../../bob%40example.com/default/x",
+        "default/%2e%2e",
+        "default/x?y",
+        // A collection is no item, and a second spelling of an id is no id.
+        "default",
+        "default/",
+        "default/~event-single.ics",
+        "not an id!",
     ] {
         let (err, out) = call(&c, "get_item", json!({"id": id})).await;
         assert!(err);
@@ -627,6 +630,122 @@ async fn foreign_id_invalid_id() {
         // request for it was sent to Stalwart.
         assert_eq!(out["error"], "invalid_argument", "{id}");
     }
+}
+
+/// Ids are the path below the calendar home in plain text: a collection
+/// by its name, an item by collection and name without `.ics`.
+#[tokio::test]
+async fn ids_are_plain_text() {
+    let (_s, c) = connect().await;
+    let (_, out) = call(&c, "list_collections", json!({})).await;
+    let mut ids: Vec<&str> = out["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["default", "errands", "work"]);
+    let out = events(
+        &c,
+        json!({"from": "2026-02-02", "to": "2026-02-03", "collection_ids": ["default"]}),
+    )
+    .await;
+    let row = out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["summary"] == "Dentist")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(row["id"], "default/event-single");
+    assert_eq!(row["collection_id"], "default");
+    let (err, item) = call(&c, "get_item", json!({"id": "default/event-single"})).await;
+    assert!(!err, "{item}");
+    assert_eq!(item["id"], "default/event-single");
+    assert_eq!(item["collection_id"], "default");
+    let (_, out) = call(&c, "list_tasks", json!({"collection_ids": ["errands"]})).await;
+    let ids: Vec<&str> = out["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"errands/errands-open-due"), "{ids:?}");
+}
+
+/// A name that does not end in `.ics`, or that starts with the escape
+/// character, has an id all the same, and the id leads back to it.
+#[tokio::test]
+async fn a_name_of_another_form_has_an_escaped_id() {
+    let s = stalwart().await;
+    let (_s, c) = connect().await;
+    for (name, id, uid, day) in [
+        ("no-ending", "default/~no-ending", "odd-1", "20290102"),
+        ("~tilde.ics", "default/~~tilde.ics", "odd-2", "20290103"),
+        ("upper.ICS", "default/~upper.ICS", "odd-3", "20290104"),
+    ] {
+        let body = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTAMP:20261201T000000Z\r\nDTSTART:{day}T090000Z\r\nDTEND:{day}T100000Z\r\n\
+             SUMMARY:Odd name {uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let path = format!("{}default/{name}", s.calendar_home());
+        let (status, text, _) = s
+            .raw(
+                Creds::Account,
+                "PUT",
+                &path,
+                Some(&body),
+                &[("Content-Type", "text/calendar")],
+            )
+            .await;
+        assert_eq!(status, 201, "PUT {name}: {text}");
+        let out = events(&c, json!({"from": "2029-01-01", "to": "2029-01-10"})).await;
+        let row = out["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["summary"] == format!("Odd name {uid}"))
+            .unwrap_or_else(|| panic!("{name}: {out}"));
+        assert_eq!(row["id"], id, "{name}");
+        let (err, item) = call(&c, "get_item", json!({"id": id})).await;
+        assert!(!err, "{name}: {item}");
+        assert_eq!(item["summary"], format!("Odd name {uid}"));
+        assert_eq!(item["id"], id);
+    }
+}
+
+/// An id as 0.2.0 wrote it (base64url of the path) is no longer one: as
+/// an item it is refused, as a collection it is not there.
+#[tokio::test]
+async fn an_id_of_0_2_0_is_no_longer_accepted() {
+    use base64::Engine;
+    let (_s, c) = connect().await;
+    let old = |path: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path);
+    let (err, out) = call(
+        &c,
+        "get_item",
+        json!({"id": old("default/event-single.ics")}),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "2026-03-10", "to": "2026-03-11", "collection_ids": [old("default/")]}),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "not_found", "{out}");
+    let (err, out) = call(
+        &c,
+        "create_task",
+        json!({"summary": "x", "collection_id": old("errands/")}),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "not_found", "{out}");
 }
 
 /// Stalwart's time-range filter only looks at the first

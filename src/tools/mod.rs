@@ -45,6 +45,9 @@ pub struct Ctx {
     pub cfg: Arc<Config>,
     /// What time it is: its UTC day is the one of the daily counts.
     clock: Box<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    /// Names a new event or task (without `.ics`): random ones, unless a
+    /// test says which.
+    pub(crate) names: Box<dyn Fn() -> String + Send + Sync>,
     dav: OnceCell<CalDav>,
     jmap: OnceCell<Jmap>,
     latch: Arc<AuthLatch>,
@@ -217,6 +220,7 @@ impl Ctx {
         Ctx {
             cfg,
             clock: Box::new(clock),
+            names: Box::new(write::resource_name),
             deletes: Default::default(),
             writes: Default::default(),
             dav: OnceCell::new(),
@@ -225,6 +229,14 @@ impl Ctx {
             sending: Default::default(),
             confirm: mail_confirm::Signer::random(),
         }
+    }
+
+    /// As it is, with `names` naming the items it creates: for tests of
+    /// what happens when a name is taken.
+    #[doc(hidden)]
+    pub fn with_names(mut self, names: impl Fn() -> String + Send + Sync + 'static) -> Ctx {
+        self.names = Box::new(names);
+        self
     }
 
     pub async fn dav(&self) -> Result<&CalDav, ToolError> {

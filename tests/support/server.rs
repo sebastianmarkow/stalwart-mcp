@@ -70,6 +70,22 @@ pub async fn spawn_ahead(
     extra_toml: &str,
     ahead: Arc<std::sync::atomic::AtomicI64>,
 ) -> TestServer {
+    spawn_with(stalwart_url, user, app_password, extra_toml, ahead, |ctx| {
+        ctx
+    })
+    .await
+}
+
+/// As `spawn_ahead`, with `tweak` applied to the server's state before it
+/// serves (e.g. `Ctx::with_names`).
+pub async fn spawn_with(
+    stalwart_url: &str,
+    user: &str,
+    app_password: &str,
+    extra_toml: &str,
+    ahead: Arc<std::sync::atomic::AtomicI64>,
+    tweak: impl FnOnce(stalwart_mcp::tools::Ctx) -> stalwart_mcp::tools::Ctx,
+) -> TestServer {
     capture_logs();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app-password"), app_password).unwrap();
@@ -110,7 +126,7 @@ pub async fn spawn_ahead(
         let ahead = ahead.load(std::sync::atomic::Ordering::SeqCst);
         chrono::Utc::now() + chrono::Duration::seconds(ahead)
     };
-    let ctx = stalwart_mcp::tools::Ctx::with_clock(Arc::new(cfg), clock);
+    let ctx = tweak(stalwart_mcp::tools::Ctx::with_clock(Arc::new(cfg), clock));
     let app = stalwart_mcp::http::router_with(ctx);
     tokio::spawn(async move {
         stalwart_mcp::http::serve(listener, app, std::future::pending())

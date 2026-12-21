@@ -322,6 +322,86 @@ async fn a_repeated_create_makes_a_second_item() {
     }
 }
 
+/// A server whose new items are named from `names`, in order (the last
+/// one again and again).
+async fn connect_naming(names: &[&str]) -> (TestServer, McpClient) {
+    let s = stalwart().await;
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let server = support::server::spawn_with(
+        s.http_base.as_str(),
+        &s.user,
+        &s.app_password,
+        "",
+        Default::default(),
+        move |ctx| {
+            ctx.with_names(move || {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                names[at.min(names.len() - 1)].clone()
+            })
+        },
+    )
+    .await;
+    let c = client(&server, &server.key).await;
+    (server, c)
+}
+
+/// A new item whose name is taken gets another name, once; the item that
+/// has the name stays as it is.
+#[tokio::test]
+async fn a_taken_name_is_tried_again_once_and_nothing_is_overwritten() {
+    let s = stalwart().await;
+    let (_, taken) = stored(
+        s,
+        "NameTaken001.ics",
+        &ics("name-taken-1", "Was here first"),
+    )
+    .await;
+    let (_server, c) = connect_naming(&["NameTaken001", "NameFree0001"]).await;
+    let work = collection_id(&c, "Work").await;
+    let args = json!({"collection_id": work, "summary": "Newcomer", "start": "2027-04-03T10:00"});
+    let created = ok(&c, "create_event", args.clone()).await;
+    assert_eq!(created["id"], "work/NameFree0001", "{created}");
+    assert_eq!(created["summary"], "Newcomer");
+    let still = ok(
+        &c,
+        "get_item",
+        json!({"id": "work/NameTaken001", "raw": true}),
+    )
+    .await;
+    assert_eq!(still["raw"], taken, "the item that had the name");
+
+    // Taken twice: an error, and still nothing overwritten or created.
+    let (_, second) = stored(s, "NameTaken002.ics", &ics("name-taken-2", "Also here")).await;
+    let (_server, c) = connect_naming(&["NameTaken001", "NameTaken002", "NameFree0002"]).await;
+    let out = fails(&c, "create_event", args).await;
+    assert_eq!(out["error"], "upstream_error", "{out}");
+    for (id, text) in [
+        ("work/NameTaken001", &taken),
+        ("work/NameTaken002", &second),
+    ] {
+        let still = ok(&c, "get_item", json!({"id": id, "raw": true})).await;
+        assert_eq!(&still["raw"], text, "{id}");
+    }
+    let gone = fails(&c, "get_item", json!({"id": "work/NameFree0002"})).await;
+    assert_eq!(gone["error"], "not_found", "a third name is not tried");
+}
+
+/// Names differ by case: the server relies on it for its random names.
+#[tokio::test]
+async fn names_that_differ_by_case_are_two_items() {
+    let s = stalwart().await;
+    stored(s, "CaseName.ics", &ics("case-1", "Upper")).await;
+    stored(s, "casename.ics", &ics("case-2", "Lower")).await;
+    let (_server, c) = connect().await;
+    let upper = ok(&c, "get_item", json!({"id": "work/CaseName"})).await;
+    let lower = ok(&c, "get_item", json!({"id": "work/casename"})).await;
+    assert_eq!(
+        (&upper["summary"], &lower["summary"]),
+        (&json!("Upper"), &json!("Lower"))
+    );
+}
+
 // ---- Stalwart's write refusals --------------------------------------------
 
 #[tokio::test]
@@ -365,7 +445,6 @@ async fn changing_uid_is_invalid_argument() {
 /// Stores `fixture` (account password) in `work/` under `name`; returns the
 /// tool id and the stored text.
 async fn stored(s: &TestStalwart, name: &str, fixture: &str) -> (String, String) {
-    use base64::Engine;
     let path = format!("{}work/{name}", s.calendar_home());
     let (status, body, _) = s
         .raw(
@@ -381,8 +460,8 @@ async fn stored(s: &TestStalwart, name: &str, fixture: &str) -> (String, String)
         "PUT {name}: {status} {body}"
     );
     let (_, text, _) = s.raw(Creds::Account, "GET", &path, None, &[]).await;
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("work/{name}"));
-    (id, text)
+    let short = name.strip_suffix(".ics").expect("a name ending in .ics");
+    (format!("work/{short}"), text)
 }
 
 async fn etag_of(c: &McpClient, id: &str) -> String {

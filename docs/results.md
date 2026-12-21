@@ -15,6 +15,13 @@ the conventions; each tool's own description says what it takes.
   `get_item` and `get_email` return the whole item.
 - **Untrusted text.** Results that carry other people's text start with
   `content_warning`.
+- **Ids.** A calendar or task list is named by its path segment (`default`),
+  an event or task by `<collection>/<name>`: the name it is stored under,
+  without `.ics` (`default/dentist`). A name of another form is written
+  whole after a `~` (`default/~dentist.vcs`). Items this server creates get
+  twelve random letters and digits (`default/Kq3ZxP0aB7tY`). Mail ids are
+  Stalwart's own. Ids are for passing back, not for building: take them from
+  a result.
 
 ## Events
 
@@ -27,11 +34,11 @@ listed occurrences share it; otherwise each row carries its own.
 ```json
 {"content_warning": "...",
  "events": [
-   {"id": "c3RhbmR1cA", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"},
-   {"id": "ZGVudGlzdA", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist", "time_zone": "Europe/Berlin",
-    "collection_id": "ZGVmYXVsdC8", "etag": "\"41\"", "location": "Main Street 1", "has_attendees": false},
-   {"id": "c3RhbmR1cA", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"}],
- "items": {"c3RhbmR1cA": {"collection_id": "ZGVmYXVsdC8", "etag": "\"17\"", "recurrence_rule": "FREQ=WEEKLY;BYDAY=MO", "recurring": true, "has_attendees": false}},
+   {"id": "default/standup", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"},
+   {"id": "default/dentist", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist", "time_zone": "Europe/Berlin",
+    "collection_id": "default", "etag": "\"41\"", "location": "Main Street 1", "has_attendees": false},
+   {"id": "default/standup", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"}],
+ "items": {"default/standup": {"collection_id": "default", "etag": "\"17\"", "recurrence_rule": "FREQ=WEEKLY;BYDAY=MO", "recurring": true, "has_attendees": false}},
  "total": 3, "truncated": false}
 ```
 
@@ -50,7 +57,7 @@ Creating or changing an event or task returns its `id`, the new `etag` and its
 core fields as stored. A change also lists the fields that `changed`:
 
 ```json
-{"content_warning": "...", "id": "ZGVudGlzdA", "etag": "\"42\"", "summary": "Dentist",
+{"content_warning": "...", "id": "default/dentist", "etag": "\"42\"", "summary": "Dentist",
  "start": "2027-03-02T11:00:00+01:00", "end": "2027-03-02T12:00:00+01:00",
  "time_zone": "Europe/Berlin", "changed": ["start", "end"]}
 ```
