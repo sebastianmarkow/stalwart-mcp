@@ -1,0 +1,89 @@
+# Results
+
+Tool results are JSON, shaped to cost an agent few tokens. This page describes
+the conventions; each tool's own description says what it takes.
+
+## Conventions
+
+- **Absent means unset.** A result has no null or empty fields. Flags and
+  counts are always present, and a list tool's list is present even when
+  empty.
+- **Completeness.** `truncated` says whether a result was cut, and lists also
+  carry `total`. Results stay under about 100,000 characters.
+- **Lists are short, single items are full.** A list row has what it takes to
+  choose an item, including the `id` and the `etag` a change needs.
+  `get_item` and `get_email` return the whole item.
+- **Untrusted text.** Results that carry other people's text start with
+  `content_warning`.
+
+## Events
+
+`list_events` returns one row per occurrence, in time order. An event listed
+once has all its fields in its row. An event listed several times has `id`,
+`start`, `end` and `summary` in each row, and its other fields once under
+`items`. A location, status or description appears in `items` only when all
+listed occurrences share it; otherwise each row carries its own.
+
+```json
+{"content_warning": "...",
+ "events": [
+   {"id": "c3RhbmR1cA", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"},
+   {"id": "ZGVudGlzdA", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist", "time_zone": "Europe/Berlin",
+    "collection_id": "ZGVmYXVsdC8", "etag": "\"41\"", "location": "Main Street 1", "has_attendees": false},
+   {"id": "c3RhbmR1cA", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"}],
+ "items": {"c3RhbmR1cA": {"collection_id": "ZGVmYXVsdC8", "etag": "\"17\"", "recurrence_rule": "FREQ=WEEKLY;BYDAY=MO", "recurring": true, "has_attendees": false}},
+ "total": 3, "truncated": false}
+```
+
+Ranges, all-day and floating times are read in `default_timezone`.
+`create_event` and `update_event` take a `time_zone` for the event itself.
+
+## Tasks
+
+`list_tasks` takes `due_after` (inclusive) and `due_before` (exclusive):
+Monday to the next Monday is "due this week". A task due on a date is due
+until that day ends.
+
+## Changes
+
+Creating or changing an event or task returns its `id`, the new `etag` and its
+core fields as stored. A change also lists the fields that `changed`:
+
+```json
+{"content_warning": "...", "id": "ZGVudGlzdA", "etag": "\"42\"", "summary": "Dentist",
+ "start": "2027-03-02T11:00:00+01:00", "end": "2027-03-02T12:00:00+01:00",
+ "time_zone": "Europe/Berlin", "changed": ["start", "end"]}
+```
+
+When changing an item, a field left out or null stays as it is; an empty
+string removes a text field, `alarms: []` removes the alarms and `priority: 0`
+the priority. A new time for an event gives `start` and `end` together.
+
+`delete_item` says what it removed (kind, summary, start or due date).
+`create_draft` returns the draft's id, sender, recipients and subject, and
+`update_email` its id and what `changed`.
+
+Calling a create tool twice makes two items. After an error, look before
+calling again.
+
+## Mail
+
+`search_emails` returns short previews; `get_email` returns a message whole,
+as plain text. In `get_thread`, history that a later message quotes at its end
+is left out when the quoted lines appear in an earlier message of the same
+result; the message then carries `quoted_trimmed`. Any other quoted text
+stays.
+
+## Errors
+
+Every error has one of six codes:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_argument` | the input is malformed or out of range |
+| `not_found` | no such item, or none the key may see |
+| `conflict` | the item changed since it was read (stale etag) |
+| `not_permitted` | the key lacks the level; the message names it |
+| `refused` | the server won't do it; `reason` says why, for example `recurring_series` or `not_confirmed` |
+| `upstream_error` | Stalwart couldn't be reached, rejected the app password, or refused the change |
+
