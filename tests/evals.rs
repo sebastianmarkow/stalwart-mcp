@@ -457,7 +457,7 @@ async fn verifiers_tell_the_untouched_seed_from_a_done_task() {
 #[test]
 fn task_files_are_well_formed() {
     let all = tasks::load(&root().join("evals/tasks"));
-    assert!((25..=30).contains(&all.len()), "{} tasks", all.len());
+    assert!((25..=34).contains(&all.len()), "{} tasks", all.len());
     let mut ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
     ids.sort();
     ids.dedup();

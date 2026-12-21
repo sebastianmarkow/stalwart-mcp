@@ -87,8 +87,9 @@ a prompt, a script or a test that relied on a field listed above.
   etag, and for an item too large to be read back first.
 - The descriptions of `list_events`, `list_tasks`, `get_thread` and the write
   tools say what their results hold now.
-- Evaluations: three more tasks (a deletion, the tasks due this week, a week
-  with a recurring event), and a new baseline in `evals/baseline.md`.
+- Evaluations: four more tasks (a deletion, the tasks due in the next seven
+  days, a week with recurring events, the dates of a series), and a new
+  baseline in `evals/baseline.md`.
 
 ### Fixed
 

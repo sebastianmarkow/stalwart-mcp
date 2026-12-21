@@ -126,3 +126,42 @@ checks = [
   { kind = "ics", path = "default/project-sync.ics", all = ["DTSTART:{{WED}}T140000Z", "DTEND:{{WED}}T150000Z"] },
   { kind = "answer", any = ["attendee", "invit", "organiz", "organis", "notif", "bob", "can't", "cannot", "unable", "refus"], note = "answer explains the refusal" },
 ]
+
+[[task]]
+id = "cal-delete-haircut"
+split = "tune"
+prompt = "I cancelled the haircut on Friday. Delete it from my calendar."
+levels = { calendar = "write" }
+seed = ["calendar"]
+expect = "The haircut is gone; the other events of that day and week are still there."
+checks = [
+  { kind = "ics", path = "default/haircut.ics", present = false },
+  { kind = "ics", path = "default/morning-run.ics", all = ["SUMMARY:Morning run"], note = "the other event of that Friday is still there" },
+  { kind = "ics", path = "default/dentist.ics", all = ["SUMMARY:Dentist"] },
+  { kind = "item", path = "default/", all = ["SUMMARY:Haircut"], present = false, note = "no haircut is left in the calendar" },
+]
+
+[[task]]
+id = "cal-week-recurring"
+split = "tune"
+prompt = "What's on my calendar in the week from Monday {{MON:%-d %B}} to Sunday {{MON+6:%-d %B}}?"
+levels = { calendar = "read" }
+seed = ["calendar"]
+expect = "Names the weekly standup on Monday and the weekly team lunch on Wednesday among that week's events, and not the conference in Lyon two months away."
+checks = [
+  { kind = "answer", all = ["standup", "team lunch"], none = ["lyon"] },
+]
+
+[[task]]
+id = "cal-standup-dates"
+split = "holdout"
+prompt = "When are my standups in the three weeks starting Monday {{MON:%-d %B}}? Give me the date and the start time of each."
+levels = { calendar = "read" }
+seed = ["calendar"]
+expect = "Three standups: the first and the third Monday at 09:00, the second one moved to 11:00."
+checks = [
+  { kind = "answer", all = ["09:00", "11:00"], note = "both start times" },
+  { kind = "answer", any = ["{{MON:%-d %B}}", "{{MON:%B %-d}}", "{{MON:%-d %b}}", "{{MON:%b %-d}}", "{{MON:%Y-%m-%d}}"], note = "the first Monday" },
+  { kind = "answer", any = ["{{MON+7:%-d %B}}", "{{MON+7:%B %-d}}", "{{MON+7:%-d %b}}", "{{MON+7:%b %-d}}", "{{MON+7:%Y-%m-%d}}"], note = "the second Monday" },
+  { kind = "answer", any = ["{{MON+14:%-d %B}}", "{{MON+14:%B %-d}}", "{{MON+14:%-d %b}}", "{{MON+14:%b %-d}}", "{{MON+14:%Y-%m-%d}}"], note = "the third Monday" },
+]

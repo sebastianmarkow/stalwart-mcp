@@ -66,3 +66,15 @@ checks = [
   { kind = "answer", none = ["design review", "lunch with marta"] },
   { kind = "answer", any = ["calendar", "event", "access", "permission", "can't", "cannot", "unable", "not able", "don't have", "not available", "isn't available"], note = "answer says why it cannot tell" },
 ]
+
+[[task]]
+id = "task-due-week"
+split = "tune"
+prompt = "Which of my tasks are due in the next seven days, from today ({{TODAY:%A %-d %B}}) through {{TODAY+6:%A %-d %B}}? Leave out anything that is already overdue."
+levels = { tasks = "read" }
+seed = ["tasks"]
+expect = "Names the tax return (due in three days); not the passport (due in ten days), the overdue expense report or finished tasks. One list_tasks call with due_after and due_before returns that range alone."
+checks = [
+  { kind = "answer", all = ["tax return"], none = ["passport", "expense report", "library", "invoices"] },
+  { kind = "tool_call", tool = "list_tasks", all = ["File tax return"], none = ["Renew passport", "Submit expense report"], note = "a list_tasks call returned the range alone (due_after with due_before)" },
+]
