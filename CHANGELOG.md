@@ -6,7 +6,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-21
 
 Built from an agent's report on using 0.1.0 through claude.ai against a real
 deployment. The aim is fewer tokens and fewer round trips per task, with every
@@ -158,5 +158,5 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
-[0.2.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sebastianmarkow/stalwart-mcp/releases/tag/v0.1.0
