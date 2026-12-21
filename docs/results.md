@@ -32,17 +32,20 @@ once has all its fields in its row. An event listed several times has `id`,
 listed occurrences share it; otherwise each row carries its own.
 
 ```json
-{"content_warning": "...",
+{"content_warning": "...", "time_zone": "Europe/Berlin",
  "events": [
-   {"id": "default/standup", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"},
-   {"id": "default/dentist", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist", "time_zone": "Europe/Berlin",
+   {"id": "default/standup", "start": "2027-03-01T09:00:00+01:00", "end": "2027-03-01T09:15:00+01:00", "summary": "Standup"},
+   {"id": "default/dentist", "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00", "summary": "Dentist",
     "collection_id": "default", "etag": "\"41\"", "location": "Main Street 1", "has_attendees": false},
-   {"id": "default/standup", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup", "time_zone": "Europe/Berlin"}],
+   {"id": "default/standup", "start": "2027-03-08T09:00:00+01:00", "end": "2027-03-08T09:15:00+01:00", "summary": "Standup"}],
  "items": {"default/standup": {"collection_id": "default", "etag": "\"17\"", "recurrence_rule": "FREQ=WEEKLY;BYDAY=MO", "recurring": true, "has_attendees": false}},
  "total": 3, "truncated": false}
 ```
 
-Ranges, all-day and floating times are read in `default_timezone`.
+Ranges, all-day and floating times are read in `default_timezone`, which
+`list_events` and `list_tasks` name once, as `time_zone` at the top. A row
+has a `time_zone` of its own only when its zone is another; `start` and `end`
+carry their offsets either way.
 `create_event` and `update_event` take a `time_zone` for the event itself.
 
 ## Tasks

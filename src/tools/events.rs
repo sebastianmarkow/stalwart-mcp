@@ -32,7 +32,8 @@ pub fn spec() -> ToolSpec {
         "List events",
         "List calendar events that overlap a time range, sorted by start, one row per \
             occurrence. The occurrences of a series share one id; listed several times, it \
-            has its etag, location and recurrence once, in items[id]. All-day end dates \
+            has its etag, location and recurrence once, in items[id]. A row is in the \
+            result's time_zone unless it names its own. All-day end dates \
             are exclusive: an event on 1 March ends on 2 March. get_item returns one event \
             in full. When truncated is true, events are missing: narrow the range.",
         super::Scope::Calendar(crate::config::Level::Read),
@@ -98,8 +99,10 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     // The warning first: it has to be read before the content. `total`
     // counts the occurrences in the range, before the limit and the size
     // of a result cut them; where `incomplete`, there are more still.
+    // `time_zone` is the server's: the zone of every row that names none.
     Ok(json!({
         "content_warning": super::CALENDAR_CONTENT_WARNING,
+        "time_zone": tz.name(),
         "events": events,
         "items": items,
         "total": total,
@@ -309,8 +312,8 @@ fn details(comp: &calcard::icalendar::ICalendarComponent) -> [(&'static str, Opt
 /// Occurrences of one calendar object as rows, with its item when it has
 /// one in the range, and whether its expansion was cut.
 ///
-/// A row says when and what: `id`, `start`, `end`, `summary`, and
-/// `all_day` and `time_zone` where set. Everything else comes once, in
+/// A row says when and what: `id`, `start`, `end`, `summary`, `all_day`
+/// where set, and `time_zone` where it is another than the list's. Everything else comes once, in
 /// the item: taken from the master of a series (or, where the object has
 /// none, from its first occurrence in the range). A location, status or
 /// description is in the item only when every occurrence in the range
@@ -356,7 +359,8 @@ fn occurrences_of(
             "end": ical::format_time(&o.end, &o.anchor),
             "summary": summary,
             "all_day": (o.anchor == ical::Anchor::AllDay).then_some(true),
-            "time_zone": ical::time_zone_name(&o.anchor),
+            // Only a zone other than the one the result names at its top.
+            "time_zone": ical::time_zone_name(&o.anchor).filter(|zone| zone != window.tz.name()),
         });
         let own = details(o.comp);
         for (at, ((_, own), (_, of_item))) in own.iter().zip(shared.iter()).enumerate() {
@@ -506,13 +510,13 @@ mod tests {
             rows,
             [
                 format!(
-                    r#"{{"id":"{id}","start":"2026-01-01T09:00:00Z","end":"2026-01-01T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","location":"Room 1"}}"#
+                    r#"{{"id":"{id}","start":"2026-01-01T09:00:00Z","end":"2026-01-01T10:00:00Z","summary":"x","all_day":null,"time_zone":null,"location":"Room 1"}}"#
                 ),
                 format!(
-                    r#"{{"id":"{id}","start":"2026-01-02T11:00:00Z","end":"2026-01-02T12:00:00Z","summary":"x moved","all_day":null,"time_zone":"UTC","location":"Room 9"}}"#
+                    r#"{{"id":"{id}","start":"2026-01-02T11:00:00Z","end":"2026-01-02T12:00:00Z","summary":"x moved","all_day":null,"time_zone":null,"location":"Room 9"}}"#
                 ),
                 format!(
-                    r#"{{"id":"{id}","start":"2026-01-03T09:00:00Z","end":"2026-01-03T10:00:00Z","summary":"x","all_day":null,"time_zone":"UTC","location":"Room 1","status":"cancelled"}}"#
+                    r#"{{"id":"{id}","start":"2026-01-03T09:00:00Z","end":"2026-01-03T10:00:00Z","summary":"x","all_day":null,"time_zone":null,"location":"Room 1","status":"cancelled"}}"#
                 ),
             ]
         );
@@ -525,6 +529,62 @@ mod tests {
         assert_eq!(entry["etag"], "\"1\"");
         assert_eq!(entry["collection_id"], "c");
         assert_eq!(entry["has_attendees"], false);
+    }
+
+    /// A row names its zone only where it is another than the one the
+    /// list is read in, which the result names once. Start and end keep
+    /// their offsets either way.
+    #[test]
+    fn a_row_names_its_zone_only_when_it_differs() {
+        let event = |uid: &str, start: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\n{start}\r\nDURATION:PT1H\r\nSUMMARY:{uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let items = vec![
+            item(
+                "berlin",
+                event("berlin", "DTSTART;TZID=Europe/Berlin:20260901T090000"),
+            ),
+            item(
+                "lisbon",
+                event("lisbon", "DTSTART;TZID=Europe/Lisbon:20260901T100000"),
+            ),
+            item("utc", event("utc", "DTSTART:20260901T110000Z")),
+            item("floating", event("floating", "DTSTART:20260901T140000")),
+            item("allday", event("allday", "DTSTART;VALUE=DATE:20260902")),
+        ];
+        let mut window = window("2026-09-01T00:00:00Z", "2026-09-03T00:00:00Z");
+        window.tz = chrono_tz::Europe::Berlin;
+        let (mut found, _) = occurrences_json(items, HOME, "c", &window, 4096, 10);
+        found.sort();
+        let rows: Vec<(String, Value, String)> = found
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.summary.clone(),
+                    r.value["time_zone"].clone(),
+                    r.value["start"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let row =
+            |name: &str, zone: Value, start: &str| (name.to_string(), zone, start.to_string());
+        assert_eq!(
+            rows,
+            [
+                row("berlin", Value::Null, "2026-09-01T09:00:00+02:00"),
+                row(
+                    "lisbon",
+                    json!("Europe/Lisbon"),
+                    "2026-09-01T10:00:00+01:00"
+                ),
+                row("utc", json!("UTC"), "2026-09-01T11:00:00Z"),
+                row("floating", Value::Null, "2026-09-01T14:00:00"),
+                row("allday", Value::Null, "2026-09-02"),
+            ]
+        );
     }
 
     /// An occurrence that was changed to have no location, description or

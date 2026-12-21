@@ -168,8 +168,10 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     // The warning first: it has to be read before the content. Truncated
     // also when Stalwart returned only part of the tasks (its maxResults
     // limit).
+    // `time_zone` is the server's: the one dates are read in.
     Ok(json!({
         "content_warning": super::CALENDAR_CONTENT_WARNING,
+        "time_zone": tz.name(),
         "tasks": tasks,
         "total": total,
         "offset": offset,

@@ -168,7 +168,9 @@ async fn single_event_in_range() {
     assert_eq!(e["summary"], "Dentist");
     assert_eq!(e["start"], "2026-02-02T10:00:00+01:00");
     assert_eq!(e["end"], "2026-02-02T11:00:00+01:00");
-    assert_eq!(e["time_zone"], "Europe/Berlin");
+    // The zone is the server's, which the result names once.
+    assert!(e.get("time_zone").is_none(), "{e}");
+    assert_eq!(out["time_zone"], "Europe/Berlin");
     assert_eq!(e["location"], "Main Street 1");
     assert_eq!(e["status"], "confirmed");
     assert_eq!(e["has_attendees"], false);
@@ -181,7 +183,6 @@ async fn single_event_in_range() {
             "start",
             "end",
             "summary",
-            "time_zone",
             "collection_id",
             "etag",
             "location",
@@ -192,10 +193,19 @@ async fn single_event_in_range() {
     assert!(out.get("items").is_none(), "{out}");
     assert_eq!(out["total"], 1);
     assert_eq!(out["truncated"], false);
-    // The range is read in the server's zone; a list names none, and
+    // The range is read in the server's zone; a list names it, and
     // takes none.
     let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
-    assert_eq!(fields, ["content_warning", "events", "total", "truncated"]);
+    assert_eq!(
+        fields,
+        [
+            "content_warning",
+            "time_zone",
+            "events",
+            "total",
+            "truncated"
+        ]
+    );
     let (err, out) = call(
         &c,
         "list_events",
@@ -272,7 +282,7 @@ async fn weekly_series_with_override_and_exdate() {
     assert_eq!(standups.len(), 4);
     for row in &standups {
         let fields: Vec<&String> = row.as_object().unwrap().keys().collect();
-        assert_eq!(fields, ["id", "start", "end", "summary", "time_zone"]);
+        assert_eq!(fields, ["id", "start", "end", "summary"]);
     }
     let item = &out["items"][id];
     assert_eq!(item["recurrence_rule"], "FREQ=WEEKLY;COUNT=5");
@@ -328,7 +338,9 @@ async fn windows_tzid_event() {
     let e = &out["events"][0];
     assert_eq!(e["summary"], "Quarterly review");
     assert_eq!(e["start"], "2026-05-20T14:00:00+02:00");
+    // Another name than the server's zone: the row says it.
     assert_eq!(e["time_zone"], "W. Europe Standard Time");
+    assert_eq!(out["time_zone"], "Europe/Berlin");
 }
 
 #[tokio::test]
@@ -431,7 +443,14 @@ async fn default_lists_open_only() {
     let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
     assert_eq!(
         fields,
-        ["content_warning", "tasks", "total", "offset", "truncated"]
+        [
+            "content_warning",
+            "time_zone",
+            "tasks",
+            "total",
+            "offset",
+            "truncated"
+        ]
     );
     assert_eq!(
         summaries(&out),
