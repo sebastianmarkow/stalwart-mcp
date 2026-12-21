@@ -172,6 +172,7 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 - [Operations](docs/operations.md): logs, key and password rotation, image
   verification
 - [Results](docs/results.md): what the tools return
+- [Design](docs/design.md): why it works the way it does, and what was left out
 - [Stalwart notes](docs/stalwart-notes.md): the Stalwart behaviour the server
   relies on
 - [Changelog](CHANGELOG.md)

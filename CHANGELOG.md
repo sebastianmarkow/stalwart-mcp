@@ -33,6 +33,12 @@ they used to say per row, with every guard as it was.
   script names the tool (in Claude Code, `mcp__<server>__organize_email`).
   A client that reads the tool list on connecting needs nothing else.
 
+- **A row of `list_events` has `time_zone` only when its zone is another than
+  the server's**, which the result names once at its top. `start` and `end`
+  carry their offsets as before.
+  Migration: where you read a row's `time_zone`, fall back to the one at the
+  top of the result.
+
 ### Upgrading from 0.2.0
 
 Replace the binary or the image and restart. Nothing changes in the keys, the
@@ -59,10 +65,6 @@ upgrade works as before; one that holds ids from before has to list again.
 
 ### Changed
 
-- **A row of `list_events` has `time_zone` only when its zone is another than
-  the server's**, which the result names at its top. `start` and `end` carry
-  their offsets as before. If you read a row's `time_zone`, fall back to the
-  one at the top.
 - New events and tasks are stored under twelve random letters and digits
   (71 bits) in place of 32 hex digits. A name that is taken is still never
   written over; the create now tries one other name before it fails.
