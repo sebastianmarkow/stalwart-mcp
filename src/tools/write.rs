@@ -45,7 +45,8 @@ struct UpdateEventArgs {
     time_zone: Option<String>,
     /// "" removes it.
     location: Option<String>,
-    /// "" removes it.
+    /// Replaces the description; "" removes it. An event that list_events
+    /// shows without a description has none.
     description: Option<String>,
     /// iCalendar RRULE; "" removes it.
     recurrence_rule: Option<String>,
@@ -80,7 +81,8 @@ struct UpdateTaskArgs {
     start: Option<String>,
     /// 1 (highest) to 9 (lowest); 0 removes it.
     priority: Option<u8>,
-    /// "" removes it.
+    /// Replaces the description; "" removes it. A task that list_tasks
+    /// shows without a description has none.
     description: Option<String>,
     /// needs-action, in-process, completed or cancelled. Completing sets the
     /// completion time.

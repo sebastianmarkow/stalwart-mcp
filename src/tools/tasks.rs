@@ -47,9 +47,9 @@ pub fn spec() -> ToolSpec {
     ToolSpec::new::<Args>(
         "list_tasks",
         "List tasks",
-        "List tasks (to-dos), sorted by due date, undated ones last. A row has the start \
-            of the task's description if it has one; get_item returns one task in full. \
-            When truncated is true, ask for the next page with offset.",
+        "List tasks (to-dos), sorted by due date, undated ones last. Descriptions are \
+            shortened; get_item returns one task in full. When truncated is true, ask for \
+            the next page with offset.",
         super::Scope::Tasks(crate::config::Level::Read),
         super::Hints::READ,
     )
