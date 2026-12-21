@@ -734,6 +734,109 @@ async fn a_name_of_another_form_has_an_escaped_id() {
     }
 }
 
+/// A stored name has one id. A spelling of it with `%XX` for a character
+/// that stands for itself (or in lower case) reaches nothing: not a read,
+/// not a change, and it is not echoed back.
+#[tokio::test]
+async fn a_percent_encoded_spelling_of_an_id_is_refused() {
+    let s = stalwart().await;
+    let (_s, c) = connect().await;
+    let event = |uid: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTAMP:20261201T000000Z\r\nDTSTART:20290202T090000Z\r\nDTEND:20290202T100000Z\r\n\
+             SUMMARY:Alias {uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    // As Stalwart writes them back: `@`, `:`, `+` and `~` stand for
+    // themselves; a percent sign, a space, a question mark and anything
+    // outside ASCII are encoded, in upper case.
+    for (n, (put_as, id)) in [
+        ("probeabc.ics", "default/probeabc"),
+        ("q@a.ics", "default/q@a"),
+        ("q%40b.ics", "default/q@b"),
+        ("q:b+c~t.ics", "default/q:b+c~t"),
+        ("q%25e.ics", "default/q%25e"),
+        ("q%C3%A4f.ics", "default/q%C3%A4f"),
+        ("q%20g%3F.ics", "default/q%20g%3F"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("{}default/{put_as}", s.calendar_home());
+        let headers = [("Content-Type", "text/calendar")];
+        let body = event(&format!("alias-{n}"));
+        let (status, text, _) = s
+            .raw(Creds::Account, "PUT", &path, Some(&body), &headers)
+            .await;
+        assert_eq!(status, 201, "PUT {put_as}: {text}");
+        let (err, item) = call(&c, "get_item", json!({"id": id})).await;
+        assert!(!err, "{id}: {item}");
+        assert_eq!(item["id"], id);
+        assert_eq!(item["summary"], format!("Alias alias-{n}"));
+    }
+    let listed = events(&c, json!({"from": "2029-02-02", "to": "2029-02-03"})).await;
+    let mut ids: Vec<&str> = listed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "default/probeabc",
+            "default/q%20g%3F",
+            "default/q%25e",
+            "default/q%C3%A4f",
+            "default/q:b+c~t",
+            "default/q@a",
+            "default/q@b"
+        ]
+    );
+    for alias in [
+        "default/%70robeabc",
+        "default/probe%61bc",
+        "%64efault/probeabc",
+        "default/q%40a",
+        "default/q%3Ab+c~t",
+        "default/q%3ab+c~t",
+        "default/q:b%2Bc~t",
+        "default/q:b+c%7Et",
+        "default/q%c3%a4f",
+    ] {
+        let (err, out) = call(&c, "get_item", json!({"id": alias})).await;
+        assert!(err, "{alias}: {out}");
+        assert_eq!(out["error"], "invalid_argument", "{alias}: {out}");
+        assert!(!out.to_string().contains(alias), "{out}");
+    }
+    let (err, out) = call(
+        &c,
+        "list_events",
+        json!({"from": "2029-02-02", "to": "2029-02-03", "collection_ids": ["%64efault"]}),
+    )
+    .await;
+    assert!(err, "{out}");
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+    // A change through another spelling changes nothing.
+    let (_, before) = call(&c, "get_item", json!({"id": "default/probeabc"})).await;
+    let server = spawn(s.http_base.as_str(), &s.user, &s.app_password, "").await;
+    let writer = client(&server, &server.key).await;
+    for alias in ["default/%70robeabc", "%64efault/probeabc"] {
+        let (err, out) = call(
+            &writer,
+            "update_event",
+            json!({"id": alias, "etag": before["etag"], "summary": "Changed through an alias"}),
+        )
+        .await;
+        assert!(err, "{alias}: {out}");
+        assert_eq!(out["error"], "invalid_argument", "{alias}: {out}");
+    }
+    let (_, after) = call(&c, "get_item", json!({"id": "default/probeabc"})).await;
+    assert_eq!(after, before);
+}
+
 /// An id as 0.2.0 wrote it (base64url of the path) is no longer one: as
 /// an item it is refused, as a collection it is not there.
 #[tokio::test]

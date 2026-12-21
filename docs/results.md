@@ -21,7 +21,9 @@ the conventions; each tool's own description says what it takes.
   whole after a `~` (`default/~dentist.vcs`). Items this server creates get
   twelve random letters and digits (`default/Kq3ZxP0aB7tY`). Mail ids are
   Stalwart's own. Ids are for passing back, not for building: take them from
-  a result.
+  a result. A character Stalwart encodes in a name (a space, `%`, anything
+  outside ASCII) stays encoded in the id (`default/caf%C3%A9`), and no other
+  spelling of an id is accepted.
 
 ## Events
 

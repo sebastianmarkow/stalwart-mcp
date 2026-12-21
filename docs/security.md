@@ -70,7 +70,10 @@ passwords, expired ones included.
 - **Ids can't leave the account.** An id is the item's collection and name
   in plain text (`default/dentist`). One that would lead anywhere else (dot
   segments, encoded separators, a query, another account's path) is refused
-  before a request is sent to Stalwart, and each item has exactly one id.
+  before a request is sent to Stalwart. Each item has exactly one id: a
+  second spelling of its name, such as `%61` for `a` or `%c3` for `%C3`, is
+  refused too, so what a result echoes and what the log records is always
+  the id the server gave out.
 - **Nothing else changes.** An edit replaces only the lines it changes in the
   stored item; alarms, attachments, links and app-specific data stay byte for
   byte, and the write is refused if anything else would differ.
