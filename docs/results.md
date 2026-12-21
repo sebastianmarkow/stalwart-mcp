@@ -57,7 +57,18 @@ until that day ends.
 ## Changes
 
 Creating or changing an event or task returns its `id`, the new `etag` and its
-core fields as stored. A change also lists the fields that `changed`:
+core fields as stored. A create also names, in `set`, every field of the tool
+that the new item has: those the call gave and those left to a default, by
+name and without their values. A field the call gave that is missing from
+`set` was not stored (an empty text, or the zone of an all-day event).
+
+```json
+{"content_warning": "...", "id": "default/Kq3ZxP0aB7tY", "etag": "\"7\"", "summary": "Dentist",
+ "start": "2027-03-02T10:00:00+01:00", "end": "2027-03-02T11:00:00+01:00",
+ "time_zone": "Europe/Berlin", "set": ["summary", "start", "end", "time_zone", "location", "alarms"]}
+```
+
+A change lists the fields that `changed`:
 
 ```json
 {"content_warning": "...", "id": "default/dentist", "etag": "\"42\"", "summary": "Dentist",

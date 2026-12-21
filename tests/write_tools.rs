@@ -181,10 +181,16 @@ async fn create_event_then_list_and_get() {
             "summary",
             "start",
             "end",
-            "time_zone"
+            "time_zone",
+            "set"
         ]
     );
-    // The rest is stored all the same, and get_item has it.
+    // The rest is stored all the same: `set` names it, without its
+    // values, and get_item has it.
+    assert_eq!(
+        created["set"],
+        json!(["summary", "start", "end", "time_zone", "location", "alarms"])
+    );
     let read = ok(&c, "get_item", json!({"id": created["id"]})).await;
     assert_eq!(read["collection_id"], work);
     assert_eq!(read["location"], "Room 2");
@@ -209,6 +215,102 @@ async fn create_event_then_list_and_get() {
     assert_eq!(e["etag"], created["etag"]);
     assert_eq!(e["alarm_count"], 1);
     assert_eq!(e["location"], "Room 2");
+}
+
+/// `set` names the fields a new item has, in the tool's parameter
+/// names: those the call gave and those it left to their defaults. A
+/// field the call gave that is not stored is not named.
+#[tokio::test]
+async fn a_create_names_the_fields_it_set() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    let chores = collection_id(&c, "Chores").await;
+    let event = |more: Value| {
+        let mut args = json!({"collection_id": work, "summary": "Set fields"});
+        for (name, value) in more.as_object().unwrap() {
+            args[name] = value.clone();
+        }
+        args
+    };
+    // Start alone: the end and the zone are the defaults, and stored.
+    let out = ok(
+        &c,
+        "create_event",
+        event(json!({"start": "2027-07-01T09:00"})),
+    )
+    .await;
+    assert_eq!(out["set"], json!(["summary", "start", "end", "time_zone"]));
+    // Everything.
+    let out = ok(
+        &c,
+        "create_event",
+        event(json!({
+            "start": "2027-07-02T09:00", "end": "2027-07-02T10:00", "time_zone": "Europe/Lisbon",
+            "location": "Room 4", "description": "Bring the plan",
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=2", "alarms": [5, 60]
+        })),
+    )
+    .await;
+    assert_eq!(
+        out["set"],
+        json!([
+            "summary",
+            "start",
+            "end",
+            "time_zone",
+            "location",
+            "description",
+            "recurrence_rule",
+            "alarms"
+        ])
+    );
+    // No value the result did not have before.
+    let text = out.to_string();
+    for value in ["Room 4", "Bring the plan", "FREQ=WEEKLY", "PT5M"] {
+        assert!(!text.contains(value), "{value} in {text}");
+    }
+    // An all-day event is stored without a zone, whatever the call said;
+    // an empty text and no alarms are not stored.
+    let out = ok(
+        &c,
+        "create_event",
+        event(json!({
+            "start": "2027-07-03", "time_zone": "Europe/Lisbon", "location": "", "alarms": []
+        })),
+    )
+    .await;
+    assert_eq!(out["set"], json!(["summary", "start", "end"]));
+    // Tasks: the status a new task gets is no parameter of create_task.
+    let out = ok(
+        &c,
+        "create_task",
+        json!({"collection_id": chores, "summary": "Bare"}),
+    )
+    .await;
+    assert_eq!(out["set"], json!(["summary"]));
+    let out = ok(
+        &c,
+        "create_task",
+        json!({
+            "collection_id": chores, "summary": "Full", "due": "2027-07-05",
+            "start": "2027-07-04", "priority": 3, "description": "With care"
+        }),
+    )
+    .await;
+    assert_eq!(
+        out["set"],
+        json!(["summary", "due", "start", "priority", "description"])
+    );
+    assert!(!out.to_string().contains("With care"), "{out}");
+    // A change still says `changed`, and no `set`.
+    let changed = ok(
+        &c,
+        "update_task",
+        json!({"id": out["id"], "etag": out["etag"], "priority": 1}),
+    )
+    .await;
+    assert_eq!(changed["changed"], json!(["priority"]));
+    assert!(changed.get("set").is_none(), "{changed}");
 }
 
 #[tokio::test]
@@ -259,8 +361,17 @@ async fn create_task_in_task_collection() {
     let fields: Vec<&String> = out.as_object().unwrap().keys().collect();
     assert_eq!(
         fields,
-        ["content_warning", "id", "etag", "summary", "due", "status"]
+        [
+            "content_warning",
+            "id",
+            "etag",
+            "summary",
+            "due",
+            "status",
+            "set"
+        ]
     );
+    assert_eq!(out["set"], json!(["summary", "due", "priority"]));
     assert_eq!(out["due"], "2027-01-10");
     assert_eq!(out["status"], "needs-action");
     let read = ok(&c, "get_item", json!({"id": out["id"]})).await;

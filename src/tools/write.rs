@@ -172,8 +172,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Create an event",
             "Create a calendar event. Times are stored in a named time zone, so a \
                 recurring event keeps its local time across daylight-saving changes. A new \
-                event has no attendees. Every call creates one: after an error, look with \
-                list_events before calling again.",
+                event has no attendees. The result's set names the fields stored. Every \
+                call creates one: after an error, look with list_events before calling again.",
             Scope::Calendar(Level::Write),
             CREATE,
         )
@@ -182,8 +182,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "create_task",
             "Create a task",
             "Create a task (to-do). Use it for reminders to do something; a task has \
-                no alarm. Every call creates one: after an error, look with list_tasks before \
-                calling again.",
+                no alarm. The result's set names the fields stored. Every call creates one: \
+                after an error, look with list_tasks before calling again.",
             Scope::Tasks(Level::Write),
             CREATE,
         )
@@ -299,6 +299,9 @@ const EVENT_FIELDS: [&str; 8] = [
     "recurrence_rule",
     "alarms",
 ];
+/// Those of `create_task`: a new task's status is not the caller's to
+/// give.
+const NEW_TASK_FIELDS: [&str; 5] = ["summary", "due", "start", "priority", "description"];
 const TASK_FIELDS: [&str; 6] = [
     "summary",
     "due",
@@ -354,14 +357,29 @@ fn changed(before: &str, after: &str, tz: chrono_tz::Tz, fields: &[&str]) -> Vec
         .collect()
 }
 
+/// The names among `fields` that have a value in the item's text.
+fn set(stored: &str, tz: chrono_tz::Tz, fields: &[&str]) -> Vec<String> {
+    let Some(content) = super::item::content(stored, tz, usize::MAX) else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter(|name| content.fields.get(**name).is_some_and(|v| !super::unset(v)))
+        .map(|name| name.to_string())
+        .collect()
+}
+
 /// Stores a new item under a name of its own and returns what `written`
-/// says of it. A create is not retry-safe: a second call makes a second
-/// item.
+/// says of it, and `set`: those of the tool's `fields` the item has now,
+/// by name. They are read from what is stored, not from the call, so a
+/// field left to its default is named and one that was not stored is
+/// not. A create is not retry-safe: a second call makes a second item.
 async fn store_new(
     ctx: &Ctx,
     caller: Caller<'_>,
     collection: &RawCollection,
     ics: &str,
+    fields: &[&str],
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
     // Never over an item that is there (`If-None-Match: *`): a name that
@@ -372,7 +390,10 @@ async fn store_new(
         match dav.put(&href, ics, Precondition::IfNoneMatch).await {
             Ok(_) => {
                 tracing::info!(item = %id, "created");
-                return Ok(Value::Object(written(ctx, caller, &id).await?.0));
+                let (mut out, stored) = written(ctx, caller, &id).await?;
+                let set = set(&stored, ctx.cfg.default_timezone, fields);
+                out.insert("set".into(), set.into());
+                return Ok(Value::Object(out));
             }
             Err(ToolError::Conflict) => continue,
             Err(other) => return Err(other),
@@ -396,7 +417,7 @@ pub async fn create_event(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<
         alarms: a.alarms,
     };
     let ics = ical_write::new_event(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &ics).await
+    store_new(ctx, caller, &collection, &ics, &EVENT_FIELDS).await
 }
 
 pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
@@ -411,7 +432,7 @@ pub async fn create_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
         status: Some(TaskStatus::NeedsAction),
     };
     let ics = ical_write::new_task(&input, ctx.cfg.default_timezone, chrono::Utc::now())?;
-    store_new(ctx, caller, &collection, &ics).await
+    store_new(ctx, caller, &collection, &ics, &NEW_TASK_FIELDS).await
 }
 
 /// The stored item `id`, for a change based on `etag` by a tool for items
