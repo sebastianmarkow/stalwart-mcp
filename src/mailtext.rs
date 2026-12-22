@@ -100,6 +100,121 @@ impl Svg {
 /// Elements with content that is not HTML, where `<![CDATA[ … ]]>` is text.
 const FOREIGN: [&str; 2] = ["svg", "math"];
 
+/// Elements that inherit a zero font size or `visibility:hidden` may hold
+/// text that undoes it (see `Followed`). The following decide how far the tags
+/// in there can be taken as they stand.
+///
+/// Formatting elements: closed out of order, a browser moves them, with
+/// their style, into the blocks they were opened around.
+const FORMATTING: [&str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
+/// Start tags a browser ignores, reads as another tag, or gives a content of
+/// its own; what follows them is not where it looks.
+const NOT_FOLLOWED: [&str; 28] = [
+    "applet",
+    "basefont",
+    "bgsound",
+    "body",
+    "form",
+    "frame",
+    "frameset",
+    "head",
+    "html",
+    "image",
+    "keygen",
+    "listing",
+    "marquee",
+    "math",
+    "noscript",
+    "object",
+    "optgroup",
+    "option",
+    "plaintext",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "select",
+    "svg",
+    "template",
+    "textarea",
+    "xmp",
+];
+
+/// Start tags that end an open `p`.
+const ENDS_P: [&str; 39] = [
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "center",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "ul",
+    "listing",
+    "form",
+];
+
+const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// What stands directly in these is moved out of the table, unless it is
+/// one of `BELONGS_IN`.
+const TABLE_PARTS: [&str; 6] = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"];
+
+/// Elements that are only what they look like directly in one of these.
+const BELONGS_IN: [(&str, &[&str]); 11] = [
+    ("tr", &["table", "tbody", "thead", "tfoot"]),
+    ("td", &["tr"]),
+    ("th", &["tr"]),
+    ("tbody", &["table"]),
+    ("thead", &["table"]),
+    ("tfoot", &["table"]),
+    ("caption", &["table"]),
+    ("colgroup", &["table"]),
+    ("li", &["ul", "ol"]),
+    ("dt", &["dl"]),
+    ("dd", &["dl"]),
+];
+
+/// Elements that end an open one of their own kind, wherever it is: each
+/// with its bit in `Followed::within`.
+const ENDS_ITSELF: [(&str, u8); 4] = [("p", 1), ("a", 2), ("nobr", 4), ("button", 8)];
+const P: u8 = 1;
+
+/// Deeper than this, browsers no longer nest elements as written.
+const MAX_FOLLOWED: usize = 256;
+
 fn one_of(names: &[&str], name: &str) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -107,9 +222,9 @@ fn one_of(names: &[&str], name: &str) -> bool {
 /// A start tag.
 struct Tag<'a> {
     name: &'a str,
-    /// The `hidden` attribute, or a `style` that hides (the first `style`
-    /// attribute counts, as in a browser).
-    hidden: bool,
+    /// What the `hidden` attribute and the `style` say (the first `style`
+    /// counts, as in a browser).
+    look: Look,
     /// The `open` attribute (a `dialog` with it is rendered).
     open: bool,
     /// Written `<name … />`: in SVG that is the whole element.
@@ -225,13 +340,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads the attributes of the tag `name` to its closing `>`, quoted
-    /// values as a browser reads them: whether the element is hidden,
+    /// values as a browser reads them: whether and how the element is hidden,
     /// whether it has `open`, and whether the tag ends in `/>`. None when
     /// the input ends inside the tag.
     fn tag(&mut self, name: &'a str) -> Option<Tag<'a>> {
         let b = self.html.as_bytes();
         let mut i = self.at;
-        let (mut hidden, mut open, mut styled) = (false, false, false);
+        let (mut look, mut hidden, mut open, mut styled) = (Look::default(), false, false, false);
         let result = loop {
             let mut slash = false;
             while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
@@ -243,9 +358,10 @@ impl<'a> Reader<'a> {
             }
             if b[i] == b'>' {
                 i += 1;
+                look.gone |= hidden;
                 break Some(Tag {
                     name,
-                    hidden,
+                    look,
                     open,
                     self_closing: slash,
                 });
@@ -293,7 +409,7 @@ impl<'a> Reader<'a> {
                 open = true;
             } else if attribute.eq_ignore_ascii_case("style") && !styled {
                 styled = true;
-                hidden |= style_hides(value);
+                look = Look::of(value);
             }
         };
         self.at = i.min(b.len());
@@ -328,9 +444,15 @@ impl<'a> Reader<'a> {
 
 /// The HTML as a reader sees it, in the plain form described above: without
 /// elements that are hidden (the `hidden` attribute, an inline style that
-/// hides, see `style_hides`) or never rendered, and without comments. A
-/// hidden element that is never closed hides the rest, as in a browser, and
-/// a hidden `body` or `html` hides everything.
+/// hides, see `Look`) or never rendered, and without comments. A hidden
+/// element that is never closed hides the rest, as in a browser, and a
+/// hidden `body` or `html` hides everything.
+///
+/// A font size of zero and `visibility:hidden` are inherited, and an element
+/// inside can undo them: mail layouts set `font-size:0` on every container
+/// and a size on the text. Inside such an element text is shown where its
+/// own state says so, as long as the tags leave no doubt what is open
+/// (`Open::follows`); from the first doubt on, all of it is left out.
 ///
 /// Not detected: text hidden by a style sheet or class, by colour, position
 /// or clipping, or by a size that is small but not zero.
@@ -347,7 +469,7 @@ fn visible_html(html: &str) -> String {
             .opaque
             .last()
             .is_some_and(|(name, _)| one_of(&FOREIGN, name));
-        let Some(token) = reader.next() else {
+        let Some(mut token) = reader.next() else {
             break;
         };
         match token {
@@ -357,19 +479,27 @@ fn visible_html(html: &str) -> String {
                     out.push_str(&text.replace('<', "&lt;"));
                 }
             }
-            Token::Start(tag) => {
+            Token::Start(ref mut tag) => {
                 let name = tag.name;
+                let hidden = tag.look.hides();
                 // A browser adds the attributes of any `<body>` or `<html>`
                 // tag to the one real element, wherever the tag stands: a
                 // hidden one hides the whole document.
-                if tag.hidden && one_of(&["body", "html"], name) {
+                if hidden && one_of(&["body", "html"], name) {
                     return String::new();
                 }
                 if one_of(&RAW_NEVER_SHOWN, name) {
                     reader.raw(name);
-                } else if one_of(&RAW_SHOWN, name) {
+                    continue;
+                }
+                if !open.follows(name) {
+                    open.stop_following();
+                }
+                let never_rendered = one_of(&NEVER_RENDERED, name)
+                    && !(name.eq_ignore_ascii_case("dialog") && tag.open);
+                if one_of(&RAW_SHOWN, name) {
                     let content = reader.raw(name);
-                    if open.shows_text() && !tag.hidden {
+                    if open.shows_text() && !hidden {
                         // `xmp` shows its text as written; in a `textarea`
                         // entities still count.
                         let content = if name.eq_ignore_ascii_case("xmp") {
@@ -383,23 +513,24 @@ fn visible_html(html: &str) -> String {
                     // Everything after it is text.
                     let content = reader.rest();
                     reader.at = html.len();
-                    if open.shows_text() && !tag.hidden {
+                    if open.shows_text() && !hidden {
                         out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
                     }
                 } else if open.skipping.is_some() {
                     open.start_in_skipped(name);
                 } else if one_of(&VOID, name) {
-                    if !tag.hidden {
-                        out.push_str(if name.eq_ignore_ascii_case("br") {
+                    if !hidden {
+                        out.push_str(if name.eq_ignore_ascii_case("br") && open.part_shows() {
                             "<br>"
                         } else {
                             "<x>"
                         });
                     }
-                } else if tag.hidden
-                    || (one_of(&NEVER_RENDERED, name)
-                        && !(name.eq_ignore_ascii_case("dialog") && tag.open))
-                {
+                } else if !open.parts.is_empty() || (hidden && open.can_follow(tag)) {
+                    tag.look.gone |= never_rendered;
+                    open.start_part(tag);
+                    out.push_str("<x>");
+                } else if hidden || never_rendered {
                     open.skipping = Some((name, 1));
                 } else {
                     if !tag.self_closing {
@@ -409,10 +540,16 @@ fn visible_html(html: &str) -> String {
                 }
             }
             Token::End(name) => {
+                let shown = open.part_shows();
+                if !open.parts.is_empty() && !one_of(&VOID, name) && !open.end_part(name) {
+                    open.stop_following();
+                }
                 if open.skipping.is_some() {
                     if open.end_in_skipped(name) {
                         out.push_str("<x>");
                     }
+                } else if !shown {
+                    out.push_str("<x>");
                 } else {
                     open.end_svg(name);
                     out.push_str(if name.eq_ignore_ascii_case("p") {
@@ -430,9 +567,31 @@ fn visible_html(html: &str) -> String {
     out
 }
 
+/// An element in a part of the HTML that inherits a zero font size or
+/// `visibility:hidden`, with the state its text has.
+struct Followed<'a> {
+    name: &'a str,
+    gone: bool,
+    zero: bool,
+    invisible: bool,
+    /// Which elements of `ENDS_ITSELF` are open around it or are itself.
+    within: u8,
+}
+
+impl Followed<'_> {
+    fn shows(&self) -> bool {
+        !(self.gone || self.zero || self.invisible)
+    }
+}
+
 /// What is open at a point of the HTML, as far as it decides what is shown.
 #[derive(Default)]
 struct Open<'a> {
+    /// Inside an element with a zero font size or `visibility:hidden`: that
+    /// element and all that is open in it, outermost first. Every end tag
+    /// so far was that of the last one.
+    parts: Vec<Followed<'a>>,
+
     /// The element being left out, and how many of its name are open.
     skipping: Option<(&'a str, usize)>,
     /// Within it: the opaque elements that are open, innermost last, each
@@ -450,9 +609,106 @@ struct Open<'a> {
 
 impl<'a> Open<'a> {
     /// Whether text here is shown: outside an element that is left out,
-    /// and not directly in an `svg`, where text is not drawn.
+    /// not directly in an `svg`, where text is not drawn, and where a part
+    /// that is followed shows it, in a cell if in a table.
     fn shows_text(&self) -> bool {
-        self.skipping.is_none() && self.svg.last() != Some(&Svg::Root)
+        self.skipping.is_none()
+            && self.svg.last() != Some(&Svg::Root)
+            && self.part_shows()
+            && !self
+                .parts
+                .last()
+                .is_some_and(|p| one_of(&TABLE_PARTS, p.name))
+    }
+
+    /// Whether the innermost element of a part that is followed is shown;
+    /// true outside of one.
+    fn part_shows(&self) -> bool {
+        self.parts.last().is_none_or(Followed::shows)
+    }
+
+    /// Whether what is inside this hidden element can be followed.
+    fn can_follow(&self, tag: &Tag) -> bool {
+        !tag.look.gone
+            && self.svg.is_empty()
+            && !one_of(&FORMATTING, tag.name)
+            && !one_of(&NOT_FOLLOWED, tag.name)
+            && !one_of(&NEVER_RENDERED, tag.name)
+    }
+
+    /// Whether a start tag in a part that is followed opens an element
+    /// right where it stands, and ends no other.
+    fn follows(&self, name: &str) -> bool {
+        let Some(parent) = self.parts.last() else {
+            return true;
+        };
+        let ends_an_open_one = (parent.within & P != 0 && one_of(&ENDS_P, name))
+            || ENDS_ITSELF
+                .iter()
+                .any(|(n, bit)| parent.within & bit != 0 && name.eq_ignore_ascii_case(n))
+            || (one_of(&HEADINGS, parent.name) && one_of(&HEADINGS, name));
+        if ends_an_open_one || one_of(&NOT_FOLLOWED, name) || self.parts.len() >= MAX_FOLLOWED {
+            return false;
+        }
+        match BELONGS_IN
+            .iter()
+            .find(|(n, _)| name.eq_ignore_ascii_case(n))
+        {
+            Some((_, parents)) => one_of(parents, parent.name),
+            None => one_of(&VOID, name) || !one_of(&TABLE_PARTS, parent.name),
+        }
+    }
+
+    /// Opens an element in a part that is followed, or the first one of it.
+    fn start_part(&mut self, tag: &Tag<'a>) {
+        let look = &tag.look;
+        // What the first one is within lies outside the part; ending that
+        // ends the part as well.
+        let (gone, zero, invisible, within) = match self.parts.last() {
+            None => (false, false, false, 0),
+            Some(p) => {
+                let own = ENDS_ITSELF
+                    .iter()
+                    .find(|(n, _)| tag.name.eq_ignore_ascii_case(n))
+                    .map_or(0, |(_, bit)| *bit);
+                (p.gone, p.zero, p.invisible, p.within | own)
+            }
+        };
+        // A formatting element keeps its zero for the blocks inside, too
+        // (see `FORMATTING`).
+        let gone = gone || look.gone || (look.hides() && one_of(&FORMATTING, tag.name));
+        self.parts.push(Followed {
+            name: tag.name,
+            gone,
+            zero: look.zero.unwrap_or(zero),
+            invisible: look.invisible.unwrap_or(invisible),
+            within,
+        });
+    }
+
+    /// An end tag in a part that is followed. False when it is not that of
+    /// the innermost element.
+    fn end_part(&mut self, name: &str) -> bool {
+        let ends = self
+            .parts
+            .last()
+            .is_some_and(|p| name.eq_ignore_ascii_case(p.name));
+        if ends {
+            self.parts.pop();
+        }
+        ends
+    }
+
+    /// Leaves out what is left of a part that was followed, up to the end
+    /// tag of its first element, as if that had been left out all along.
+    fn stop_following(&mut self) {
+        let mut parts = std::mem::take(&mut self.parts).into_iter();
+        if let Some(first) = parts.next() {
+            self.skipping = Some((first.name, 1));
+            for part in parts {
+                self.start_in_skipped(part.name);
+            }
+        }
     }
 
     /// A start tag inside the element that is left out.
@@ -726,10 +982,13 @@ fn css_number(value: &str) -> Option<(f64, &str)> {
         .then_some((number, unit))
 }
 
-const LENGTH_UNITS: [&str; 17] = [
-    "px", "pt", "pc", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "cm", "mm", "in", "q",
-    "%", "lh",
+/// Length units of a fixed size.
+const FIXED_UNITS: [&str; 12] = [
+    "px", "pt", "pc", "rem", "vw", "vh", "vmin", "vmax", "cm", "mm", "in", "q",
 ];
+
+/// Units relative to the font size around: a multiple of zero is zero.
+const RELATIVE_UNITS: [&str; 5] = ["em", "ex", "ch", "%", "lh"];
 
 const DISPLAY_VALUES: [&str; 26] = [
     "block",
@@ -762,7 +1021,8 @@ const DISPLAY_VALUES: [&str; 26] = [
 
 const GLOBAL_VALUES: [&str; 4] = ["initial", "inherit", "unset", "revert"];
 
-const FONT_SIZES: [&str; 11] = [
+/// Font sizes that do not depend on the one around.
+const FIXED_FONT_SIZES: [&str; 9] = [
     "xx-small",
     "x-small",
     "small",
@@ -771,76 +1031,159 @@ const FONT_SIZES: [&str; 11] = [
     "x-large",
     "xx-large",
     "xxx-large",
-    "smaller",
-    "larger",
-    "math",
+    "initial",
 ];
+
+const RELATIVE_FONT_SIZES: [&str; 6] = ["smaller", "larger", "math", "inherit", "unset", "revert"];
 
 const MAX_HEIGHTS: [&str; 4] = ["none", "max-content", "min-content", "fit-content"];
 
-/// What a declaration does to the visibility of its element: `Some(true)`
-/// hides it, `Some(false)` is a value known to show it, None is a property
-/// that does not matter here or a value not recognised (a browser drops an
-/// invalid declaration, and what cannot be judged changes nothing).
-fn hides(property: &str, value: &str) -> Option<bool> {
-    let length = |value: &str, keywords: &[&str]| match css_number(value) {
-        Some((n, unit)) => {
-            if n == 0.0 {
-                Some(true)
-            } else if n > 0.0 && LENGTH_UNITS.contains(&unit) {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        None => (keywords.contains(&value) || GLOBAL_VALUES.contains(&value)).then_some(false),
-    };
+/// What a declaration says of whether its element is seen.
+#[derive(Clone, Copy, PartialEq)]
+enum Says {
+    Hides,
+    /// Shows it also where the element around it is hidden the same way.
+    Shows,
+    /// Neither: it leaves the element as it would be without.
+    Nothing,
+}
+
+/// What a declaration says, or None for a value not recognised (a browser
+/// drops an invalid declaration, and what cannot be judged changes nothing)
+/// and for a property that does not matter here.
+fn says(property: &str, value: &str) -> Option<Says> {
+    use Says::{Hides, Nothing, Shows};
+    let global = || GLOBAL_VALUES.contains(&value).then_some(Nothing);
     match property {
-        "display" if value == "none" => Some(true),
-        "display" => DISPLAY_VALUES.contains(&value).then_some(false),
-        "visibility" if value == "hidden" || value == "collapse" => Some(true),
-        "visibility" => (value == "visible").then_some(false),
-        "font-size" => length(value, &FONT_SIZES),
-        "max-height" => length(value, &MAX_HEIGHTS),
-        "opacity" => match css_number(value) {
-            Some((n, "" | "%")) => Some(n <= 0.0),
+        "display" if value == "none" => Some(Hides),
+        "display" => DISPLAY_VALUES.contains(&value).then_some(Nothing),
+        "visibility" => match value {
+            "hidden" | "collapse" => Some(Hides),
+            "visible" => Some(Shows),
+            _ => None,
+        },
+        // Only a size of zero is read from the shorthand: the first number
+        // that is no weight.
+        "font" => value
+            .split([' ', '/'])
+            .filter_map(css_number)
+            .find(|(n, unit)| *n == 0.0 || !unit.is_empty())
+            .filter(|(n, _)| *n == 0.0)
+            .map(|_| Hides),
+        "font-size" => match css_number(value) {
+            Some((0.0, _)) => Some(Hides),
+            Some((n, unit)) if n > 0.0 && FIXED_UNITS.contains(&unit) => Some(Shows),
+            Some((n, unit)) if n > 0.0 && RELATIVE_UNITS.contains(&unit) => Some(Nothing),
             Some(_) => None,
-            None => GLOBAL_VALUES.contains(&value).then_some(false),
+            None if FIXED_FONT_SIZES.contains(&value) => Some(Shows),
+            None => RELATIVE_FONT_SIZES.contains(&value).then_some(Nothing),
+        },
+        "max-height" => match css_number(value) {
+            Some((0.0, _)) => Some(Hides),
+            Some((n, unit)) if n > 0.0 => {
+                (FIXED_UNITS.contains(&unit) || RELATIVE_UNITS.contains(&unit)).then_some(Nothing)
+            }
+            Some(_) => None,
+            None if MAX_HEIGHTS.contains(&value) => Some(Nothing),
+            None => global(),
+        },
+        "opacity" => match css_number(value) {
+            Some((n, "" | "%")) => Some(if n <= 0.0 { Hides } else { Nothing }),
+            Some(_) => None,
+            None => global(),
         },
         _ => None,
     }
 }
 
-/// Whether an inline style makes its element invisible: `display:none`,
-/// `visibility:hidden` (or `collapse`), a `font-size` or `max-height` of
-/// zero, or an `opacity` of zero or less. Character references, CSS escapes
-/// and comments are read through; of several declarations of a property the
-/// last valid one counts, unless an earlier one is `!important`.
+/// What the attributes of an element say of whether it is seen: the `hidden`
+/// attribute, and in an inline style `display:none`, an `opacity` of zero or
+/// less, a `max-height` of zero, `visibility:hidden` (or `collapse`), and a
+/// `font-size` of zero, also in `font`. Character references, CSS escapes and comments are
+/// read through; of several declarations of a property the last valid one
+/// counts, unless an earlier one is `!important`.
 ///
-/// What is not recognised leaves the element visible. A value longer than
-/// `STYLE_BYTES` is not read and counts as hiding: reading only its start
-/// would let padding carry `display:none` past the check.
-fn style_hides(style: &str) -> bool {
-    if style.len() > STYLE_BYTES {
-        return true;
-    }
-    // Per property: (hides, important).
-    let mut state: Vec<(String, bool, bool)> = Vec::new();
-    for (property, value) in declarations(&decode_references(style)) {
-        let (value, important) = match value.rsplit_once('!') {
-            Some((v, flag)) if flag.trim() == "important" => (v.trim(), true),
-            _ => (value.as_str(), false),
+/// A `max-height` of zero hides only where something clips what overflows,
+/// but that may be any element around it, so it always counts.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    /// Left out with everything inside, whatever that says.
+    gone: bool,
+    /// The font size: zero, or above zero whatever it is around. None where
+    /// it is not set, or relative to the one around.
+    zero: Option<bool>,
+    /// `visibility`, in the same way.
+    invisible: Option<bool>,
+}
+
+impl Look {
+    /// What is not recognised leaves the element visible. A value longer
+    /// than `STYLE_BYTES` is not read and counts as hiding: reading only its
+    /// start would let padding carry `display:none` past the check.
+    fn of(style: &str) -> Look {
+        if style.len() > STYLE_BYTES {
+            return Look {
+                gone: true,
+                ..Look::default()
+            };
+        }
+        // Per property: (what it says, important).
+        let mut state: Vec<(String, Says, bool)> = Vec::new();
+        // A declaration that may set the size or the visibility after all,
+        // in a way not read here: then nothing is taken as shown by them.
+        let mut doubt = false;
+        let mut collapsed = false;
+        for (property, value) in declarations(&decode_references(style)) {
+            let (value, important) = match value.rsplit_once('!') {
+                Some((v, flag)) if flag.trim() == "important" => (v.trim(), true),
+                _ => (value.as_str(), false),
+            };
+            collapsed |= property == "visibility" && value == "collapse";
+            let Some(says) = says(&property, value) else {
+                doubt |= matches!(
+                    property.as_str(),
+                    "font-size" | "visibility" | "font" | "all"
+                );
+                continue;
+            };
+            let property = match property.as_str() {
+                "font" => "font-size".to_string(),
+                _ => property,
+            };
+            match state.iter_mut().find(|(p, _, _)| *p == property) {
+                Some((_, _, true)) if !important => {}
+                Some(entry) => (entry.1, entry.2) = (says, important),
+                None => state.push((property, says, important)),
+            }
+        }
+        let of = |property: &str| {
+            state
+                .iter()
+                .find(|(p, _, _)| p == property)
+                .map_or(Says::Nothing, |(_, says, _)| *says)
         };
-        let Some(hiding) = hides(&property, value) else {
-            continue;
+        let hides = |property| of(property) == Says::Hides;
+        let inherited = |property| match of(property) {
+            Says::Hides => Some(true),
+            Says::Shows if !doubt => Some(false),
+            _ => None,
         };
-        match state.iter_mut().find(|(p, _, _)| *p == property) {
-            Some((_, _, true)) if !important => {}
-            Some(entry) => (entry.1, entry.2) = (hiding, important),
-            None => state.push((property, hiding, important)),
+        let invisible = inherited("visibility");
+        Look {
+            // A collapsed row is not rendered, with all its cells.
+            gone: hides("display")
+                || hides("opacity")
+                || hides("max-height")
+                || (collapsed && invisible == Some(true)),
+            zero: inherited("font-size"),
+            invisible,
         }
     }
-    state.iter().any(|(_, hiding, _)| *hiding)
+
+    /// Whether text directly in the element is hidden by it.
+    fn hides(&self) -> bool {
+        self.gone || self.zero == Some(true) || self.invisible == Some(true)
+    }
 }
 
 /// Text parts looked at per message; a message with more is cut there.
@@ -1206,6 +1549,14 @@ mod tests {
                 "<p>ok</p><div style=\"font-size:calc(0px)\">SECRET</div>",
             ),
             (
+                "font shorthand",
+                "<p>ok</p><div style=\"font: italic 700 0/0 a\">SECRET</div>",
+            ),
+            (
+                "font shorthand after a size",
+                "<p>ok</p><div style=\"font-size:12px;font:0/0 a\">SECRET</div>",
+            ),
+            (
                 "font-size 0em",
                 "<p>ok</p><div style=\"font-size: 0em\">SECRET</div>",
             ),
@@ -1384,6 +1735,228 @@ mod tests {
         }
     }
 
+    /// A zero font size and `visibility:hidden` are inherited, so an element
+    /// inside can undo them. Mail made with MJML and the like is built so.
+    #[test]
+    fn text_with_a_size_of_its_own_is_read_inside_a_zero_size() {
+        for (case, page, expected) in [
+            (
+                "div",
+                "<td style=\"font-size:0px;padding:10px\"><div style=\"font-size:13px\">shown</div></td>",
+                "shown",
+            ),
+            (
+                "only the text with a size",
+                "<div style=\"font-size:0\">x<span style=\"font-size:1rem\">shown</span>x</div>after",
+                "shownafter",
+            ),
+            (
+                "keyword",
+                "<div style=\"font-size:0\"><p style=\"font-size:medium\">shown</p></div>",
+                "shown",
+            ),
+            (
+                "deeper",
+                "<div style=\"font-size:0\"><div style=\"font-size:14px\"><p>one <b>two</b></p></div></div>",
+                "one two",
+            ),
+            (
+                "table",
+                "<table style=\"font-size:0\"><tr><td style=\"font-size:14px\">a</td><td>x</td>\
+                    <td style=\"font-size:14px\">b</td></tr></table>",
+                "ab",
+            ),
+            (
+                "table in a cell",
+                "<table><tr><td style=\"font-size:0\"><table style=\"font-size:13px\"><tbody><tr><td>a</td>\
+                    </tr></tbody></table></td></tr></table>",
+                "a",
+            ),
+            (
+                "list",
+                "<div style=\"font-size:0\"><ul style=\"font-size:14px\"><li>a</li><li>b</li></ul></div>",
+                "ab",
+            ),
+            (
+                "links in a row",
+                "<div style=\"font-size:0\"><a style=\"font-size:13px\">a</a><a style=\"font-size:13px\">b</a></div>",
+                "ab",
+            ),
+            (
+                "zero, shown, zero, shown",
+                "<div style=\"font-size:0\"><div style=\"font-size:14px\">a<div style=\"font-size:0\">x\
+                    <i style=\"font-size:9pt\">b</i>x</div>c</div>x</div>d",
+                "abcd",
+            ),
+            (
+                "visibility",
+                "<div style=\"visibility:hidden\">x<span style=\"visibility:visible\">shown</span></div>",
+                "shown",
+            ),
+            (
+                "both",
+                "<div style=\"visibility:hidden\"><div style=\"font-size:0\">\
+                    <span style=\"visibility:visible;font-size:12px\">shown</span></div></div>",
+                "shown",
+            ),
+            (
+                "conditional comments",
+                "<td style=\"font-size:0\"><!--[if mso]><table><tr><td><![endif]-->\
+                    <div style=\"font-size:13px\">shown</div><!--[if mso]></td></tr></table><![endif]--></td>",
+                "shown",
+            ),
+            (
+                "line breaks",
+                "<div style=\"font-size:0\"><br><p style=\"font-size:13px\">a<br>b</p>\
+                    <p style=\"font-size:13px\">c</p></div>",
+                "a\nb\nc",
+            ),
+        ] {
+            assert_eq!(text_of(page), expected, "{case}");
+        }
+    }
+
+    /// The same, but where the text has no size above zero of its own after
+    /// all, or where a browser reads the tags in another way than they
+    /// look. In doubt everything up to the end tag stays hidden.
+    #[test]
+    fn a_zero_size_is_undone_only_where_a_browser_does() {
+        let zero = |inside: &str| format!("<p>ok</p><div style=\"font-size:0\">{inside}</div>");
+        for (case, inside) in [
+            ("no size of its own", "<p>SECRET</p>"),
+            ("em", "<p style=\"font-size:2em\">SECRET</p>"),
+            ("percent", "<p style=\"font-size:150%\">SECRET</p>"),
+            ("larger", "<p style=\"font-size:larger\">SECRET</p>"),
+            ("inherit", "<p style=\"font-size:inherit\">SECRET</p>"),
+            ("zero again", "<p style=\"font-size:0\">SECRET</p>"),
+            (
+                "not displayed",
+                "<p style=\"font-size:12px;display:none\">SECRET</p>",
+            ),
+            (
+                "inside what is not displayed",
+                "<div hidden><p style=\"font-size:12px\">SECRET</p></div>",
+            ),
+            (
+                "a later value no browser can compute",
+                "<p style=\"font-size:12px;font-size:var(--none)\">SECRET</p>",
+            ),
+            (
+                "the shorthand",
+                "<p style=\"font-size:12px;font:0/0 a\">SECRET</p>",
+            ),
+            (
+                "the shorthand inside",
+                "<p style=\"font-size:12px\">x<i style=\"font:0/0 a\">SECRET</i></p>",
+            ),
+            ("all", "<p style=\"font-size:12px;all:unset\">SECRET</p>"),
+            // The end of the text's element is not where it looks.
+            ("after the end", "<p style=\"font-size:12px\">x</p>SECRET"),
+            (
+                "a block ends a paragraph",
+                "<p style=\"font-size:12px\">x<div>SECRET</div>",
+            ),
+            (
+                "and what is open in it",
+                "<p><span style=\"font-size:12px\">x<div>SECRET</div></span></p>",
+            ),
+            (
+                "a rule ends a paragraph",
+                "<p style=\"font-size:12px\">x<hr>SECRET</p>",
+            ),
+            (
+                "xmp ends a paragraph",
+                "<p style=\"font-size:12px\">x<xmp></xmp>SECRET</p>",
+            ),
+            (
+                "list items",
+                "<ul><li style=\"font-size:12px\">x<li>SECRET</ul>",
+            ),
+            ("headings", "<h1 style=\"font-size:12px\">x<h2>SECRET</h2>"),
+            ("links", "<a style=\"font-size:12px\">x<a>SECRET</a></a>"),
+            (
+                "cells",
+                "<table><tr><td style=\"font-size:12px\">x<td>SECRET</td></tr></table>",
+            ),
+            (
+                "an outer end tag",
+                "<div><span style=\"font-size:12px\">x</div>SECRET</span>",
+            ),
+            // The element with the size is not there at all.
+            (
+                "a cell outside a table",
+                "<td style=\"font-size:12px\">SECRET</td>",
+            ),
+            (
+                "a second body",
+                "<body style=\"font-size:12px\">SECRET</body>",
+            ),
+            ("image", "<image style=\"font-size:12px\">SECRET</image>"),
+            (
+                "a form in a form",
+                "<form><form style=\"font-size:12px\">SECRET</form></form>",
+            ),
+            (
+                "bgsound",
+                "<bgsound style=\"font-size:12px\">SECRET</bgsound>",
+            ),
+            // Text a browser moves out of a table.
+            (
+                "text in a table, not in a cell",
+                "<table style=\"font-size:12px\">SECRET<tr><td></td></tr></table>",
+            ),
+            (
+                "an element there",
+                "<table style=\"font-size:12px\"><b>SECRET</b></table>",
+            ),
+            (
+                "text in a row",
+                "<table><tr style=\"font-size:12px\">SECRET<td></td></tr></table>",
+            ),
+            // Out of order once, and the rest is not trusted.
+            (
+                "after a wrong end tag",
+                "</b><p style=\"font-size:12px\">SECRET</p>",
+            ),
+        ] {
+            let page = zero(inside);
+            let t = text_of(&page);
+            assert!(!t.contains("SECRET"), "{case}: {t:?}");
+            assert!(t.contains("ok"), "{case}: {t:?}");
+        }
+        for (case, page) in [
+            // A browser moves the zero size of a formatting element into
+            // the block it is closed in.
+            (
+                "a formatting element",
+                "<p>ok</p><a style=\"font-size:0\"><div style=\"font-size:12px\">SECRET</a></div>",
+            ),
+            (
+                "a formatting element inside",
+                "<p>ok</p><div style=\"font-size:0\"><b style=\"font-size:0\">\
+                    <div style=\"font-size:12px\">SECRET</b></div></div>",
+            ),
+            (
+                "visible, but of no size",
+                "<p>ok</p><div style=\"visibility:hidden;font-size:0\">\
+                    <p style=\"visibility:visible\">SECRET</p></div>",
+            ),
+            (
+                "a collapsed row",
+                "<p>ok</p><table><tr style=\"visibility:collapse\">\
+                    <td style=\"visibility:visible\">SECRET</td></tr></table>",
+            ),
+            (
+                "opacity",
+                "<p>ok</p><div style=\"opacity:0\"><p style=\"opacity:1\">SECRET</p></div>",
+            ),
+        ] {
+            let t = text_of(page);
+            assert!(!t.contains("SECRET"), "{case}: {t:?}");
+            assert!(t.contains("ok"), "{case}: {t:?}");
+        }
+    }
+
     /// A hidden `body` or `html` hides the document, wherever the tag stands:
     /// a browser adds the attributes of a late `<body>` to the real one.
     #[test]
@@ -1419,6 +1992,16 @@ mod tests {
             (
                 "overridden size",
                 "<div style=\"font-size:0;font-size:12px\">shown</div>",
+                "shown",
+            ),
+            (
+                "font shorthand",
+                "<div style=\"font:bold 12px / 0 a\">shown</div>",
+                "shown",
+            ),
+            (
+                "size after a font shorthand",
+                "<div style=\"font:0/0 a;font-size:12px\">shown</div>",
                 "shown",
             ),
             (
@@ -1709,9 +2292,14 @@ mod tests {
             "<p style=\"a:'\n;b:'\n;\">",
             "<p style=\"a:url(x(;b:url(\">",
             "<p style=\"url(url(url(\">",
+            "<div style=font-size:0>",
+            "<div style=font-size:0></div>",
+            "<div style=font-size:0><b style=font-size:9px>x</b></div>",
+            "<b style=font-size:9px>x</b>",
         ] {
-            // On its own, and inside an element that is being skipped.
-            for prefix in ["", "<div hidden>"] {
+            // On its own, inside an element that is being skipped, and
+            // inside one whose text may show again.
+            for prefix in ["", "<div hidden>", "<div style=font-size:0>"] {
                 let page = format!("{prefix}{}", unit.repeat(megabyte / unit.len()));
                 let started = std::time::Instant::now();
                 let b = body(&[html(&page)], 1000);

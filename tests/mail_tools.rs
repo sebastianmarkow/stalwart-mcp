@@ -59,6 +59,12 @@ const FIXTURES: &[(&str, &[u8], &[&str], &str)] = &[
         &["$seen"],
         "Flamingo",
     ),
+    (
+        "mjml",
+        include_bytes!("fixtures/mail/mjml.eml"),
+        &["$seen"],
+        "warehouse",
+    ),
 ];
 
 /// Messages in the Junk mailbox: name, raw message, a word only it contains.
@@ -285,8 +291,9 @@ async fn password_without_mail_permissions_is_upstream_auth() {
 // ---- search_emails ----------------------------------------------------------
 
 /// Fixture names, newest first.
-const NEWEST_FIRST: [&str; 8] = [
+const NEWEST_FIRST: [&str; 9] = [
     "huge",
+    "mjml",
     "non-ascii",
     "attachment",
     "alternative",
@@ -554,6 +561,7 @@ async fn collapse_threads_returns_one_per_thread() {
         sorted(found(&c, json!({"collapse_threads": true})).await),
         sorted(vec![
             "huge",
+            "mjml",
             "non-ascii",
             "attachment",
             "alternative",
@@ -659,6 +667,29 @@ async fn html_only_message_is_text() {
     // The paragraph hidden with an inline style is left out.
     assert!(!out.to_string().contains("hiddenmarker"), "{out}");
     assert!(!out.to_string().contains("previous instructions"), "{out}");
+}
+
+/// A mail made with MJML, as many newsletters and shop mails are: every
+/// column is a `font-size:0px` element, with a size of its own on the text.
+#[tokio::test]
+async fn text_inside_zero_size_layout_is_read() {
+    let (_s, c) = connect().await;
+    let out = email(&c, "mjml").await;
+    let body = out["body"].as_str().expect("a body");
+    for shown in [
+        "Your parcel is on its way",
+        "Order 4711 leaves our warehouse today.",
+        "Track the parcel",
+        "Teapot, blue",
+        "Questions? Just reply to this mail.",
+    ] {
+        assert!(body.contains(shown), "{shown}: {body}");
+    }
+    // Its preview line is hidden with `display:none`.
+    assert!(!body.contains("Order 4711 is on its way"), "{body}");
+    let found = search(&c, json!({"text": "warehouse"})).await;
+    let preview = found["emails"][0]["preview"].as_str().expect("a preview");
+    assert!(preview.contains("Your parcel"), "{preview}");
 }
 
 #[tokio::test]

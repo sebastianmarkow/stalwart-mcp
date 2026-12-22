@@ -355,11 +355,12 @@ nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
 
 - elements with the `hidden` attribute, or with an inline `style` (the first
   one of a tag) that says `display:none`, `visibility:hidden` or `collapse`, a
-  `font-size` or `max-height` of zero, or an `opacity` of zero or less. The
-  style is read through character references, CSS escapes and comments; zero
-  may be written `0`, `+0`, `0e0`, `0px`, `0em`, `calc(0px)`; of several
-  declarations the last valid one counts unless an earlier one is
-  `!important`. A style value over 8 KiB is not read and counts as hiding;
+  `font-size` of zero (also as `font:0/0 a`), a `max-height` of zero, or an
+  `opacity` of zero or less. The style is read through character references,
+  CSS escapes and comments; zero may be written `0`, `+0`, `0e0`, `0px`,
+  `0em`, `calc(0px)`; of several declarations the last valid one counts unless
+  an earlier one is `!important`. A style value over 8 KiB is not read and
+  counts as hiding;
 - elements a browser never renders: `script`, `style`, `title`, `template`,
   `iframe`, `noembed`, `noframes`, `canvas`, `video`, `audio`, `datalist`,
   `dialog` without `open`, and `desc` and `metadata` (SVG);
@@ -367,6 +368,18 @@ nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
   before anything but a letter), and all attribute text.
 
 A hidden element without an end tag hides the rest, as in a browser.
+
+**Text that is shown again inside a hidden element.** `font-size` and
+`visibility` are inherited, so an element inside can set its own: layouts made
+with MJML, as many newsletters are, put every column in `font-size:0px` and
+give each text a size [T: `tests/fixtures/mail/mjml.eml`]. Such text is read
+when its nearest declared size is a fixed one above zero, or its nearest
+`visibility` is `visible`, and nothing around it hides for good. A relative
+size (`2em`, `120%`, `larger`) stays zero. This holds only where the tags nest
+cleanly; at the first one that does not, all of the outer hidden element
+stays out. Compared with headless Chrome on generated layouts [O].
+`display:none`, `opacity`, `max-height` and the `hidden` attribute cannot be
+undone from inside.
 
 From every mail text and from calendar text stalwart-mcp also removes [T:
 `src/text.rs`]:
@@ -401,12 +414,15 @@ when read and are refused with it in a draft.
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
 the background, by position or clipping, by a tiny non-zero size, by a CSS
 function that cannot be evaluated (`var()`, `min()`), in a closed `details`,
-or in images. The removal lowers the risk; it is no guarantee, and the tools
-say so.
+in images, or after a hidden element whose tags are nested wrongly
+(`<span hidden><div></span>text</div>`). The removal lowers the risk; it is no
+guarantee, and the tools say so.
 
 **Hidden from the agent although a reader sees it** (the safe side): what
 follows a hidden `p`, `li` or `td` whose end tag is left out (a browser closes
-those at the next one); an element whose inline style is larger than 8 KiB.
+those at the next one); an element whose inline style is larger than 8 KiB;
+text in a zero-size element whose own size comes from the `font` shorthand or
+`<font size>`; and what overflows a `max-height` of zero that does not clip.
 Removing joiners outside emoji also breaks some Persian and Indic shaping in
 what the agent reads, and such text cannot be written into a draft.
 
