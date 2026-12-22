@@ -75,9 +75,10 @@ struct UpdateTaskArgs {
     /// The etag from the read the change is based on.
     etag: String,
     summary: Option<String>,
-    /// Due date (YYYY-MM-DD) or date-time; "" removes it.
+    /// YYYY-MM-DD, a date-time in the server's time zone, or RFC 3339; ""
+    /// removes it.
     due: Option<String>,
-    /// Start date or date-time; "" removes it.
+    /// Same forms as due; "" removes it.
     start: Option<String>,
     /// 1 (highest) to 9 (lowest); 0 removes it.
     priority: Option<u8>,
@@ -126,9 +127,9 @@ struct CreateTaskArgs {
     /// configured default, or the only collection that holds tasks.
     collection_id: Option<String>,
     summary: String,
-    /// Due date (YYYY-MM-DD) or date-time.
+    /// YYYY-MM-DD, a date-time in the server's time zone, or RFC 3339.
     due: Option<String>,
-    /// Start date or date-time.
+    /// Same forms as due.
     start: Option<String>,
     /// 1 (highest) to 9 (lowest).
     priority: Option<u8>,

@@ -57,6 +57,10 @@ none.
 Monday to the next Monday is "due this week". A task due on a date is due
 until that day ends.
 
+A due or start time given without an offset is read in `default_timezone`,
+also for a task that is stored in another zone; the task keeps the zone it is
+stored in.
+
 ## Changes
 
 Creating or changing an event or task returns its `id`, the new `etag` and its

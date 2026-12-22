@@ -852,6 +852,40 @@ async fn update_invitation_refused() {
 }
 
 #[tokio::test]
+async fn a_task_time_means_the_same_when_created_and_changed() {
+    let s = stalwart().await;
+    let (_srv, c) = connect().await;
+    // As an app that stores its times in UTC leaves it.
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VTODO\r\n\
+         UID:utc-task\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Utc\r\n\
+         DUE:20270701T100000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let path = format!("{}chores/utc-task.ics", s.calendar_home());
+    let kind = [("Content-Type", "text/calendar")];
+    let (status, body, _) = s.raw(Creds::Account, "PUT", &path, Some(ics), &kind).await;
+    assert_eq!(status, 201, "{body}");
+    let id = "chores/utc-task";
+    let etag = etag_of(&c, id).await;
+    let due = "2027-07-02T10:00";
+    let changed = ok(
+        &c,
+        "update_task",
+        json!({"id": id, "etag": etag, "due": due}),
+    )
+    .await;
+    let created = ok(&c, "create_task", {
+        let chores = collection_id(&c, "Chores").await;
+        json!({"collection_id": chores, "summary": "New", "due": due})
+    })
+    .await;
+    let instant = |v: &Value| chrono::DateTime::parse_from_rfc3339(v["due"].as_str().unwrap());
+    assert_eq!(
+        instant(&changed).unwrap(),
+        instant(&created).unwrap(),
+        "{changed} {created}"
+    );
+}
+
+#[tokio::test]
 async fn update_series_time_is_guarded() {
     let s = stalwart().await;
     let (_srv, c) = connect().await;

@@ -42,6 +42,12 @@ enum When {
 /// `YYYY-MM-DD`, a local date-time read in `tz`, or RFC 3339 with an offset
 /// converted into `tz`.
 fn parse_when(s: &str, tz: chrono_tz::Tz) -> Result<When, ToolError> {
+    parse_when_into(s, tz, tz)
+}
+
+/// As `parse_when`, with a local date-time read in `read_in` and converted
+/// into `tz`.
+fn parse_when_into(s: &str, read_in: chrono_tz::Tz, tz: chrono_tz::Tz) -> Result<When, ToolError> {
     use chrono::Datelike;
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         if !(1..=9999).contains(&d.year()) {
@@ -49,7 +55,7 @@ fn parse_when(s: &str, tz: chrono_tz::Tz) -> Result<When, ToolError> {
         }
         return Ok(When::Date(d));
     }
-    let instant = crate::time::parse_bound(s, tz)?;
+    let instant = crate::time::parse_bound(s, read_in)?;
     Ok(When::Local(instant.with_timezone(&tz).naive_local()))
 }
 
@@ -964,15 +970,16 @@ pub fn patch_task(
         ));
     }
     let comp = &cal.components[m];
-    // New times are written in the task's own zone, if it has one.
+    // New times are written in the task's own zone, if it has one, but read
+    // in the server's: results never name a task's zone.
     let tz = stored_zone(&cal, comp, ICalendarProperty::Due)
         .or_else(|| stored_zone(&cal, comp, ICalendarProperty::Dtstart))
         .unwrap_or(default_tz);
     let significant = patch.due.is_some() || patch.start.is_some() || patch.status.is_some();
     let (due, no_due) = given(&patch.due);
     let (start, no_start) = given(&patch.start);
-    let due = due.map(|d| parse_when(d, tz)).transpose()?;
-    let start = start.map(|d| parse_when(d, tz)).transpose()?;
+    let when = |s| parse_when_into(s, default_tz, tz);
+    let (due, start) = (due.map(when).transpose()?, start.map(when).transpose()?);
     let priority = patch.priority.map(checked_priority).transpose()?;
     let was_completed = ical::status(comp) == Some("completed");
     let sequence =
@@ -1767,6 +1774,57 @@ mod tests {
             patch_event(THUNDERBIRD, &backwards, false, BERLIN, now()),
             Err(ToolError::InvalidArgument(_))
         ));
+    }
+
+    /// The only zone a task's reader is told is the server's, so a time
+    /// without one is read there, whatever zone the task is stored in. The
+    /// task keeps the zone it is stored in.
+    #[test]
+    fn a_task_time_without_a_zone_is_in_the_servers_zone() {
+        let due = |stored: &str, new: &str| {
+            let task = TASK.replace("SUMMARY:", &format!("{stored}\r\nSUMMARY:"));
+            assert!(has(&task, stored), "{task}");
+            let p = TaskInput {
+                due: Some(new.into()),
+                ..Default::default()
+            };
+            patch_task(&task, &p, BERLIN, now()).unwrap()
+        };
+        for (stored, new, line) in [
+            (
+                "DUE:20270701T100000Z",
+                "2027-07-02T10:00",
+                "DUE:20270702T080000Z",
+            ),
+            (
+                "DTSTART:20270701T100000Z",
+                "2027-07-02T10:00",
+                "DUE:20270702T080000Z",
+            ),
+            (
+                "DUE;TZID=America/New_York:20270701T100000",
+                "2027-07-02T10:00",
+                "DUE;TZID=America/New_York:20270702T040000",
+            ),
+            (
+                "DUE;TZID=America/New_York:20270701T100000",
+                "2027-07-02T10:00:00-04:00",
+                "DUE;TZID=America/New_York:20270702T100000",
+            ),
+            (
+                "DUE:20270701T100000Z",
+                "2027-07-02",
+                "DUE;VALUE=DATE:20270702",
+            ),
+            (
+                "DUE;VALUE=DATE:20270701",
+                "2027-07-02T10:00",
+                "DUE;TZID=Europe/Berlin:20270702T100000",
+            ),
+        ] {
+            let out = due(stored, new);
+            assert!(has(&out, line), "{stored} to {new}: {out}");
+        }
     }
 
     /// Without a zone of their own, new times are read in the event's
