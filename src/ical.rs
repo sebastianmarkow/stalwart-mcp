@@ -1,13 +1,18 @@
 //! iCalendar → compact JSON for tools: occurrences of events in a range, time
 //! formatting, text properties.
 
+use calcard::common::PartialDateTime;
 use calcard::common::timezone::Tz;
-use calcard::icalendar::dates::TimeOrDelta;
+use calcard::datecalc::error::{RRuleError, ValidationError};
+use calcard::icalendar::dates::{CalendarErrorType, TimeOrDelta};
+use calcard::icalendar::timezone::TzResolver;
 use calcard::icalendar::{
-    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarParameterName,
-    ICalendarParameterValue, ICalendarProperty, ICalendarStatus, ICalendarValue,
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarParameter,
+    ICalendarParameterName, ICalendarParameterValue, ICalendarProperty, ICalendarStatus,
+    ICalendarValue,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, SecondsFormat, Timelike, Utc};
+use std::borrow::Cow;
 
 /// Upper bound of occurrences generated per calendar object. A rule is
 /// expanded from its first occurrence, so an open-ended series far in the
@@ -74,7 +79,7 @@ pub fn anchor(comp: &ICalendarComponent, prop: ICalendarProperty) -> Option<Anch
 impl Anchor {
     /// How a date-time value is anchored, given the `TZID` it is written
     /// with, if any.
-    pub fn of(tzid: Option<&str>, value: &calcard::common::PartialDateTime) -> Anchor {
+    pub fn of(tzid: Option<&str>, value: &PartialDateTime) -> Anchor {
         match tzid {
             _ if value.hour.is_none() => Anchor::AllDay,
             Some("UTC") => Anchor::Utc,
@@ -86,7 +91,7 @@ impl Anchor {
 }
 
 /// Marks a `TZID` that the calendar's resolver cannot map to a zone.
-fn classify(anchor: Anchor, resolver: &calcard::icalendar::timezone::TzResolver<&str>) -> Anchor {
+fn classify(anchor: Anchor, resolver: &TzResolver<&str>) -> Anchor {
     match anchor {
         Anchor::Zoned(t) if resolver.resolve(&t).is_none() => Anchor::Unresolved(t),
         other => other,
@@ -114,6 +119,80 @@ pub fn time_zone_name(anchor: &Anchor) -> Option<String> {
     }
 }
 
+/// The latest local time in `zone` at which a series with this `UNTIL` has an
+/// occurrence. A date stands for its whole day.
+pub fn until_local(until: &PartialDateTime, zone: Tz) -> Option<NaiveDateTime> {
+    let t = until.to_date_time()?;
+    if until.hour.is_none() {
+        return t.date_time.date().and_hms_opt(23, 59, 59);
+    }
+    match t.offset {
+        Some(_) => Some(
+            t.to_date_time_with_tz(zone)?
+                .with_timezone(&zone)
+                .naive_local(),
+        ),
+        None => Some(t.date_time),
+    }
+}
+
+/// A date-time without a zone.
+pub fn local_time(t: NaiveDateTime) -> PartialDateTime {
+    PartialDateTime {
+        year: Some(t.year() as u16),
+        month: Some(t.month() as u8),
+        day: Some(t.day() as u8),
+        hour: Some(t.hour() as u8),
+        minute: Some(t.minute() as u8),
+        second: Some(t.second() as u8),
+        ..Default::default()
+    }
+}
+
+/// `ical` the way calcard has to be given it. calcard expands a rule in
+/// local time, but drops the `Z` of a date-time instead of converting it.
+/// So an `UNTIL` in UTC is written here in the local time of its event, and
+/// a start in UTC names UTC as its zone (else its occurrences would be read
+/// in the default zone).
+fn for_expansion<'a>(ical: &'a ICalendar, resolver: &TzResolver<&str>) -> Cow<'a, ICalendar> {
+    let is_series = |c: &ICalendarComponent| {
+        c.component_type == ICalendarComponentType::VEvent
+            && c.has_property(&ICalendarProperty::Rrule)
+    };
+    if !ical.components.iter().any(is_series) {
+        return Cow::Borrowed(ical);
+    }
+    let mut out = ical.clone();
+    for comp in out.components.iter_mut().filter(|c| is_series(c)) {
+        let start = anchor(comp, ICalendarProperty::Dtstart);
+        let zone = match &start {
+            Some(Anchor::Utc) => Tz::UTC,
+            Some(Anchor::Zoned(t)) => resolver.resolve_or_default(Some(t)),
+            _ => resolver.resolve_or_default(None),
+        };
+        for entry in &mut comp.entries {
+            match (&entry.name, entry.values.first_mut()) {
+                (ICalendarProperty::Dtstart, _) if start == Some(Anchor::Utc) => {
+                    entry.params = vec![ICalendarParameter {
+                        name: ICalendarParameterName::Tzid,
+                        value: ICalendarParameterValue::Text("UTC".to_string()),
+                    }];
+                }
+                // An all-day series ends on the date its UNTIL names.
+                (ICalendarProperty::Rrule, Some(ICalendarValue::RecurrenceRule(rule)))
+                    if start != Some(Anchor::AllDay) =>
+                {
+                    if let Some(until) = rule.until.as_ref().and_then(|u| until_local(u, zone)) {
+                        rule.until = Some(local_time(until));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// One occurrence of an event.
 pub struct Occurrence<'a> {
     pub comp: &'a ICalendarComponent,
@@ -125,7 +204,8 @@ pub struct Occurrence<'a> {
 
 /// Occurrences of the events in `ical` that overlap `[from, to)`, with a
 /// cap on generated occurrences. Floating and all-day times are read in `tz`.
-/// The flag is true when the cap may have cut occurrences in the range.
+/// The flag is true when occurrences in the range may be missing: the cap cut
+/// them, or a series could not be expanded.
 pub fn event_occurrences_capped<'a>(
     ical: &'a ICalendar,
     from: DateTime<Utc>,
@@ -146,8 +226,9 @@ pub fn event_occurrences_capped<'a>(
         .map(|e| e.values.len())
         .sum();
     let mut limit = FIRST_EXPANSION.min(cap);
-    let (expanded, incomplete) = loop {
-        let e = ical.expand_dates(tz, limit);
+    let source = for_expansion(ical, &resolver);
+    let (expanded, mut incomplete) = loop {
+        let e = source.expand_dates(tz, limit);
         let maybe_cut = e.events.len() + exdates >= limit;
         let passed_range = e.events.iter().any(|ev| {
             ical.component_by_id(ev.comp_id)
@@ -252,7 +333,20 @@ pub fn event_occurrences_capped<'a>(
             continue;
         };
         if comp.is_recurrent_or_override() {
+            // A series that ended before it began has no occurrences.
+            if matches!(
+                err.error,
+                CalendarErrorType::RRule(RRuleError::ValidationError(
+                    ValidationError::UntilBeforeStart { .. }
+                ))
+            ) {
+                continue;
+            }
             tracing::warn!(uid = ?comp.uid(), error = ?err.error, "recurring event could not be expanded");
+            // A series is missing from its start on, a moved occurrence only
+            // where it was moved to.
+            incomplete |= prop_time(ical, comp, ICalendarProperty::Dtstart, tz)
+                .is_none_or(|(start, _)| start < to && (comp.is_recurrent() || start >= from));
             continue;
         }
         let Some((start, anchor)) = prop_time(ical, comp, ICalendarProperty::Dtstart, tz) else {
@@ -290,7 +384,7 @@ pub fn duration(comp: &ICalendarComponent) -> Option<chrono::TimeDelta> {
 
 fn recurrence_id(
     comp: &ICalendarComponent,
-    resolver: &calcard::icalendar::timezone::TzResolver<&str>,
+    resolver: &TzResolver<&str>,
     tz: chrono_tz::Tz,
 ) -> Option<String> {
     let entry = comp.property(&ICalendarProperty::RecurrenceId)?;
@@ -605,6 +699,143 @@ mod tests {
             .0
             .is_empty()
         );
+    }
+
+    /// A series with this `DTSTART` line and rule, and its starts from
+    /// February to April 2027 with whether it was cut.
+    fn series(dtstart: &str, rule: &str) -> (Vec<String>, bool) {
+        let c = cal(&format!(
+            "BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\n{dtstart}\nRRULE:{rule}\nSUMMARY:x\nEND:VEVENT\n"
+        ));
+        let (occ, incomplete) = event_occurrences(
+            &c,
+            utc("2027-02-01T00:00:00Z"),
+            utc("2027-04-01T00:00:00Z"),
+            chrono_tz::Europe::Berlin,
+        );
+        let starts = occ
+            .iter()
+            .map(|o| format_time(&o.start, &o.anchor))
+            .collect();
+        (starts, incomplete)
+    }
+
+    /// `UNTIL` is an instant in UTC, and calcard compares it as if it were
+    /// local time.
+    #[test]
+    fn a_series_ends_at_its_until_in_the_zone_of_the_event() {
+        for (dtstart, rule, expected) in [
+            // East of UTC the last occurrence was lost.
+            (
+                "DTSTART;TZID=Europe/Berlin:20270215T100000",
+                "FREQ=WEEKLY;UNTIL=20270301T090000Z",
+                &[
+                    "2027-02-15T10:00:00+01:00",
+                    "2027-02-22T10:00:00+01:00",
+                    "2027-03-01T10:00:00+01:00",
+                ][..],
+            ),
+            // Or all of them, where the end is on the first day.
+            (
+                "DTSTART;TZID=Asia/Tokyo:20270226T180000",
+                "FREQ=DAILY;UNTIL=20270226T145959Z",
+                &["2027-02-26T18:00:00+09:00"],
+            ),
+            // West of UTC there was one too many.
+            (
+                "DTSTART;TZID=America/Los_Angeles:20270228T060000",
+                "FREQ=DAILY;UNTIL=20270302T075959Z",
+                &["2027-02-28T06:00:00-08:00", "2027-03-01T06:00:00-08:00"],
+            ),
+            // A floating time is read in the server's zone, here Berlin.
+            (
+                "DTSTART:20270227T003000",
+                "FREQ=DAILY;UNTIL=20270227T233000Z",
+                &["2027-02-27T00:30:00", "2027-02-28T00:30:00"],
+            ),
+            (
+                "DTSTART:20270227T100000Z",
+                "FREQ=DAILY;UNTIL=20270228T100000Z",
+                &["2027-02-27T10:00:00Z", "2027-02-28T10:00:00Z"],
+            ),
+        ] {
+            let (starts, incomplete) = series(dtstart, rule);
+            assert_eq!(starts, expected, "{dtstart} {rule}");
+            assert!(!incomplete);
+        }
+    }
+
+    /// calcard drops the `Z` of a start too: a series in UTC was read in the
+    /// server's zone, an hour or more off, and its exceptions missed it.
+    #[test]
+    fn a_series_in_utc_keeps_its_time_whatever_the_servers_zone() {
+        assert_eq!(
+            series("DTSTART:20270227T100000Z", "FREQ=DAILY;COUNT=2").0,
+            ["2027-02-27T10:00:00Z", "2027-02-28T10:00:00Z"]
+        );
+        assert_eq!(
+            series(
+                "DTSTART:20270227T100000Z\nEXDATE:20270228T100000Z",
+                "FREQ=DAILY;COUNT=3"
+            )
+            .0,
+            ["2027-02-27T10:00:00Z", "2027-03-01T10:00:00Z"]
+        );
+    }
+
+    /// The two forms RFC 5545 does not allow, but apps write: a date counts
+    /// until its day ends, and an all-day series ends on the date named.
+    #[test]
+    fn an_until_of_the_other_type_counts_by_its_day() {
+        assert_eq!(
+            series(
+                "DTSTART;TZID=Europe/Berlin:20270227T100000",
+                "FREQ=DAILY;UNTIL=20270228"
+            )
+            .0,
+            ["2027-02-27T10:00:00+01:00", "2027-02-28T10:00:00+01:00"]
+        );
+        assert_eq!(
+            series(
+                "DTSTART;VALUE=DATE:20270227",
+                "FREQ=DAILY;UNTIL=20270228T000000Z"
+            )
+            .0,
+            ["2027-02-27", "2027-02-28"]
+        );
+    }
+
+    #[test]
+    fn a_series_that_ended_before_it_began_is_empty_and_complete() {
+        assert_eq!(
+            series(
+                "DTSTART;TZID=Europe/Berlin:20270227T100000",
+                "FREQ=DAILY;UNTIL=20270101T000000Z"
+            ),
+            (vec![], false)
+        );
+    }
+
+    /// An occurrence moved into the hour a clock change repeats is one
+    /// calcard cannot place. It is missing on that day only.
+    #[test]
+    fn a_moved_occurrence_that_cannot_be_placed_is_reported_for_its_day() {
+        let c = cal(&format!(
+            "{BERLIN_TZ}BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nDTSTART;TZID=Europe/Berlin:20261020T100000\nRRULE:FREQ=DAILY;COUNT=30\nSUMMARY:x\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\nRECURRENCE-ID;TZID=Europe/Berlin:20261024T100000\nDTSTART;TZID=Europe/Berlin:20261025T023000\nSUMMARY:x\nEND:VEVENT\n"
+        ));
+        let incomplete =
+            |from, to| event_occurrences(&c, utc(from), utc(to), chrono_tz::Europe::Berlin).1;
+        assert!(incomplete("2026-10-24T22:00:00Z", "2026-10-25T23:00:00Z"));
+        assert!(!incomplete("2026-10-26T00:00:00Z", "2026-10-28T00:00:00Z"));
+    }
+
+    /// A rule calcard cannot expand: the list has to say that something is
+    /// missing, but not in a range before the series.
+    #[test]
+    fn a_series_that_cannot_be_expanded_is_reported() {
+        let rule = "FREQ=MONTHLY;BYWEEKNO=9";
+        assert_eq!(series("DTSTART:20270227T100000Z", rule), (vec![], true));
+        assert_eq!(series("DTSTART:20270401T100000Z", rule), (vec![], false));
     }
 
     #[test]
