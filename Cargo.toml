@@ -15,7 +15,7 @@ calcard = "0.3.14"
 chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
 mail-parser = "0.11"
 quick-xml = "0.42.0"
 rand = "0.10"
@@ -35,13 +35,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = { version = "2.5.9", features = ["serde"] }
 
-hyper-util = { version = "0.1.22", features = ["server-graceful", "tokio", "service"] }
+# 0.1.22 answers 400 when the start of HTTP/2 arrives in pieces
+# (https://github.com/hyperium/hyper/pull/4314).
+hyper-util = { version = "=0.1.21", features = ["server-auto", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 futures = "0.3"
 http = "1"
 libc = "0.2.191"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls"] }
 rmcp = { version = "3.16", features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"

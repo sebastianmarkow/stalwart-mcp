@@ -77,7 +77,6 @@ You need a Stalwart account for the agents and a public host name with TLS.
    }
    ```
 
-   The server speaks HTTP/1.1; clients can use HTTP/2 to the proxy.
    `GET /healthz` answers `ok` without a key.
 
 To build from source instead: `cargo build --release` (Rust 1.89 or newer).

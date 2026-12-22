@@ -168,6 +168,9 @@ instruction hidden in a message, so:
 - Each key may make 300 writes and 50 deletes (including moves into Trash or
   Junk) a day by default; more are refused with `limit_reached`. Set `limits`
   in the configuration. Counts are kept in memory and reset on restart.
+- At most 256 connections are open at once. One without a request that has a
+  valid key is closed after 10 seconds, or cut off after 20 if the client does
+  not go along. Limiting requests per address is up to the reverse proxy.
 - After Stalwart rejects the app password, the server stops calling it for 30
   minutes, to stay well below Stalwart's ban threshold of 100 failed logins a
   day per address. Fix the password and restart, and don't restart in a loop.

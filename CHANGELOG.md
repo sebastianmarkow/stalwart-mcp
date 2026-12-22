@@ -14,12 +14,6 @@ shape of their results are the same as in 0.3.0.
 
 ### Breaking changes
 
-Both concern the setup, and most setups are not affected.
-
-- **The server speaks HTTP/1.1 only.** A reverse proxy that was set up to
-  reach it over HTTP/2 without TLS (`h2c`) can no longer connect.
-  Migration: let the proxy use HTTP/1.1 for this backend. Clients can still
-  use HTTP/2 to the proxy.
 - **The same `sha256` in two `[[keys]]` entries is a configuration error**,
   and the server does not start. Until now only the last of the two counted:
   its access levels applied, and its name was logged.
@@ -65,8 +59,13 @@ password's permissions and the command line did not change.
 - **Completed tasks could hide open ones.** With more tasks in a collection
   than Stalwart returns for one query (2,000 by default), an open task could
   be missing from `list_tasks`. It now asks Stalwart for tasks by status.
-- 256 idle HTTP/2 connections, opened without a key, made the server
-  unreachable for everyone else.
+- 256 connections opened without a key could make the server unreachable for
+  everyone else: idle ones over HTTP/2, or ones sending requests without a key
+  over either version. A connection without a request that has a valid key is
+  now closed after 10 seconds, and cut off 10 seconds later if the client does
+  not go along.
+- An HTTP/2 connection whose first bytes arrived in pieces could be answered
+  with `400`.
 - With no file descriptors left, the server used a full CPU core and wrote
   tens of thousands of log lines a second. It now waits a second between
   attempts.
