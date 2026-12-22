@@ -64,6 +64,22 @@ pub struct Query {
     pub truncated: bool,
 }
 
+/// Filters for `query_tasks`. Stalwart cuts what matches a query at its
+/// `maxResults` limit, so tasks nobody asked for must not match: a list
+/// with years of completed ones would fill the limit and hide the open
+/// ones. A series matches by any of its components, so the caller still
+/// checks the status of what comes back.
+///
+/// A text filter matches only a task that has the property, so open tasks
+/// take two queries: no status at all, or one that is not an end.
+pub const OPEN_TASKS: &[&str] = &[
+    r#"<C:prop-filter name="STATUS"><C:is-not-defined/></C:prop-filter>"#,
+    r#"<C:prop-filter name="STATUS"><C:text-match negate-condition="yes">COMPLETED</C:text-match></C:prop-filter><C:prop-filter name="STATUS"><C:text-match negate-condition="yes">CANCELLED</C:text-match></C:prop-filter>"#,
+];
+pub const COMPLETED_TASKS: &[&str] =
+    &[r#"<C:prop-filter name="STATUS"><C:text-match>COMPLETED</C:text-match></C:prop-filter>"#];
+pub const ALL_TASKS: &[&str] = &[""];
+
 #[derive(Debug, Clone)]
 pub struct RawItem {
     pub href: String,
@@ -208,23 +224,19 @@ impl CalDav {
         Ok(out)
     }
 
-    /// `calendar-query` REPORT on one collection for events or tasks, with an
-    /// optional time range (UTC). Returns each matching resource in full.
+    /// `calendar-query` REPORT on one collection for the events or tasks in a
+    /// time range (UTC). Returns each matching resource in full.
     pub async fn query(
         &self,
         collection_href: &str,
         comp: Comp,
-        range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+        (start, end): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
     ) -> Result<Query, ToolError> {
-        let filter = range
-            .map(|(start, end)| {
-                format!(
-                    r#"<C:time-range start="{}" end="{}"/>"#,
-                    start.format("%Y%m%dT%H%M%SZ"),
-                    end.format("%Y%m%dT%H%M%SZ")
-                )
-            })
-            .unwrap_or_default();
+        let filter = format!(
+            r#"<C:time-range start="{}" end="{}"/>"#,
+            start.format("%Y%m%dT%H%M%SZ"),
+            end.format("%Y%m%dT%H%M%SZ")
+        );
         self.report(collection_href, comp, &filter).await
     }
 
@@ -239,6 +251,26 @@ impl CalDav {
     ) -> Result<Query, ToolError> {
         self.report(collection_href, comp, r#"<C:prop-filter name="RRULE"/>"#)
             .await
+    }
+
+    /// The tasks of a collection that match one of `filters`
+    /// (`OPEN_TASKS`, `COMPLETED_TASKS` or `ALL_TASKS`), each once.
+    pub async fn query_tasks(
+        &self,
+        collection_href: &str,
+        filters: &[&str],
+    ) -> Result<Query, ToolError> {
+        let mut all = Query::default();
+        for filter in filters {
+            let part = self.report(collection_href, Comp::Task, filter).await?;
+            all.truncated |= part.truncated;
+            for item in part.items {
+                if !all.items.iter().any(|i| i.href == item.href) {
+                    all.items.push(item);
+                }
+            }
+        }
+        Ok(all)
     }
 
     async fn report(

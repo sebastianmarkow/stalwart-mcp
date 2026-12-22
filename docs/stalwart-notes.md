@@ -80,7 +80,19 @@ Limits on a fresh server [R]: `maxICalendarSize` 524288 bytes, `maxAttendees`
 A REPORT stops at `x:WebDav` `maxResults` (default 2000) [R]. Stalwart then
 adds a response for the collection with status 507 and
 `<D:number-of-matches-within-limits/>`; stalwart-mcp turns it into
-`truncated: true` and a warning [T: parsing].
+`truncated: true` and a warning [T].
+
+The limit counts what matches the query. `list_tasks` therefore asks for tasks
+by status, so that completed ones do not use up the limit of the open ones
+[T: `tests/task_limit.rs`]:
+
+- `text-match` on `STATUS` works, also with `negate-condition`, and ignores
+  case. It matches only a task that has a `STATUS`; `is-not-defined` finds the
+  others. Open tasks take these two queries.
+- A series matches when any of its components does, so each task's own status is
+  checked again.
+- `maxResults` is read when the settings are loaded: a change over JMAP takes
+  effect after `x:Action/set` with `ReloadSettings`.
 
 ## App password
 

@@ -64,7 +64,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
     let mut incomplete = false;
     for (collection_id, c) in collections {
         let ranged = dav
-            .query(&c.href, Comp::Event, Some((from - margin, to + margin)))
+            .query(&c.href, Comp::Event, (from - margin, to + margin))
             .await?;
         let recurring = dav.query_recurring(&c.href, Comp::Event).await?;
         incomplete |= ranged.truncated || recurring.truncated;

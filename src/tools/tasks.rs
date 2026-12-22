@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::collections::{limit, mentions, selected_collections};
 use super::{Ctx, ToolSpec, parse};
-use crate::caldav::Comp;
+use crate::caldav::{self, Comp};
 use crate::error::ToolError;
 use crate::{ical, ids};
 
@@ -50,7 +50,8 @@ pub fn spec() -> ToolSpec {
         "List tasks",
         "List tasks (to-dos), sorted by due date, undated ones last. Descriptions are \
             shortened; get_item returns one task in full. When truncated is true, ask for \
-            the next page with offset.",
+            the next page with offset. If offset has reached total, Stalwart itself cut the \
+            list: narrow it with status or collection_ids.",
         super::Scope::Tasks(crate::config::Level::Read),
         super::Hints::READ,
     )
@@ -79,8 +80,13 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
 
     let mut found: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, Value)> = Vec::new();
     let mut cut_by_server = false;
+    let filters = match args.status {
+        StatusFilter::Open => caldav::OPEN_TASKS,
+        StatusFilter::Completed => caldav::COMPLETED_TASKS,
+        StatusFilter::All => caldav::ALL_TASKS,
+    };
     for (collection_id, c) in &collections {
-        let result = dav.query(&c.href, Comp::Task, None).await?;
+        let result = dav.query_tasks(&c.href, filters).await?;
         cut_by_server |= result.truncated;
         for item in result.items {
             let Ok(id) = ids::encode(dav.home(), &item.href) else {
