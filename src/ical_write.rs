@@ -1235,6 +1235,22 @@ mod tests {
         }
     }
 
+    /// "For ever" is often written as the last day there is; west of UTC that
+    /// day ends in the year 10000, which iCalendar cannot write.
+    #[test]
+    fn an_until_on_the_last_day_there_is_stays_there() {
+        for until in ["99991231", "99991231T235959", "99991231T235959Z"] {
+            let mut e = event("2027-02-15T10:00");
+            e.recurrence_rule = Some(format!("FREQ=DAILY;UNTIL={until}"));
+            let ics = new_event(&e, chrono_tz::America::New_York, now()).unwrap();
+            assert_eq!(
+                rule_of(&ics),
+                "FREQ=DAILY;UNTIL=99991231T235959Z",
+                "{until}"
+            );
+        }
+    }
+
     #[test]
     fn a_rule_that_ends_before_the_start_is_refused() {
         for (start, until) in [

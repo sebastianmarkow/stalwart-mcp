@@ -11,7 +11,7 @@ use calcard::icalendar::{
     ICalendarParameterName, ICalendarParameterValue, ICalendarProperty, ICalendarStatus,
     ICalendarValue,
 };
-use chrono::{DateTime, Datelike, NaiveDateTime, SecondsFormat, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, SecondsFormat, Timelike, Utc};
 use std::borrow::Cow;
 
 /// Upper bound of occurrences generated per calendar object. A rule is
@@ -136,8 +136,10 @@ pub fn until_local(until: &PartialDateTime, zone: Tz) -> Option<NaiveDateTime> {
     }
 }
 
-/// A date-time without a zone.
+/// A date-time without a zone, at most the last one iCalendar can write.
 pub fn local_time(t: NaiveDateTime) -> PartialDateTime {
+    let last = NaiveDate::from_ymd_opt(9999, 12, 31).and_then(|d| d.and_hms_opt(23, 59, 59));
+    let t = last.map_or(t, |last| t.min(last));
     PartialDateTime {
         year: Some(t.year() as u16),
         month: Some(t.month() as u8),
