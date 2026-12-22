@@ -399,8 +399,8 @@ impl Config {
     }
 }
 
-/// The keys as configured: named, each name once, and none that grants
-/// nothing.
+/// The keys as configured: named, each name and each key once, and none that
+/// grants nothing.
 fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
     if raw.is_empty() {
         return Err(invalid("at least one [[keys]] entry is required"));
@@ -414,6 +414,12 @@ fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
             return Err(invalid(format!("duplicate key name \"{}\"", k.name)));
         }
         let sha256 = parse_hash(&k.name, &k.sha256)?;
+        if let Some(existing) = keys.iter().find(|existing| existing.sha256 == sha256) {
+            return Err(invalid(format!(
+                "keys \"{}\" and \"{}\" have the same sha256: give each client its own key",
+                existing.name, k.name
+            )));
+        }
         if grants_nothing(k.calendar, k.tasks, k.mail) {
             return Err(invalid(format!(
                 "key \"{}\" grants nothing: set calendar, tasks or mail",
@@ -617,6 +623,18 @@ mod tests {
         let keys = format!("{}{}", key("same"), key("same"));
         let err = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap_err();
         assert!(err.to_string().contains("same"), "{err}");
+    }
+
+    /// With one key under two names, the levels of only one of them would
+    /// count, and the log would name only that one.
+    #[test]
+    fn rejects_one_key_under_two_names() {
+        let upper = key("second").replace(HASH, &HASH.to_uppercase());
+        let keys = format!("{}{upper}", key("first"));
+        let err = load(&base("https://mail.example.com", "", &keys, "UTC")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("\"first\" and \"second\""), "{msg}");
+        assert!(!msg.to_lowercase().contains(HASH), "{msg}");
     }
 
     #[test]
