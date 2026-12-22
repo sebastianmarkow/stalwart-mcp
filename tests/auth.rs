@@ -175,22 +175,51 @@ async fn healthz_needs_no_key() {
     assert_eq!(r.text().await.unwrap(), "ok");
 }
 
+/// Every connection holds one of a limited number of slots, so none may stay
+/// open without a request on it.
 #[tokio::test]
-async fn slow_headers_are_cut_off() {
+async fn connections_without_a_request_are_cut_off() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let s = server().await;
-    let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
-    tcp.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
-        .await
-        .unwrap();
-    let mut buf = [0u8; 256];
+    let cases: [(&str, &[u8]); 5] = [
+        ("nothing sent", b""),
+        (
+            "half of the headers",
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        ),
+        (
+            "an HTTP/2 preface with empty settings",
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0",
+        ),
+        (
+            "idle after a request",
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ),
+        (
+            "no key, and a body that never comes",
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\n\r\n",
+        ),
+    ];
     // The server gives a client `http::HEADER_TIMEOUT` for its headers.
     let patience = stalwart_mcp::http::HEADER_TIMEOUT + std::time::Duration::from_secs(5);
-    let closed = tokio::time::timeout(patience, tcp.read(&mut buf)).await;
-    assert!(
-        closed.is_ok(),
-        "the server must not keep a half-sent request open"
-    );
+    let mut open = tokio::task::JoinSet::new();
+    for (name, sent) in cases {
+        let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+        tcp.write_all(sent).await.unwrap();
+        open.spawn(async move {
+            // Until the end of the stream; a reset is a closed connection too.
+            let mut answer = Vec::new();
+            let end = tokio::time::timeout(patience, tcp.read_to_end(&mut answer)).await;
+            (name, end.is_ok())
+        });
+    }
+    let kept: Vec<&str> = open
+        .join_all()
+        .await
+        .into_iter()
+        .filter_map(|(name, closed)| (!closed).then_some(name))
+        .collect();
+    assert_eq!(kept, [""; 0], "still open after {patience:?}");
 }
 
 /// The server says once, at connection time, what its results are; the

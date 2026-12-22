@@ -77,7 +77,8 @@ You need a Stalwart account for the agents and a public host name with TLS.
    }
    ```
 
-   `GET /healthz` answers `ok` without a key.
+   The server speaks HTTP/1.1, which proxies use by default for a plain HTTP
+   backend. `GET /healthz` answers `ok` without a key.
 
 To build from source instead: `cargo build --release` (Rust 1.89 or newer).
 

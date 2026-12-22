@@ -54,45 +54,37 @@ fn log_rejected(gate: &Gate) {
 pub const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Serves `app` until `shutdown` completes. Unlike `axum::serve`, a client
-/// gets `HEADER_TIMEOUT` to send its request headers, and at most
-/// `MAX_CONNECTIONS` connections are open at once.
+/// gets `HEADER_TIMEOUT` to send its request headers, at most
+/// `MAX_CONNECTIONS` connections are open at once, and only HTTP/1.1 is
+/// spoken: an HTTP/2 connection may stay open without a request.
 pub async fn serve(
-    listener: tokio::net::TcpListener,
+    mut listener: tokio::net::TcpListener,
     app: Router,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-    use hyper_util::server::conn::auto::Builder;
+    use axum::serve::Listener;
+    use hyper_util::rt::{TokioIo, TokioTimer};
     const MAX_CONNECTIONS: usize = 256;
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let mut builder = Builder::new(TokioExecutor::new());
+    let mut builder = hyper::server::conn::http1::Builder::new();
     builder
-        .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
-    builder.http2().timer(TokioTimer::new());
     tokio::pin!(shutdown);
     loop {
         let permit = tokio::select! {
             p = slots.clone().acquire_owned() => p.map_err(std::io::Error::other)?,
             _ = &mut shutdown => break,
         };
+        // axum's `accept` logs an error and waits a second before it tries
+        // again, so running out of file descriptors does not spin.
         let (stream, _) = tokio::select! {
-            r = listener.accept() => match r {
-                Ok(conn) => conn,
-                Err(e) => {
-                    tracing::warn!(error = %e, "accept failed");
-                    continue;
-                }
-            },
+            conn = Listener::accept(&mut listener) => conn,
             _ = &mut shutdown => break,
         };
         let service = hyper_util::service::TowerToHyperService::new(app.clone());
-        let conn = builder
-            .serve_connection_with_upgrades(TokioIo::new(stream), service)
-            .into_owned();
-        let conn = graceful.watch(conn);
+        let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
         tokio::spawn(async move {
             let _ = conn.await;
             drop(permit);
