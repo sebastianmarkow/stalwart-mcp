@@ -375,11 +375,17 @@ with MJML, as many newsletters are, put every column in `font-size:0px` and
 give each text a size [T: `tests/fixtures/mail/mjml.eml`]. Such text is read
 when its nearest declared size is a fixed one above zero, or its nearest
 `visibility` is `visible`, and nothing around it hides for good. A relative
-size (`2em`, `120%`, `larger`) stays zero. This holds only where the tags nest
-cleanly; at the first one that does not, all of the outer hidden element
-stays out. Compared with headless Chrome on generated layouts [O].
-`display:none`, `opacity`, `max-height` and the `hidden` attribute cannot be
-undone from inside.
+size (`2em`, `120%`, `larger`) stays zero. `display:none`, `opacity`,
+`max-height` and the `hidden` attribute cannot be undone from inside.
+
+What shows text is read more strictly than what hides it [T]. Only elements
+whose tags stand for what they look like are followed (`div`, `span`, `p`,
+table parts, lists, headings, links and the like), and only while the tags
+nest cleanly; at the first other tag, all of the outer hidden element stays
+out. A style that holds a CSS escape, a block (`[ ]`, `{ }`), white space CSS
+does not know, or a character reference other than for a quote or `&` can hide
+but not show. Compared with headless Chrome on generated styles, layouts and
+stray tags [O].
 
 From every mail text and from calendar text stalwart-mcp also removes [T:
 `src/text.rs`]:
@@ -414,9 +420,10 @@ when read and are refused with it in a draft.
 **Not detected:** text hidden by a style sheet or class, by a colour equal to
 the background, by position or clipping, by a tiny non-zero size, by a CSS
 function that cannot be evaluated (`var()`, `min()`), in a closed `details`,
-in images, or after a hidden element whose tags are nested wrongly
-(`<span hidden><div></span>text</div>`). The removal lowers the risk; it is no
-guarantee, and the tools say so.
+in an element that shows its text only as a fallback or in its place
+(`object`, `progress`, `rp`, a stray `option`), in images, or after a hidden
+element whose tags are nested wrongly (`<span hidden><div></span>text</div>`).
+The removal lowers the risk; it is no guarantee, and the tools say so.
 
 **Hidden from the agent although a reader sees it** (the safe side): what
 follows a hidden `p`, `li` or `td` whose end tag is left out (a browser closes

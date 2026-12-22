@@ -101,63 +101,32 @@ impl Svg {
 const FOREIGN: [&str; 2] = ["svg", "math"];
 
 /// Elements that inherit a zero font size or `visibility:hidden` may hold
-/// text that undoes it (see `Followed`). The following decide how far the tags
-/// in there can be taken as they stand.
+/// text that undoes it (see `Followed`). In there only the elements in
+/// `FORMATTING`, `ORDINARY` and `VOID` are followed: the ones whose tags
+/// stand for what they look like, but for what is said below. Any other may
+/// be ignored by a browser, read as another tag, or show its content in a
+/// way of its own.
 ///
 /// Formatting elements: closed out of order, a browser moves them, with
 /// their style, into the blocks they were opened around.
-const FORMATTING: [&str; 14] = [
-    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+const FORMATTING: [&str; 13] = [
+    "a", "b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u",
 ];
 
-/// Start tags a browser ignores, reads as another tag, or gives a content of
-/// its own; what follows them is not where it looks.
-const NOT_FOLLOWED: [&str; 28] = [
-    "applet",
-    "basefont",
-    "bgsound",
-    "body",
-    "form",
-    "frame",
-    "frameset",
-    "head",
-    "html",
-    "image",
-    "keygen",
-    "listing",
-    "marquee",
-    "math",
-    "noscript",
-    "object",
-    "optgroup",
-    "option",
-    "plaintext",
-    "rb",
-    "rp",
-    "rt",
-    "rtc",
-    "select",
-    "svg",
-    "template",
-    "textarea",
-    "xmp",
-];
-
-/// Start tags that end an open `p`.
-const ENDS_P: [&str; 39] = [
+const ORDINARY: [&str; 45] = [
+    "abbr",
     "address",
     "article",
-    "aside",
     "blockquote",
+    "caption",
     "center",
+    "cite",
+    "colgroup",
     "dd",
-    "details",
-    "dialog",
-    "dir",
+    "del",
     "div",
     "dl",
     "dt",
-    "fieldset",
     "figcaption",
     "figure",
     "footer",
@@ -168,22 +137,60 @@ const ENDS_P: [&str; 39] = [
     "h5",
     "h6",
     "header",
-    "hgroup",
-    "hr",
+    "ins",
+    "label",
     "li",
     "main",
-    "menu",
+    "mark",
     "nav",
     "ol",
     "p",
     "pre",
-    "search",
     "section",
-    "summary",
+    "span",
+    "sub",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "tr",
+    "ul",
+];
+
+/// Start tags that end an open `p`.
+const ENDS_P: [&str; 28] = [
+    "address",
+    "article",
+    "blockquote",
+    "center",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
     "table",
     "ul",
-    "listing",
-    "form",
 ];
 
 const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
@@ -192,8 +199,9 @@ const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
 /// one of `BELONGS_IN`.
 const TABLE_PARTS: [&str; 6] = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"];
 
-/// Elements that are only what they look like directly in one of these.
-const BELONGS_IN: [(&str, &[&str]); 11] = [
+/// Elements that are only what they look like directly in one of these;
+/// elsewhere they are ignored, or end what they stand in.
+const BELONGS_IN: [(&str, &[&str]); 12] = [
     ("tr", &["table", "tbody", "thead", "tfoot"]),
     ("td", &["tr"]),
     ("th", &["tr"]),
@@ -202,6 +210,7 @@ const BELONGS_IN: [(&str, &[&str]); 11] = [
     ("tfoot", &["table"]),
     ("caption", &["table"]),
     ("colgroup", &["table"]),
+    ("col", &["table", "colgroup"]),
     ("li", &["ul", "ol"]),
     ("dt", &["dl"]),
     ("dd", &["dl"]),
@@ -209,7 +218,7 @@ const BELONGS_IN: [(&str, &[&str]); 11] = [
 
 /// Elements that end an open one of their own kind, wherever it is: each
 /// with its bit in `Followed::within`.
-const ENDS_ITSELF: [(&str, u8); 4] = [("p", 1), ("a", 2), ("nobr", 4), ("button", 8)];
+const ENDS_ITSELF: [(&str, u8); 2] = [("p", 1), ("a", 2)];
 const P: u8 = 1;
 
 /// Deeper than this, browsers no longer nest elements as written.
@@ -469,7 +478,7 @@ fn visible_html(html: &str) -> String {
             .opaque
             .last()
             .is_some_and(|(name, _)| one_of(&FOREIGN, name));
-        let Some(mut token) = reader.next() else {
+        let Some(token) = reader.next() else {
             break;
         };
         match token {
@@ -479,7 +488,7 @@ fn visible_html(html: &str) -> String {
                     out.push_str(&text.replace('<', "&lt;"));
                 }
             }
-            Token::Start(ref mut tag) => {
+            Token::Start(ref tag) => {
                 let name = tag.name;
                 let hidden = tag.look.hides();
                 // A browser adds the attributes of any `<body>` or `<html>`
@@ -527,7 +536,6 @@ fn visible_html(html: &str) -> String {
                         });
                     }
                 } else if !open.parts.is_empty() || (hidden && open.can_follow(tag)) {
-                    tag.look.gone |= never_rendered;
                     open.start_part(tag);
                     out.push_str("<x>");
                 } else if hidden || never_rendered {
@@ -629,11 +637,7 @@ impl<'a> Open<'a> {
 
     /// Whether what is inside this hidden element can be followed.
     fn can_follow(&self, tag: &Tag) -> bool {
-        !tag.look.gone
-            && self.svg.is_empty()
-            && !one_of(&FORMATTING, tag.name)
-            && !one_of(&NOT_FOLLOWED, tag.name)
-            && !one_of(&NEVER_RENDERED, tag.name)
+        !tag.look.gone && self.svg.is_empty() && one_of(&ORDINARY, tag.name)
     }
 
     /// Whether a start tag in a part that is followed opens an element
@@ -647,7 +651,10 @@ impl<'a> Open<'a> {
                 .iter()
                 .any(|(n, bit)| parent.within & bit != 0 && name.eq_ignore_ascii_case(n))
             || (one_of(&HEADINGS, parent.name) && one_of(&HEADINGS, name));
-        if ends_an_open_one || one_of(&NOT_FOLLOWED, name) || self.parts.len() >= MAX_FOLLOWED {
+        let known = [&FORMATTING[..], &ORDINARY, &VOID]
+            .iter()
+            .any(|names| one_of(names, name));
+        if ends_an_open_one || !known || self.parts.len() >= MAX_FOLLOWED {
             return false;
         }
         match BELONGS_IN
@@ -861,10 +868,25 @@ fn unescape_css(text: &str) -> String {
     out
 }
 
+/// Whether a style is written so plainly that it says to a browser what it
+/// says here: without escapes and blocks, without white space that CSS does
+/// not know, and with no character references but those for quotes and `&`.
+fn is_plain(style: &str) -> bool {
+    let rest = ["&quot;", "&apos;", "&#34;", "&#39;", "&#x27;", "&amp;"]
+        .iter()
+        .fold(style.to_string(), |rest, known| rest.replace(known, " "));
+    let odd = |c: char| {
+        matches!(c, '&' | '\\' | '[' | ']' | '{' | '}')
+            || (c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{C}'))
+    };
+    !rest.contains(odd)
+}
+
 /// The declarations of an inline style as (property, value), read the way
 /// a browser reads broken CSS too:
 ///
-/// - a comment is left out, but `/*` inside a string or a `url( … )` is none;
+/// - a comment counts as a space, but `/*` inside a string or a `url( … )` is
+///   none;
 /// - a `;` or `:` inside parentheses or a string belongs to the value;
 /// - a string ends at a line break (a bad string), and its declaration is
 ///   dropped, so the next one counts;
@@ -873,8 +895,8 @@ fn unescape_css(text: &str) -> String {
 fn declarations(css: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = css.chars().collect();
     let mut out = Vec::new();
-    // The declaration being read, without comments; where its `:` is; and
-    // whether it is invalid.
+    // The declaration being read; where its `:` is; and whether it is
+    // invalid.
     let (mut current, mut colon, mut bad) = (String::new(), None::<usize>, false);
     let (mut depth, mut quote, mut escaped, mut in_url) = (0usize, None::<char>, false, false);
     let mut close = |current: &mut String, colon: &mut Option<usize>, bad: &mut bool| {
@@ -922,6 +944,8 @@ fn declarations(css: &str) -> Vec<(String, String)> {
                 i += 1;
             }
             i = (i + 2).min(chars.len());
+            // It keeps apart what stands on its two sides.
+            current.push(' ');
         } else {
             match c {
                 '"' | '\'' => quote = Some(c),
@@ -977,9 +1001,15 @@ fn css_number(value: &str) -> Option<(f64, &str)> {
         })
         .map_or(value.len(), |(i, _)| i);
     let (number, unit) = value.split_at(unit_at);
+    // Not a number in CSS: `12.` and `1.e1`. A zero counts all the same.
+    let cut_off = number
+        .split_once('.')
+        .is_some_and(|(_, digits)| !digits.starts_with(|c: char| c.is_ascii_digit()));
     let number: f64 = number.parse().ok()?;
-    (number.is_finite() && unit.chars().all(|c| c.is_ascii_alphabetic() || c == '%'))
-        .then_some((number, unit))
+    (number.is_finite()
+        && !(cut_off && number != 0.0)
+        && unit.chars().all(|c| c.is_ascii_alphabetic() || c == '%'))
+    .then_some((number, unit))
 }
 
 /// Length units of a fixed size.
@@ -1129,9 +1159,12 @@ impl Look {
         }
         // Per property: (what it says, important).
         let mut state: Vec<(String, Says, bool)> = Vec::new();
-        // A declaration that may set the size or the visibility after all,
-        // in a way not read here: then nothing is taken as shown by them.
-        let mut doubt = false;
+        // Reading too much into a style may hide what a browser shows, but
+        // must not show what it hides. So in one that is not plain only
+        // what hides counts, and nothing is taken as shown by a style with a
+        // declaration that may set the size or the visibility after all.
+        let plain = is_plain(style);
+        let mut doubt = !plain;
         let mut collapsed = false;
         for (property, value) in declarations(&decode_references(style)) {
             let (value, important) = match value.rsplit_once('!') {
@@ -1146,6 +1179,9 @@ impl Look {
                 );
                 continue;
             };
+            if !plain && says != Says::Hides {
+                continue;
+            }
             let property = match property.as_str() {
                 "font" => "font-size".to_string(),
                 _ => property,
@@ -1913,6 +1949,32 @@ mod tests {
                 "text in a row",
                 "<table><tr style=\"font-size:12px\">SECRET<td></td></tr></table>",
             ),
+            // A `col` ends the cell, the caption or the row it stands in.
+            (
+                "col in a cell",
+                "<table><tr><td style=\"font-size:12px\">x<col>SECRET</td></tr></table>",
+            ),
+            (
+                "col deeper in a cell",
+                "<table><tr><th style=\"font-size:12px\"><div>x<col>SECRET</div></th></tr></table>",
+            ),
+            (
+                "col in a caption",
+                "<table><caption style=\"font-size:12px\">x<col>SECRET</caption></table>",
+            ),
+            (
+                "col in a row",
+                "<table><tr style=\"font-size:12px\"><col><td>SECRET</td></tr></table>",
+            ),
+            // Elements that do not simply show what is in them.
+            (
+                "progress",
+                "<progress style=\"font-size:12px\">SECRET</progress>",
+            ),
+            (
+                "closed details",
+                "<details style=\"font-size:12px\">SECRET</details>",
+            ),
             // Out of order once, and the rest is not trusted.
             (
                 "after a wrong end tag",
@@ -1954,6 +2016,107 @@ mod tests {
             let t = text_of(page);
             assert!(!t.contains("SECRET"), "{case}: {t:?}");
             assert!(t.contains("ok"), "{case}: {t:?}");
+        }
+    }
+
+    /// What shows text again has to be read as strictly as a browser reads
+    /// it: an invalid declaration is dropped there, and the text stays
+    /// hidden.
+    #[test]
+    fn a_style_shows_text_only_when_written_plainly() {
+        let inside = |outer: &str, style: &str, text: &str| {
+            text_of(&format!(
+                "<p>ok</p><div style=\"{outer}\"><div style='{style}'>{text}</div></div>"
+            ))
+        };
+        for style in [
+            // White space that is none in CSS.
+            "font-size:12px&nbsp;",
+            "font-size:12px\u{a0}",
+            "font-size:\u{a0}12px",
+            "\u{a0}font-size:12px",
+            "font-size\u{a0}:12px",
+            "font-size:12px\u{2003}",
+            "font-size:medium\u{3000}",
+            "font-size:12px&#11;",
+            "font-size:12px&#x85;",
+            "font-size:12px&#0;",
+            "font-size:12px&nosuch;",
+            // Escapes.
+            "font-size:\\31 2px",
+            "font-size:1\\32 px",
+            "font-size:12\\\npx",
+            "font-size:med\\\nium",
+            "font-size:12px\\",
+            "font-size:12p\\78\u{a0}",
+            // Comments between what would be one token.
+            "font-size:12/**/px",
+            "font/**/-size:12px",
+            // Blocks.
+            "x:[;font-size:12px;]",
+            "x:[;font-size:12px",
+            "x:{;font-size:12px;}",
+            "{;font-size:12px}",
+            "x:(;font-size:12px;)",
+            // Strings, also one that a reference without `;` opens.
+            "x:&quot;;font-size:12px",
+            "x:&quot ;font-size:12px",
+            "x:\";font-size:12px;\"",
+            // Numbers.
+            "font-size:12.px",
+            "font-size:1.e1px",
+            "font-size:calc(12.px)",
+            "font-size:12",
+            "font-size:12 px",
+            "font-size:-12px",
+            "font-size:0 !important;font-size:12.px !important",
+        ] {
+            assert_eq!(inside("font-size:0", style, "SECRET"), "ok", "{style:?}");
+        }
+        for style in [
+            "visibility:visible&nbsp;",
+            "\u{a0}visibility:visible",
+            "visibility:visible\\",
+            "visibility:vis/**/ible",
+            "a:[;visibility:visible;]",
+            "{;visibility:visible}",
+        ] {
+            assert_eq!(
+                inside("visibility:hidden", style, "SECRET"),
+                "ok",
+                "{style:?}"
+            );
+        }
+        // Nor does such a declaration undo one of the same element.
+        for style in [
+            "font-size:0;font-size:12.px",
+            "font-size:0;font-size:2.em",
+            "display:none;display:block&nbsp;",
+            "display:none;x:[;display:block;]",
+            "visibility:hidden;visibility:vis/**/ible",
+            "opacity:0;opacity:1.",
+        ] {
+            let page = format!("<p>ok</p><div style='{style}'>SECRET</div>");
+            assert_eq!(text_of(&page), "ok", "{style:?}");
+        }
+        for style in [
+            "font-size:12px",
+            " FONT-SIZE : 12PX ; ",
+            "font-size:.8rem",
+            "font-size:+1.5e1px",
+            "font-size:calc( 12px )",
+            "font-size:12px !important",
+            "font-size:12px!important;font-size:0",
+            "color:#fff;\n\tfont-size:medium;\r\n line-height:1",
+            "font-family:&quot;Segoe UI&quot;,&#39;Arial&#39;;font-size:12px",
+            "font-family:Ubuntu, \"微软雅黑\";font-size:13px",
+            "background:url(https://example.org/a.png?b=1&amp;c=2);font-size:12px",
+        ] {
+            assert_eq!(
+                inside("font-size:0", style, "shown"),
+                "ok\nshown",
+                "{style:?}"
+            );
         }
     }
 
