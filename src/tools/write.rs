@@ -237,6 +237,12 @@ async fn target(
                     let candidates: Vec<&RawCollection> = all.iter().filter(|c| holds(c)).collect();
                     match candidates.as_slice() {
                         [only] => Some(*only),
+                        [] => {
+                            return Err(ToolError::invalid(format!(
+                                "no collection holds {}: one has to be created in a calendar app",
+                                comp.plural()
+                            )));
+                        }
                         _ => {
                             let list: Vec<String> = candidates
                                 .iter()

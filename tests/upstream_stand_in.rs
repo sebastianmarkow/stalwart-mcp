@@ -8,6 +8,8 @@
 //! one item, not with a second copy under another name.
 //!
 //! An id of absurd length: refused, and nothing is asked of Stalwart.
+//!
+//! An account without a collection for tasks: a new task has nowhere to go.
 
 mod support;
 
@@ -173,4 +175,16 @@ async fn an_id_of_absurd_length_is_refused_without_a_request() {
     let out = fails(&c, "get_item", json!({"id": longest})).await;
     assert_eq!(out["error"], "not_found", "{out}");
     assert_eq!(state.requests.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn a_task_without_any_task_collection_is_told_so() {
+    let (_state, url) = stand_in().await;
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.key).await;
+    let out = fails(&c, "create_task", json!({"summary": "Water the plants"})).await;
+    assert_eq!(out["error"], "invalid_argument");
+    let msg = out["message"].as_str().unwrap();
+    assert!(msg.contains("no collection holds tasks"), "{msg}");
+    assert!(!msg.contains("pass collection_id"), "{msg}");
 }
