@@ -112,7 +112,8 @@ struct CreateEventArgs {
     time_zone: Option<String>,
     location: Option<String>,
     description: Option<String>,
-    /// iCalendar RRULE, e.g. FREQ=WEEKLY;BYDAY=MO,WE.
+    /// iCalendar RRULE, e.g. FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20270301 (that
+    /// day included).
     recurrence_rule: Option<String>,
     /// Reminders as minutes before the start, e.g. [15].
     alarms: Option<Vec<u32>>,

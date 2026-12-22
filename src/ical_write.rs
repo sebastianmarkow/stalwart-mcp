@@ -1,8 +1,10 @@
 //! Writing iCalendar: new events and tasks, and in-place patches of stored
 //! objects that keep everything the tools do not change.
 
+use calcard::common::PartialDateTime;
 use calcard::icalendar::{
-    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarProperty, ICalendarValue,
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarFrequency, ICalendarProperty,
+    ICalendarRecurrenceRule, ICalendarValue,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 
@@ -90,9 +92,108 @@ fn new_uid() -> String {
     format!("{}@stalwart-mcp", crate::keys::hex(&bytes))
 }
 
-/// Checks a recurrence rule by letting `calcard` parse it; returns it as
-/// `calcard` writes it.
-fn checked_rrule(rule: &str) -> Result<String, ToolError> {
+/// Where a series starts: what the `UNTIL` of its rule has to agree with.
+#[derive(Clone, Copy, PartialEq)]
+struct Start {
+    at: When,
+    tz: chrono_tz::Tz,
+    /// A local time that names no zone, read in `tz`.
+    floating: bool,
+}
+
+/// Puts the `UNTIL` of a rule into the form of its start (RFC 5545, 3.3.10):
+/// a date for an all-day event, else a time in UTC, or a local one where the
+/// start is floating. A date on a timed event includes that whole day.
+fn align_until(rule: &mut ICalendarRecurrenceRule, start: &Start) -> Result<(), ToolError> {
+    let Some(until) = &rule.until else {
+        return Ok(());
+    };
+    let unreadable = || ToolError::invalid("the UNTIL of recurrence_rule is not a date or time");
+    let (aligned, in_order) = match start.at {
+        When::Date(first) => {
+            let last = until
+                .to_date_time()
+                .ok_or_else(unreadable)?
+                .date_time
+                .date();
+            (date_only(last), last >= first)
+        }
+        When::Local(first) => {
+            let zone = start.tz.into();
+            let last = ical::until_local(until, zone).ok_or_else(unreadable)?;
+            let aligned = if start.floating {
+                ical::local_time(last)
+            } else if until.tz_hour.is_some() {
+                until.clone()
+            } else {
+                let last = crate::time::resolve_local(zone, last).ok_or_else(unreadable)?;
+                PartialDateTime {
+                    tz_hour: Some(0),
+                    tz_minute: Some(0),
+                    ..ical::local_time(last.naive_utc())
+                }
+            };
+            (aligned, last >= first)
+        }
+    };
+    if !in_order {
+        return Err(ToolError::invalid(
+            "the UNTIL of recurrence_rule is before the start of the event",
+        ));
+    }
+    rule.until = Some(aligned);
+    Ok(())
+}
+
+fn date_only(d: NaiveDate) -> PartialDateTime {
+    PartialDateTime {
+        hour: None,
+        minute: None,
+        second: None,
+        ..ical::local_time(d.into())
+    }
+}
+
+/// The rule of a series that is moved from `old` to `new`, if the move
+/// changes it: the series keeps its last day. `UNTIL` often is the time of
+/// the last occurrence, which a later time of day would cut off.
+fn moved_rrule(
+    comp: &ICalendarComponent,
+    old: &Start,
+    new: &Start,
+) -> Result<Option<String>, ToolError> {
+    let mut rules = comp.properties(&ICalendarProperty::Rrule);
+    let (Some(entry), None) = (rules.next(), rules.next()) else {
+        return Ok(None);
+    };
+    let Some(ICalendarValue::RecurrenceRule(rule)) = entry.values.first() else {
+        return Ok(None);
+    };
+    let (Some(until), true) = (&rule.until, old != new) else {
+        return Ok(None);
+    };
+    let mut moved = (**rule).clone();
+    // Where a day has several occurrences, its last one is not known.
+    let once_a_day = rule.freq < ICalendarFrequency::Hourly
+        && rule.byhour.is_empty()
+        && rule.byminute.is_empty();
+    if let (When::Local(first), true) = (old.at, once_a_day)
+        && let Some(last) = ical::until_local(until, old.tz.into())
+    {
+        let day = if last.time() >= first.time() {
+            Some(last.date())
+        } else {
+            last.date().pred_opt()
+        };
+        moved.until = day.map(date_only);
+    }
+    align_until(&mut moved, new)?;
+    Ok(Some(moved.to_string()))
+}
+
+/// Checks a recurrence rule by letting `calcard` parse it, and its `UNTIL`
+/// against the start of the event; returns it as `calcard` writes it.
+fn checked_rrule(rule: &str, start: &Start) -> Result<String, ToolError> {
     let bad = || {
         ToolError::invalid(format!(
             "{rule:?} is not a valid RRULE (e.g. FREQ=WEEKLY;BYDAY=MO)"
@@ -111,7 +212,11 @@ fn checked_rrule(rule: &str) -> Result<String, ToolError> {
         .find_map(|c| c.property(&ICalendarProperty::Rrule))
         .ok_or_else(bad)?;
     match entry.values.first() {
-        Some(ICalendarValue::RecurrenceRule(r)) => Ok(r.to_string()),
+        Some(ICalendarValue::RecurrenceRule(r)) => {
+            let mut rule = (**r).clone();
+            align_until(&mut rule, start)?;
+            Ok(rule.to_string())
+        }
         _ => Err(bad()),
     }
 }
@@ -226,7 +331,12 @@ pub fn new_event(
         body.push_str(&format!("DESCRIPTION:{}\r\n", escape(d)));
     }
     if let Some(r) = given(&input.recurrence_rule).0 {
-        body.push_str(&format!("RRULE:{}\r\n", checked_rrule(r)?));
+        let start = Start {
+            at: start,
+            tz,
+            floating: false,
+        };
+        body.push_str(&format!("RRULE:{}\r\n", checked_rrule(r, &start)?));
     }
     for m in input.alarms.iter().flatten() {
         body.push_str(&valarm(*m));
@@ -688,6 +798,24 @@ fn stored_zone(
     }
 }
 
+/// Where the event `comp` of `cal` starts, as it is stored.
+fn stored_start(
+    cal: &ICalendar,
+    comp: &ICalendarComponent,
+    default_tz: chrono_tz::Tz,
+) -> Option<Start> {
+    let (start, anchor) = ical::prop_time(cal, comp, ICalendarProperty::Dtstart, default_tz)?;
+    let tz = stored_zone(cal, comp, ICalendarProperty::Dtstart).unwrap_or(default_tz);
+    Some(Start {
+        at: match anchor {
+            ical::Anchor::AllDay => When::Date(start.date_naive()),
+            _ => When::Local(start.with_timezone(&tz).naive_local()),
+        },
+        tz,
+        floating: anchor == ical::Anchor::Floating,
+    })
+}
+
 fn is_recurring(comp: &ICalendarComponent) -> bool {
     comp.has_property(&ICalendarProperty::Rrule) || comp.has_property(&ICalendarProperty::Rdate)
 }
@@ -783,8 +911,21 @@ pub fn patch_event(
 
     let comp = &cal.components[m];
     let times = new_times(&cal, comp, patch, default_tz)?;
+    let old = stored_start(&cal, comp, default_tz);
+    let new = times.map(|(tz, at, _)| Start {
+        at,
+        tz,
+        floating: false,
+    });
     let (rrule, no_rrule) = given(&patch.recurrence_rule);
-    let rrule = rrule.map(checked_rrule).transpose()?;
+    let rrule = match (rrule, old, new) {
+        (Some(rule), ..) => {
+            let start = new.or(old).ok_or(ToolError::Upstream)?;
+            Some(checked_rrule(rule, &start)?)
+        }
+        (None, Some(old), Some(new)) if !no_rrule => moved_rrule(comp, &old, &new)?,
+        _ => None,
+    };
     let sequence =
         timing.then(|| ical::integer(comp, ICalendarProperty::Sequence).unwrap_or(0) + 1);
 
@@ -1050,6 +1191,178 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("RRULE:FREQ=WEEKLY")),
             "{ics}"
+        );
+    }
+
+    /// The rule line of an event, without its name.
+    fn rule_of(ics: &str) -> String {
+        lines(ics)
+            .iter()
+            .filter_map(|l| l.strip_prefix("RRULE:"))
+            .find(|r| !r.starts_with("FREQ=YEARLY"))
+            .expect("a rule")
+            .to_string()
+    }
+
+    /// RFC 5545, 3.3.10: UNTIL has the type of the start, and is in UTC
+    /// where the start names a zone.
+    #[test]
+    fn until_is_stored_in_the_form_of_the_start() {
+        for (start, until, stored) in [
+            // A date includes its whole day, in the event's zone.
+            ("2027-02-15T10:00", "20270301", "20270301T225959Z"),
+            ("2027-02-15T10:00", "20270215", "20270215T225959Z"),
+            ("2027-02-15T10:00", "20270301T100000", "20270301T090000Z"),
+            ("2027-02-15T10:00", "20270301T090000Z", "20270301T090000Z"),
+            ("2027-02-15", "20270301", "20270301"),
+            ("2027-02-15", "20270301T235959Z", "20270301"),
+        ] {
+            let mut e = event(start);
+            e.recurrence_rule = Some(format!("FREQ=WEEKLY;UNTIL={until}"));
+            let ics = new_event(&e, BERLIN, now()).unwrap();
+            assert_eq!(
+                rule_of(&ics),
+                format!("FREQ=WEEKLY;UNTIL={stored}"),
+                "{start} {until}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_that_ends_before_the_start_is_refused() {
+        for (start, until) in [
+            ("2027-02-15T10:00", "20270214"),
+            ("2027-02-15T10:00", "20270215T085959Z"),
+            ("2027-02-15", "20270214"),
+            ("2027-02-15", "20260101T000000Z"),
+        ] {
+            let mut e = event(start);
+            e.recurrence_rule = Some(format!("FREQ=WEEKLY;UNTIL={until}"));
+            assert!(
+                matches!(
+                    new_event(&e, BERLIN, now()),
+                    Err(ToolError::InvalidArgument(m)) if m.contains("UNTIL")
+                ),
+                "{start} {until}"
+            );
+        }
+    }
+
+    /// `THUNDERBIRD` (2027-01-15, 19:00 in Berlin) with this start and end
+    /// and this rule.
+    fn series(start: &str, end: &str, rule: &str) -> String {
+        let out: String = THUNDERBIRD
+            .split_inclusive("\r\n")
+            .map(|l| match l {
+                l if l.starts_with("DTSTART;") => format!("DTSTART{start}\r\nRRULE:{rule}\r\n"),
+                l if l.starts_with("DTEND;") => format!("DTEND{end}\r\n"),
+                l => l.to_string(),
+            })
+            .collect();
+        assert!(has(&out, &format!("RRULE:{rule}")), "{out}");
+        out
+    }
+
+    fn berlin_series(rule: &str) -> String {
+        series(
+            ";TZID=Europe/Berlin:20270115T100000",
+            ";TZID=Europe/Berlin:20270115T110000",
+            rule,
+        )
+    }
+
+    /// A new rule is held against the stored start.
+    #[test]
+    fn a_new_rule_takes_the_form_of_the_stored_start() {
+        let until = |rule: &str| EventInput {
+            recurrence_rule: Some(rule.into()),
+            ..Default::default()
+        };
+        let weekly = until("FREQ=WEEKLY;UNTIL=20270301");
+        let all_day = series(
+            ";VALUE=DATE:20270115",
+            ";VALUE=DATE:20270116",
+            "FREQ=DAILY;COUNT=2",
+        );
+        // A time without a zone has an UNTIL without one.
+        let floating = series(":20270115T100000", ":20270115T110000", "FREQ=DAILY;COUNT=2");
+        for (stored, expected) in [
+            (berlin_series("FREQ=DAILY;COUNT=2"), "20270301T225959Z"),
+            (all_day, "20270301"),
+            (floating, "20270301T235959"),
+        ] {
+            let out = patch_event(&stored, &weekly, true, BERLIN, now()).unwrap();
+            assert_eq!(rule_of(&out), format!("FREQ=WEEKLY;UNTIL={expected}"));
+        }
+        assert!(matches!(
+            patch_event(
+                &berlin_series("FREQ=DAILY;COUNT=2"),
+                &until("FREQ=WEEKLY;UNTIL=20270114"),
+                true,
+                BERLIN,
+                now()
+            ),
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+
+    /// Moving a series keeps its last day: an UNTIL at the time of the last
+    /// occurrence would otherwise cut that one off.
+    #[test]
+    fn a_moved_series_keeps_its_last_day() {
+        let moved = |start: &str, end: &str| EventInput {
+            start: Some(start.into()),
+            end: Some(end.into()),
+            ..Default::default()
+        };
+        let later = moved("2027-01-15T18:00", "2027-01-15T19:00");
+        for (rule, patch, expected) in [
+            // The last occurrence is on 1 March at 10:00, 09:00 in UTC.
+            (
+                "FREQ=DAILY;UNTIL=20270301T090000Z",
+                &later,
+                "FREQ=DAILY;UNTIL=20270301T225959Z",
+            ),
+            // Here it is on 28 February.
+            (
+                "FREQ=DAILY;UNTIL=20270301T085959Z",
+                &later,
+                "FREQ=DAILY;UNTIL=20270228T225959Z",
+            ),
+            (
+                "FREQ=DAILY;UNTIL=20270301T090000Z",
+                &moved("2027-01-15", "2027-01-16"),
+                "FREQ=DAILY;UNTIL=20270301",
+            ),
+            // Several times a day: only the caller knows the new end.
+            (
+                "FREQ=HOURLY;UNTIL=20270115T150000Z",
+                &moved("2027-01-15T11:00", "2027-01-15T11:30"),
+                "FREQ=HOURLY;UNTIL=20270115T150000Z",
+            ),
+            // A new length alone, and a rule without an UNTIL.
+            (
+                "FREQ=DAILY;UNTIL=20270301T090000Z",
+                &moved("2027-01-15T10:00", "2027-01-15T12:00"),
+                "FREQ=DAILY;UNTIL=20270301T090000Z",
+            ),
+            ("FREQ=DAILY;COUNT=3", &later, "FREQ=DAILY;COUNT=3"),
+        ] {
+            let out = patch_event(&berlin_series(rule), patch, true, BERLIN, now()).unwrap();
+            assert_eq!(rule_of(&out), expected, "{rule}");
+        }
+        assert!(
+            matches!(
+                patch_event(
+                    &berlin_series("FREQ=DAILY;UNTIL=20270301T090000Z"),
+                    &moved("2027-04-01T10:00", "2027-04-01T11:00"),
+                    true,
+                    BERLIN,
+                    now()
+                ),
+                Err(ToolError::InvalidArgument(m)) if m.contains("recurrence_rule")
+            ),
+            "a start after the end of the series"
         );
     }
 

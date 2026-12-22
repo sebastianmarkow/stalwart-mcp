@@ -313,6 +313,99 @@ async fn a_create_names_the_fields_it_set() {
     assert!(changed.get("set").is_none(), "{changed}");
 }
 
+/// The starts of the events with this summary, February to April 2027.
+async fn starts_of(c: &McpClient, summary: &str) -> Vec<String> {
+    let out = ok(
+        c,
+        "list_events",
+        json!({"from": "2027-02-01", "to": "2027-05-01", "text": summary}),
+    )
+    .await;
+    assert_eq!(out["truncated"], false, "{out}");
+    let events = out["events"].as_array().unwrap();
+    events
+        .iter()
+        .map(|e| e["start"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A series that ends at an UNTIL has all its occurrences up to it, also
+/// after it was moved to a later time.
+#[tokio::test]
+async fn a_series_runs_up_to_its_until() {
+    let (_s, c) = connect().await;
+    let work = collection_id(&c, "Work").await;
+    for (summary, start, zone, until, expected) in [
+        (
+            "Choir",
+            "2027-02-15T10:00",
+            "Europe/Berlin",
+            "20270301T090000Z",
+            &[
+                "2027-02-15T10:00:00+01:00",
+                "2027-02-22T10:00:00+01:00",
+                "2027-03-01T10:00:00+01:00",
+            ][..],
+        ),
+        (
+            "Pottery",
+            "2027-02-15T18:00",
+            "Asia/Tokyo",
+            "20270222",
+            &["2027-02-15T18:00:00+09:00", "2027-02-22T18:00:00+09:00"],
+        ),
+        // The server's zone is Berlin.
+        (
+            "Uplink",
+            "2027-02-15T10:00",
+            "UTC",
+            "20270222",
+            &["2027-02-15T10:00:00Z", "2027-02-22T10:00:00Z"],
+        ),
+    ] {
+        ok(
+            &c,
+            "create_event",
+            json!({
+                "collection_id": work, "summary": summary, "start": start, "time_zone": zone,
+                "recurrence_rule": format!("FREQ=WEEKLY;UNTIL={until}")
+            }),
+        )
+        .await;
+        assert_eq!(starts_of(&c, summary).await, expected, "{summary}");
+    }
+
+    let listed = ok(
+        &c,
+        "list_events",
+        json!({"from": "2027-02-15", "to": "2027-02-16", "text": "Choir"}),
+    )
+    .await;
+    let choir = &listed["events"][0];
+    let moved = ok(
+        &c,
+        "update_event",
+        json!({
+            "id": choir["id"], "etag": choir["etag"], "whole_series": true,
+            "start": "2027-02-15T18:00", "end": "2027-02-15T19:00"
+        }),
+    )
+    .await;
+    assert_eq!(
+        moved["changed"],
+        json!(["start", "end", "recurrence_rule"]),
+        "{moved}"
+    );
+    assert_eq!(
+        starts_of(&c, "Choir").await,
+        [
+            "2027-02-15T18:00:00+01:00",
+            "2027-02-22T18:00:00+01:00",
+            "2027-03-01T18:00:00+01:00"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn weekly_event_keeps_local_time_across_dst() {
     let (_s, c) = connect().await;

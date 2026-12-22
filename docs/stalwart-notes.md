@@ -660,10 +660,24 @@ floating and all-day times) and every object with an `RRULE`
 JMAP only [R].
 
 Expansion starts at 1,024 iterations and grows fourfold until the series has
-passed the end of the range, up to 1,048,576; a cut series yields a warning.
+passed the end of the range, up to 262,144; a cut series, or one with a rule
+`calcard` rejects, makes `list_events` say `truncated: true`.
 DST gap times move forward, fold times take the earlier offset (RFC 5545); a
 `TZID` that is neither an IANA/Windows name nor recognisable from its
 `VTIMEZONE` is shown as wall time without an offset [T].
+
+`calcard` expands a rule in local time and drops the `Z` of a date-time instead
+of converting it [T]: an `UNTIL` in UTC ended a series too early east of UTC
+and too late west of it, and a series that starts in UTC was read in the
+default zone. stalwart-mcp converts both before it expands [T]. Stalwart's own
+`time-range` filter may have the same fault [not tested]; the second query
+covers it.
+
+`UNTIL` is stored in the form of the start (RFC 5545, 3.3.10): a date for an
+all-day event, UTC for a timed one, where a date given includes that whole day
+[T]. A rule that ends before the event starts is `invalid_argument`. A series
+that is moved keeps its last day; one with several occurrences a day keeps its
+`UNTIL` as it is [T].
 
 ## Deleted items
 
