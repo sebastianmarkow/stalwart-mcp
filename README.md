@@ -48,7 +48,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
 3. **Create a key for each client:**
 
    ```sh
-   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.3 \
+   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.4 \
      keygen --name claude-ai --calendar write --tasks write --mail read
    ```
 
@@ -62,7 +62,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
      -p 127.0.0.1:8080:8080 \
      -v ./config.toml:/etc/stalwart-mcp/config.toml:ro \
      -v ./stalwart-app-password:/etc/stalwart-mcp/stalwart-app-password:ro \
-     ghcr.io/sebastianmarkow/stalwart-mcp:0.3
+     ghcr.io/sebastianmarkow/stalwart-mcp:0.4
    ```
 
    Inside the container, set `listen = "0.0.0.0:8080"`. The image is built for
@@ -77,8 +77,8 @@ You need a Stalwart account for the agents and a public host name with TLS.
    }
    ```
 
-   The server speaks HTTP/1.1, which proxies use by default for a plain HTTP
-   backend. `GET /healthz` answers `ok` without a key.
+   The server speaks HTTP/1.1; clients can use HTTP/2 to the proxy.
+   `GET /healthz` answers `ok` without a key.
 
 To build from source instead: `cargo build --release` (Rust 1.89 or newer).
 

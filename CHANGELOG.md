@@ -6,6 +6,74 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
+## [0.4.0] - 2026-12-22
+
+Fixes from a review of the whole project. Most of them concern results that
+left something out without saying so. The tools, their parameters and the
+shape of their results are the same as in 0.3.0.
+
+### Breaking changes
+
+Both concern the setup, and most setups are not affected.
+
+- **The server speaks HTTP/1.1 only.** A reverse proxy that was set up to
+  reach it over HTTP/2 without TLS (`h2c`) can no longer connect.
+  Migration: let the proxy use HTTP/1.1 for this backend. Clients can still
+  use HTTP/2 to the proxy.
+- **The same `sha256` in two `[[keys]]` entries is a configuration error**,
+  and the server does not start. Until now only the last of the two counted:
+  its access levels applied, and its name was logged.
+  Migration: run `keygen` once for each client.
+
+### Upgrading from 0.3.0
+
+Replace the binary or the image and restart. Ids, tool names, the app
+password's permissions and the command line did not change.
+
+### Changed
+
+- `update_task` reads a `due` or `start` without an offset in the server's
+  time zone, as `create_task` and the filters of `list_tasks` do. It used the
+  zone the task is stored in, which no result names: for a task that an app
+  had stored in UTC, "10:00" became 10:00 UTC. The task keeps the zone it is
+  stored in, and the field descriptions now say how a time is read.
+- `create_event` and `update_event` store the `UNTIL` of a rule in the form
+  the standard asks for: a date for an all-day event, else UTC. A date given
+  for a timed event includes that whole day. An `UNTIL` before the start of
+  the event is `invalid_argument`; such an event was stored and then never
+  listed.
+- A series that is moved keeps its last day. Moved to a later time of day, it
+  could lose its last occurrence.
+- `list_events` says `truncated: true` when a series has a rule it cannot
+  expand. That was only in the log.
+
+### Fixed
+
+- **Mail made with MJML was read as empty.** Many newsletters and shop mails
+  put their text in elements with `font-size:0px` and give each text a size of
+  its own; all of it was taken for hidden. Such text is now read where a
+  browser shows it. What stays hidden is described in
+  [docs/stalwart-notes.md](docs/stalwart-notes.md#text-a-reader-cannot-see).
+- Hidden text is recognised in two more cases: a font size of zero given
+  through the `font` shorthand (`font:0/0 a`), and a hiding declaration
+  followed by one a browser ignores as invalid (`font-size:0;font-size:12.px`).
+- **Recurring events with an end date** could miss their last occurrence in
+  time zones east of UTC and show one too many west of it.
+- **Recurring events stored in UTC** were listed at the wrong time, off by the
+  offset of the server's time zone, and their moved or removed occurrences
+  were not applied.
+- **Completed tasks could hide open ones.** With more tasks in a collection
+  than Stalwart returns for one query (2,000 by default), an open task could
+  be missing from `list_tasks`. It now asks Stalwart for tasks by status.
+- 256 idle HTTP/2 connections, opened without a key, made the server
+  unreachable for everyone else.
+- With no file descriptors left, the server used a full CPU core and wrote
+  tens of thousands of log lines a second. It now waits a second between
+  attempts.
+- `create_event` and `create_task` say so when no collection can hold the new
+  item. The message asked for a `collection_id` from an empty list.
+- Two links in `SECURITY.md` led nowhere.
+
 ## [0.3.0] - 2026-12-21
 
 Built from a second report by an agent using 0.2.0 through claude.ai. The aim
@@ -249,6 +317,7 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
+[0.4.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sebastianmarkow/stalwart-mcp/releases/tag/v0.1.0
