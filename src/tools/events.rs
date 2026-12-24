@@ -37,7 +37,7 @@ pub fn spec() -> ToolSpec {
             are exclusive: an event on 1 March ends on 2 March. get_item returns one event \
             in full. When truncated is true, events are missing: narrow the range.",
         super::Scope::Calendar(crate::config::Level::Read),
-        super::Hints::READ,
+        super::Hints::READ_CONTENT,
     )
 }
 

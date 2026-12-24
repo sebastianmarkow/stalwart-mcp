@@ -53,7 +53,7 @@ pub fn spec() -> ToolSpec {
             the next page with offset. If offset has reached total, Stalwart itself cut the \
             list: narrow it with status or collection_ids.",
         super::Scope::Tasks(crate::config::Level::Read),
-        super::Hints::READ,
+        super::Hints::READ_CONTENT,
     )
 }
 

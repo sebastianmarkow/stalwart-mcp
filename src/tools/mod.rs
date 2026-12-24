@@ -300,17 +300,24 @@ pub struct Hints {
     pub read_only: bool,
     pub destructive: bool,
     pub idempotent: bool,
-    /// The result holds content from outside the user's own data (mail
-    /// written by third parties).
+    /// The tool reads what people other than the user can write (mail,
+    /// invitations, shared calendars), or reaches them (sending). A tool
+    /// that only changes the account is closed, a mail tool too.
     pub open_world: bool,
 }
 
 impl Hints {
+    /// Reads the account's own structure: collections, mailboxes.
     pub const READ: Hints = Hints {
         read_only: true,
         destructive: false,
         idempotent: true,
         open_world: false,
+    };
+    /// Reads content that other people can write.
+    pub const READ_CONTENT: Hints = Hints {
+        open_world: true,
+        ..Hints::READ
     };
 }
 
@@ -685,10 +692,6 @@ mod tests {
         }
     }
 
-    fn is_mail(scope: Scope) -> bool {
-        matches!(scope, Scope::Mail(_))
-    }
-
     /// A mail tool that needs the level `mail`.
     fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
         spec(name, Scope::Mail(mail))
@@ -927,34 +930,34 @@ mod tests {
 
     /// What each tool tells a client about itself (the MCP annotations):
     /// whether it only reads, whether it can destroy, whether repeating it
-    /// is harmless. Mail tools return or take content from outside the
-    /// user's own data.
+    /// is harmless, and whether it is open to the world: it returns what
+    /// others can write, or it sends.
     #[test]
     fn every_tool_is_annotated_as_what_it_is() {
-        // (name, read_only, destructive, idempotent)
+        // (name, read_only, destructive, idempotent, open_world)
         let expected = [
-            ("list_collections", true, false, true),
-            ("list_events", true, false, true),
-            ("list_tasks", true, false, true),
-            ("get_item", true, false, true),
-            ("create_event", false, false, false),
-            ("create_task", false, false, false),
-            ("update_event", false, true, true),
-            ("update_task", false, true, true),
-            ("delete_item", false, true, true),
-            ("list_mailboxes", true, false, true),
-            ("search_emails", true, false, true),
-            ("get_email", true, false, true),
-            ("get_thread", true, false, true),
+            ("list_collections", true, false, true, false),
+            ("list_events", true, false, true, true),
+            ("list_tasks", true, false, true, true),
+            ("get_item", true, false, true, true),
+            ("create_event", false, false, false, false),
+            ("create_task", false, false, false, false),
+            ("update_event", false, true, true, false),
+            ("update_task", false, true, true, false),
+            ("delete_item", false, true, true, false),
+            ("list_mailboxes", true, false, true, false),
+            ("search_emails", true, false, true, true),
+            ("get_email", true, false, true, true),
+            ("get_thread", true, false, true, true),
             // A repeat makes a second draft.
-            ("create_draft", false, false, false),
-            ("delete_draft", false, true, false),
-            ("organize_email", false, true, true),
+            ("create_draft", false, false, false, false),
+            ("delete_draft", false, true, true, false),
+            ("organize_email", false, true, true, false),
             // Sent mail cannot be taken back; sending twice sends twice.
-            ("send_draft", false, true, false),
+            ("send_draft", false, true, false, true),
         ];
         assert_eq!(specs().len(), expected.len());
-        for (name, read_only, destructive, idempotent) in expected {
+        for (name, read_only, destructive, idempotent, open_world) in expected {
             let s = specs()
                 .iter()
                 .find(|s| s.name == name)
@@ -962,11 +965,10 @@ mod tests {
             assert!(!s.title.is_empty(), "{name}");
             let h = s.hints;
             assert_eq!(
-                (h.read_only, h.destructive, h.idempotent),
-                (read_only, destructive, idempotent),
+                (h.read_only, h.destructive, h.idempotent, h.open_world),
+                (read_only, destructive, idempotent, open_world),
                 "{name}"
             );
-            assert_eq!(h.open_world, is_mail(s.scope), "{name}");
         }
     }
 
@@ -1110,13 +1112,6 @@ mod tests {
             ToolError::UpstreamForbidden,
         ] {
             assert!(!changed_nothing(&unknown), "{unknown:?}");
-        }
-    }
-
-    #[test]
-    fn only_mail_tools_are_open_world() {
-        for s in specs() {
-            assert_eq!(s.hints.open_world, is_mail(s.scope), "{}", s.name);
         }
     }
 

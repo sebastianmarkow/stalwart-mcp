@@ -26,7 +26,7 @@ pub fn spec() -> ToolSpec {
             recurring event comes as the whole series: start and end are its first occurrence, \
             and list_events gives the dates of later ones. All-day end dates are exclusive.",
         super::Scope::Either(crate::config::Level::Read),
-        super::Hints::READ,
+        super::Hints::READ_CONTENT,
     )
 }
 

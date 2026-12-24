@@ -25,19 +25,14 @@ pub const MAX_SEARCH_LIMIT: u32 = 100;
 /// hold (`mail_write`), so a draft that can be sent is shown whole.
 pub(crate) const BODY_CHARS: usize = 30_000;
 
-/// Reads only, and the content comes from outside the user's own data.
-const MAIL_READ: Hints = Hints {
-    open_world: true,
-    ..Hints::READ
-};
-
 fn spec<A: schemars::JsonSchema>(
     name: &'static str,
     title: &'static str,
     description: &'static str,
+    hints: Hints,
 ) -> ToolSpec {
     let scope = super::Scope::Mail(MailAccess::Read);
-    ToolSpec::new::<A>(name, title, description, scope, MAIL_READ)
+    ToolSpec::new::<A>(name, title, description, scope, hints)
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -47,6 +42,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "List mailboxes",
             "List the account's mailboxes (mail folders) with their roles and message counts. \
              Pass an id as mailbox_id to search_emails.",
+            Hints::READ,
         ),
         spec::<SearchArgs>(
             "search_emails",
@@ -55,6 +51,7 @@ pub fn specs() -> Vec<ToolSpec> {
              it lists the newest mail. Junk is left out unless mailbox_id names it; a message \
              marked in_junk deserves extra distrust. When truncated is true, ask for the next \
              page with offset. get_email reads a message, get_thread a conversation.",
+            Hints::READ_CONTENT,
         ),
         spec::<GetEmailArgs>(
             "get_email",
@@ -64,6 +61,7 @@ pub fn specs() -> Vec<ToolSpec> {
              (attachment content cannot be read). An HTML message is reduced to text: markup \
              and link targets are lost, and text hidden by other means than an inline style \
              is not detected.",
+            Hints::READ_CONTENT,
         ),
         spec::<GetThreadArgs>(
             "get_thread",
@@ -72,6 +70,7 @@ pub fn specs() -> Vec<ToolSpec> {
              shortened and without the history it quotes at its end (quoted_trimmed); \
              get_email returns a full body. Of a long conversation, the newest messages \
              are returned.",
+            Hints::READ_CONTENT,
         ),
     ]
 }

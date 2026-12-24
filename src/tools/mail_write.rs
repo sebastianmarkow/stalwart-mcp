@@ -38,14 +38,15 @@ const CREATE_DRAFT: Hints = Hints {
     read_only: false,
     destructive: false,
     idempotent: false,
-    open_world: true,
+    open_world: false,
 };
 
+/// Repeating a deletion finds no draft and changes nothing.
 const DELETE_DRAFT: Hints = Hints {
     read_only: false,
     destructive: true,
-    idempotent: false,
-    open_world: true,
+    idempotent: true,
+    open_world: false,
 };
 
 /// Repeating an update leaves the message as the first one did.
@@ -53,7 +54,7 @@ const ORGANIZE_EMAIL: Hints = Hints {
     read_only: false,
     destructive: true,
     idempotent: true,
-    open_world: true,
+    open_world: false,
 };
 
 /// For keys that write mail.

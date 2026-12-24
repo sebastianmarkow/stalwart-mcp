@@ -104,6 +104,39 @@ async fn older_versions_are_still_served_through_initialize() {
     assert!(!tool_names(&c).await.is_empty());
 }
 
+/// Every tool says all four hints in `tools/list` as it goes over the wire,
+/// as booleans: a hint left out reads as its default in the specification,
+/// which is not what the tool does. No key sees every tool, so the lists of
+/// two are taken together, and a tool that neither sees fails here too.
+#[tokio::test]
+async fn every_listed_tool_has_all_four_hints() {
+    let s = server().await;
+    let mut listed = std::collections::BTreeMap::new();
+    for key in [&s.key, &s.mail_send_key] {
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+        let (status, out) = rpc(&s, Some(key), Some("2025-11-25"), list).await;
+        assert_eq!(status, 200, "{out}");
+        for tool in out["result"]["tools"].as_array().expect("tools") {
+            let name = tool["name"].as_str().expect("name").to_string();
+            listed.insert(name, tool["annotations"].clone());
+        }
+    }
+    for spec in stalwart_mcp::tools::specs() {
+        let name = spec.name;
+        let hints = listed
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        for (hint, value) in [
+            ("readOnlyHint", spec.hints.read_only),
+            ("destructiveHint", spec.hints.destructive),
+            ("idempotentHint", spec.hints.idempotent),
+            ("openWorldHint", spec.hints.open_world),
+        ] {
+            assert_eq!(hints[hint], json!(value), "{name}: {hint} in {hints}");
+        }
+    }
+}
+
 /// The Stalwart the integration tests start, unless `STALWART_IMAGE`
 /// names another: 1.3.2, pinned by digest.
 #[test]
