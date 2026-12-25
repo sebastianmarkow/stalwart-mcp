@@ -13,12 +13,13 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, KeyConfig};
 use crate::error::ToolError;
 use crate::tools::mail_confirm::{self, Answer, Question, Round};
 use crate::tools::{self, Caller, Ctx, Reply};
-use crate::usage;
+use crate::{upstream, usage};
 
 /// Longest a tool call may take; claude.ai gives up after 240 s.
 const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -64,11 +65,12 @@ fn text_result(text: String, is_error: bool) -> CallToolResponse {
     }
 }
 
-/// Whether this specification version has `input_required` results: one of
-/// the versions rmcp knows, from 2026-07-28 on. A version the library does
-/// not know (a string from a newer specification, or none at all) does not
-/// count: the server cannot tell what its results look like.
-fn has_input_required(version: &ProtocolVersion) -> bool {
+/// Whether this is one of the specification versions rmcp knows, from
+/// 2026-07-28 on: they have `input_required` results, and a client that
+/// disconnects cancels its call. A version the library does not know (a
+/// string from a newer specification, or none at all) does not count: the
+/// server cannot tell what it says.
+fn since_2026_07_28(version: &ProtocolVersion) -> bool {
     let known = ProtocolVersion::KNOWN_VERSIONS;
     let first = known
         .iter()
@@ -93,7 +95,7 @@ fn round(request: &CallToolRequestParams, context: &RequestContext<RoleServer>) 
     let has_input_required = context
         .meta
         .protocol_version()
-        .is_some_and(|v| has_input_required(&v));
+        .is_some_and(|v| since_2026_07_28(&v));
     let shows_forms = context
         .meta
         .client_capabilities()
@@ -195,9 +197,17 @@ impl ServerHandler for McpHandler {
         let arguments = request.arguments.unwrap_or_default();
         let params = usage::params(spec, &arguments);
         let started = std::time::Instant::now();
+        // Before 2026-07-28 a disconnect must not be taken for a
+        // cancellation: such a call has a token nobody cancels.
+        let version = context.meta.protocol_version();
+        let gone = match version.is_some_and(|v| since_2026_07_28(&v)) {
+            true => context.ct.clone(),
+            false => CancellationToken::new(),
+        };
         let run = async {
             let args = Value::Object(arguments);
             let run = tools::call(&self.ctx, caller, &request.name, args, round);
+            let run = upstream::until_gone(gone, run);
             match tokio::time::timeout(CALL_DEADLINE, run).await {
                 Ok(r) => r,
                 Err(_) => {
@@ -281,15 +291,15 @@ mod tests {
     }
 
     #[test]
-    fn input_required_needs_a_known_version_from_2026_07_28() {
-        assert!(has_input_required(&version("2026-07-28")));
+    fn only_known_versions_from_2026_07_28_count() {
+        assert!(since_2026_07_28(&version("2026-07-28")));
         for v in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
-            assert!(!has_input_required(&version(v)), "{v}");
+            assert!(!since_2026_07_28(&version(v)), "{v}");
         }
         // Later strings than any version rmcp knows, and strings that are no
         // version, sort above 2026-07-28 and still do not count.
         for v in ["2099-01-01", "2026-07-29", "zzz", "latest", ""] {
-            assert!(!has_input_required(&version(v)), "{v:?}");
+            assert!(!since_2026_07_28(&version(v)), "{v:?}");
         }
     }
 }

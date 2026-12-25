@@ -1,10 +1,12 @@
 //! What the CalDAV and JMAP clients share: how a request is sent to
 //! Stalwart with the app password, and when none is.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{Secret, StalwartConfig};
 use crate::error::ToolError;
@@ -129,6 +131,47 @@ impl Drop for Pass<'_> {
     }
 }
 
+/// A tool call that ends when its client goes away.
+struct Call {
+    gone: CancellationToken,
+    /// The call has begun a change and is finished whatever happens.
+    changing: Cell<bool>,
+}
+
+tokio::task_local! {
+    static CALL: Call;
+}
+
+/// Runs `call`. Once `gone` is cancelled it sends no further request to
+/// Stalwart and fails with `Cancelled`, unless it has begun a change: a
+/// sent message that stays in Drafts could be sent again.
+///
+/// A request on its way is not dropped. Its answer may be that the app
+/// password is wrong, and the latch has to hear of it.
+pub(crate) async fn until_gone<T>(gone: CancellationToken, call: impl Future<Output = T>) -> T {
+    let changing = Cell::new(false);
+    CALL.scope(Call { gone, changing }, call).await
+}
+
+/// Whether the running call may send one more request.
+fn still_wanted() -> Result<(), ToolError> {
+    let ended = CALL.try_with(|call| call.gone.is_cancelled() && !call.changing.get());
+    if ended.unwrap_or(false) {
+        return Err(ToolError::Cancelled);
+    }
+    Ok(())
+}
+
+/// The running call begins a change, unless its client has gone: from here
+/// on it is finished. A request that changes something does this by itself;
+/// a tool does it when it has to note the change before it is sent.
+pub(crate) fn begin_change() -> Result<(), ToolError> {
+    still_wanted()?;
+    // Outside `until_gone` there is no client to go away.
+    let _ = CALL.try_with(|call| call.changing.set(true));
+    Ok(())
+}
+
 /// Waits before retrying a request Stalwart refused for exceeding its
 /// concurrency limit (another client of the account may hold the slots).
 const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
@@ -155,6 +198,8 @@ pub(crate) struct Rules {
     pub(crate) forbidden_rejects_login: bool,
     /// A 503 is tried again like a concurrency limit.
     pub(crate) retry_unavailable: bool,
+    /// The request changes something at Stalwart.
+    pub(crate) changes: bool,
 }
 
 /// Stalwart's answer to a request, whatever its status.
@@ -226,8 +271,13 @@ impl Upstream {
             .acquire()
             .await
             .map_err(|_| ToolError::Upstream)?;
-        // Asked only now: the password may have been rejected while this
-        // request waited for its slot.
+        // Asked only now: while this request waited for its slot the client
+        // may have gone, or the password may have been rejected.
+        if rules.changes {
+            begin_change()?;
+        } else {
+            still_wanted()?;
+        }
         let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
         let resp = request(&self.http)
             .basic_auth(&self.user, Some(self.password.expose()))

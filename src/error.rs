@@ -31,6 +31,9 @@ pub enum ToolError {
         reason: &'static str,
         hint: String,
     },
+    /// The client went away before the call changed anything
+    /// (`upstream::until_gone`). Only the log sees it.
+    Cancelled,
 }
 
 impl ToolError {
@@ -39,7 +42,7 @@ impl ToolError {
     /// meanwhile (`conflict`), what the key may not do (`not_permitted`),
     /// what the server will not do (`refused`, with a reason), and what
     /// went wrong at Stalwart (`upstream_error`). The message says which
-    /// case of a code it is.
+    /// case of a code it is. A seventh, `cancelled`, reaches only the log.
     pub fn code(&self) -> &'static str {
         match self {
             ToolError::InvalidId | ToolError::InvalidArgument(_) => "invalid_argument",
@@ -50,6 +53,7 @@ impl ToolError {
             | ToolError::CalendarNotEnabled
             | ToolError::TasksNotEnabled => "not_permitted",
             ToolError::Refused { .. } => "refused",
+            ToolError::Cancelled => "cancelled",
             ToolError::Upstream
             | ToolError::UpstreamTooLarge
             | ToolError::UpstreamAuth
@@ -80,6 +84,7 @@ impl ToolError {
                     .into()
             }
             ToolError::Refused { hint, .. } => hint.clone(),
+            ToolError::Cancelled => "the client closed the connection".into(),
         }
     }
 
@@ -152,5 +157,7 @@ mod tests {
         // A refusal carries its reason, and no other error has one.
         assert_eq!(ToolError::refused("why", "hint").to_json()["reason"], "why");
         assert!(ToolError::NotFound.to_json().get("reason").is_none());
+        // For the log alone: the client this would go to has gone.
+        assert_eq!(ToolError::Cancelled.code(), "cancelled");
     }
 }

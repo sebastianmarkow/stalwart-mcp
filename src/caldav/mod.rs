@@ -451,6 +451,7 @@ impl CalDav {
             // about the change.
             forbidden_rejects_login: kind == Kind::Read,
             retry_unavailable: true,
+            changes: kind == Kind::Write,
         };
         let answer = self
             .upstream

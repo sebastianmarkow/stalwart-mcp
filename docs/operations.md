@@ -39,7 +39,7 @@ content of the call:
 | --- | --- |
 | `client` | the key's name |
 | `tool` | the tool called |
-| `outcome` | `ok`, or the error code; `reason` for refusals |
+| `outcome` | `ok`, or the error code; `reason` for refusals; `cancelled` when the client disconnected before anything changed |
 | `duration_ms`, `result_bytes` | time and size of the result |
 | `truncated`, `items` | whether the result was cut, and how many entries a list returned |
 | `params` | names of the arguments given, never their values |

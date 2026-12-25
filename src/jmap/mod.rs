@@ -108,7 +108,7 @@ impl Jmap {
             .url
             .join("/jmap/session")
             .map_err(|_| ToolError::Upstream)?;
-        let session = jmap.send(url, None).await?;
+        let session = jmap.send(url, None, false).await?;
         jmap.session = Session::read(&cfg.url, &session).inspect_err(|e| match e {
             ToolError::UpstreamAuth => {
                 tracing::warn!("the app password has no mail permissions in Stalwart")
@@ -167,6 +167,10 @@ impl Jmap {
     /// included: for a caller that has to tell a request Stalwart answered
     /// (an `Ok`, whatever the methods came to) from one it did not.
     pub async fn request(&self, calls: Vec<(&'static str, Value)>) -> Result<Value, ToolError> {
+        // Any method that is not known to only read counts as a change.
+        let changes = calls
+            .iter()
+            .any(|(name, _)| !(name.ends_with("/get") || name.ends_with("/query")));
         let method_calls: Vec<Value> = calls
             .into_iter()
             .enumerate()
@@ -178,17 +182,23 @@ impl Jmap {
             })
             .collect();
         let body = json!({"using": [CORE, MAIL, SUBMISSION], "methodCalls": method_calls});
-        self.send(self.session.api.clone(), Some(body.to_string()))
+        self.send(self.session.api.clone(), Some(body.to_string()), changes)
             .await
     }
 
     /// Sends a GET (no body) or a JSON POST and parses the JSON answer.
     /// 401 and 403 are `UpstreamAuth` and trip the latch. Bodies are
     /// parsed, never logged.
-    async fn send(&self, url: url::Url, body: Option<String>) -> Result<Value, ToolError> {
+    async fn send(
+        &self,
+        url: url::Url,
+        body: Option<String>,
+        changes: bool,
+    ) -> Result<Value, ToolError> {
         let rules = Rules {
             forbidden_rejects_login: true,
             retry_unavailable: false,
+            changes,
         };
         let answer = self
             .upstream

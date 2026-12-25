@@ -447,6 +447,7 @@ pub fn changed_nothing(e: &ToolError) -> bool {
             | ToolError::CalendarNotEnabled
             | ToolError::TasksNotEnabled
             | ToolError::ReadOnlyKey
+            | ToolError::Cancelled
     )
 }
 
@@ -1098,6 +1099,7 @@ mod tests {
             ToolError::CalendarNotEnabled,
             ToolError::TasksNotEnabled,
             ToolError::ReadOnlyKey,
+            ToolError::Cancelled,
         ] {
             assert!(changed_nothing(&nothing), "{nothing:?}");
         }

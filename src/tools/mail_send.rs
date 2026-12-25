@@ -13,6 +13,7 @@ use crate::config::AllowedRecipient;
 use crate::error::ToolError;
 use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 use crate::text::is_address;
+use crate::upstream::begin_change;
 
 /// Sent mail cannot be taken back, and sending twice sends twice.
 const SEND: Hints = Hints {
@@ -618,6 +619,9 @@ pub async fn send_draft(
         None => {}
     }
 
+    // The last moment at which a client that has gone stops the send: what
+    // follows notes the submission before it is made.
+    begin_change()?;
     // Counted before the submission. Whatever happens from here on, the
     // count stays, unless Stalwart answers that it did not take the mail.
     if !sends.take(ctx.today(), limit) {
