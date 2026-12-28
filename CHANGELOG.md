@@ -6,6 +6,55 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
+## [0.5.0] - 2026-12-28
+
+Contacts: an agent can look up, create, change and delete the contacts of the
+account. A key has no access to them until its configuration says so.
+
+### Upgrading from 0.4.0
+
+Replace the binary or the image and restart. Configuration, keys, ids and the
+app password's permissions stay as they are. Two changes below reach existing
+setups: the hints of some tools, and what happens when a client disconnects.
+
+To use contacts, give a key `contacts = "read"` or `"write"`, and the app
+password the permissions listed in
+[docs/security.md](docs/security.md#stalwart-permissions).
+
+### Added
+
+- **Five tools for contacts**: `search_contacts`, `get_contact`,
+  `create_contact`, `update_contact` and `delete_contact`, over CardDAV.
+  - A change rewrites only the lines of the fields it names. Photos, labels of
+    your own and an app's own fields stay byte for byte, which is checked
+    before anything is sent.
+  - Changes and deletions need the `etag` of a read. An edit made on a phone
+    in the meantime is a `conflict` and is not overwritten.
+  - A search finds parts of words, letters with accents however they are
+    stored, and phone numbers in any notation. With more than 2,000 contacts
+    in an address book it does not see all of them, and says `incomplete`.
+  - Contact groups are shown and not changed. Photos, nicknames, links, the
+    middle name, prefix and suffix cannot be set.
+  - Tested with Stalwart 1.3.2 and 1.4.0. How a real phone shows a changed
+    contact was not tested.
+- A level for contacts per key, `contacts = "none"` (the default), `"read"` or
+  `"write"`, and `keygen --contacts`. The daily limits count changes and
+  deletions of contacts with the others.
+
+### Changed
+
+- **The hints of seven tools say what the tool does.** Clients use them to
+  decide when to ask you first, so one may ask more or less often than before.
+  `list_events`, `list_tasks` and `get_item` are marked as returning text by
+  other people (`openWorldHint`), since invitations and shared calendars hold
+  such text. `list_mailboxes`, `create_draft`, `delete_draft` and
+  `organize_email` no longer are, since they work on the account alone.
+  `delete_draft` is also marked as safe to repeat.
+- **A call stops when its client disconnects**, for clients that speak MCP
+  2026-07-28, which asks for it. Before, a message whose client had gone was
+  still sent. A call that has begun a change is finished. A stopped one has the
+  outcome `cancelled` in the log and does not count toward the daily limits.
+
 ## [0.4.0] - 2026-12-22
 
 Fixes from a review of the whole project. Most of them concern results that
@@ -316,6 +365,7 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
+[0.5.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.1.0...v0.2.0
