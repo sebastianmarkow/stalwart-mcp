@@ -150,8 +150,9 @@ impl CalDav {
                 attempt.follow()
             }
         });
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
         let mut dav = CalDav {
-            upstream: Upstream::new(cfg, latch, MAX_IN_FLIGHT, redirects)?,
+            upstream: Upstream::new(cfg, latch, slots, redirects)?,
             base: cfg.url.clone(),
             home: String::new(),
         };

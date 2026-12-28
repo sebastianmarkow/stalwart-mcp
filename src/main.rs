@@ -32,6 +32,10 @@ enum Command {
         /// none.
         #[arg(long, value_enum, default_value_t)]
         tasks: stalwart_mcp::config::Level,
+        /// What the key may do with contacts: none, read or write. Default:
+        /// none.
+        #[arg(long, value_enum, default_value_t)]
+        contacts: stalwart_mcp::config::Level,
         /// What the key may do with mail: none, read, write (read, drafts,
         /// organise) or send (all of write, and sending drafts). Default:
         /// none.
@@ -46,13 +50,14 @@ fn main() -> ExitCode {
             name,
             calendar,
             tasks,
+            contacts,
             mail,
         } => {
             use stalwart_mcp::config::{Level, grants_nothing};
-            if grants_nothing(calendar, tasks, mail.unwrap_or_default()) {
+            if grants_nothing(calendar, tasks, contacts, mail.unwrap_or_default()) {
                 eprintln!(
                     "stalwart-mcp: this key grants nothing: \
-                     give it --calendar, --tasks or --mail"
+                     give it --calendar, --tasks, --contacts or --mail"
                 );
                 return ExitCode::FAILURE;
             }
@@ -61,7 +66,11 @@ fn main() -> ExitCode {
             println!(
                 "Add to the configuration:\n\n[[keys]]\nname = \"{name}\"\nsha256 = \"{hex}\""
             );
-            for (side, level) in [("calendar", calendar), ("tasks", tasks)] {
+            for (side, level) in [
+                ("calendar", calendar),
+                ("tasks", tasks),
+                ("contacts", contacts),
+            ] {
                 if level != Level::None {
                     println!("{side} = \"{}\"", level.as_str());
                 }

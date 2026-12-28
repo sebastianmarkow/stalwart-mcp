@@ -15,11 +15,38 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 /// Identities and submissions.
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 
-/// JMAP requests this server sends to Stalwart at once. With the CalDAV
-/// client's two, the server uses at most 3 of the 4 concurrent requests
-/// Stalwart allows one account.
-const MAX_IN_FLIGHT: usize = 1;
+/// JMAP requests this server sends to Stalwart at once, for mail and for
+/// contacts together. With the CalDAV client's two, the server uses at most
+/// 3 of the 4 concurrent requests Stalwart allows one account.
+pub(crate) const MAX_IN_FLIGHT: usize = 1;
+
+/// What a client is for. Stalwart names an account for each side by itself,
+/// and only when the app password has a permission for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Mail,
+    Contacts,
+}
+
+impl Side {
+    /// The capability whose primary account the client works on.
+    fn capability(self) -> &'static str {
+        match self {
+            Side::Mail => MAIL,
+            Side::Contacts => CONTACTS,
+        }
+    }
+
+    /// The capabilities its requests use.
+    fn using(self) -> &'static [&'static str] {
+        match self {
+            Side::Mail => &[CORE, MAIL, SUBMISSION],
+            Side::Contacts => &[CORE, CONTACTS],
+        }
+    }
+}
 
 /// A JMAP id as RFC 8620 defines it: 1 to 255 characters of
 /// `A-Z a-z 0-9 - _`. Checked before an id is sent anywhere.
@@ -46,11 +73,11 @@ impl Session {
     /// Reads the session. Only the path of `apiUrl` is used, joined onto
     /// `base`: the host in it is whatever the server calls itself, and the
     /// app password is never sent to a host named in a response.
-    fn read(base: &url::Url, session: &Value) -> Result<Session, ToolError> {
+    fn read(base: &url::Url, session: &Value, side: Side) -> Result<Session, ToolError> {
         // Stalwart names a primary account only for capabilities the
-        // credential may use: none for mail means the app password lacks
-        // the mail permissions.
-        let account_id = match &session["primaryAccounts"][MAIL] {
+        // credential may use: none for this side means the app password
+        // lacks its permissions.
+        let account_id = match &session["primaryAccounts"][side.capability()] {
             Value::Null if session["primaryAccounts"].is_object() => {
                 return Err(ToolError::UpstreamAuth);
             }
@@ -77,6 +104,7 @@ impl Session {
 }
 
 pub struct Jmap {
+    side: Side,
     upstream: Upstream,
     session: Session,
     roles: tokio::sync::Mutex<Option<(std::time::Instant, MailboxRoles)>>,
@@ -89,15 +117,28 @@ pub type MailboxRoles = Arc<Vec<(String, Option<String>)>>;
 const ROLES_KEPT: Duration = Duration::from_secs(60);
 
 impl Jmap {
-    /// Reads the session of the configured account. The latch is shared
-    /// with the caller: while it is tripped no request is sent.
+    /// A client for mail with request slots of its own.
     pub async fn connect_with(
         cfg: &StalwartConfig,
         latch: Arc<AuthLatch>,
     ) -> Result<Jmap, ToolError> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        Jmap::connect_for(Side::Mail, cfg, latch, slots).await
+    }
+
+    /// Reads the session of the configured account. The latch and the slots
+    /// are shared with the caller: while the latch is tripped no request is
+    /// sent, and each request holds a slot while it runs.
+    pub async fn connect_for(
+        side: Side,
+        cfg: &StalwartConfig,
+        latch: Arc<AuthLatch>,
+        slots: Arc<tokio::sync::Semaphore>,
+    ) -> Result<Jmap, ToolError> {
         let no_redirects = reqwest::redirect::Policy::none();
         let mut jmap = Jmap {
-            upstream: Upstream::new(cfg, latch, MAX_IN_FLIGHT, no_redirects)?,
+            side,
+            upstream: Upstream::new(cfg, latch, slots, no_redirects)?,
             session: Session {
                 account_id: String::new(),
                 api: cfg.url.clone(),
@@ -109,16 +150,19 @@ impl Jmap {
             .join("/jmap/session")
             .map_err(|_| ToolError::Upstream)?;
         let session = jmap.send(url, None, false).await?;
-        jmap.session = Session::read(&cfg.url, &session).inspect_err(|e| match e {
+        jmap.session = Session::read(&cfg.url, &session, side).inspect_err(|e| match e {
             ToolError::UpstreamAuth => {
-                tracing::warn!("the app password has no mail permissions in Stalwart")
+                tracing::warn!(
+                    ?side,
+                    "the app password has no permissions for this in Stalwart"
+                )
             }
             _ => tracing::warn!("unusable JMAP session from Stalwart"),
         })?;
         Ok(jmap)
     }
 
-    /// The account's id for mail.
+    /// The account's id for this side.
     pub fn account_id(&self) -> &str {
         &self.session.account_id
     }
@@ -181,7 +225,7 @@ impl Jmap {
                 json!([name, args, i.to_string()])
             })
             .collect();
-        let body = json!({"using": [CORE, MAIL, SUBMISSION], "methodCalls": method_calls});
+        let body = json!({"using": self.side.using(), "methodCalls": method_calls});
         self.send(self.session.api.clone(), Some(body.to_string()), changes)
             .await
     }
@@ -309,13 +353,23 @@ mod tests {
     #[test]
     fn api_path_ignores_session_host() {
         let base = url::Url::parse("https://mail.example.com").unwrap();
-        let facts = Session::read(&base, &session("https://other.example.net/jmap/")).unwrap();
+        let facts = Session::read(
+            &base,
+            &session("https://other.example.net/jmap/"),
+            Side::Mail,
+        )
+        .unwrap();
         assert_eq!(facts.api.as_str(), "https://mail.example.com/jmap/");
         assert_eq!(facts.account_id, "c");
         // Userinfo, port and scheme of the session's URL are ignored too.
-        let odd = Session::read(&base, &session("http://u:p@other.example.net:81/api/x")).unwrap();
+        let odd = Session::read(
+            &base,
+            &session("http://u:p@other.example.net:81/api/x"),
+            Side::Mail,
+        )
+        .unwrap();
         assert_eq!(odd.api.as_str(), "https://mail.example.com/api/x");
-        let relative = Session::read(&base, &session("/jmap/")).unwrap();
+        let relative = Session::read(&base, &session("/jmap/"), Side::Mail).unwrap();
         assert_eq!(relative.api.as_str(), "https://mail.example.com/jmap/");
     }
 
@@ -327,9 +381,27 @@ mod tests {
         let mut no_mail = session("/jmap/");
         no_mail["primaryAccounts"] = json!({"urn:ietf:params:jmap:principals": "c"});
         assert_eq!(
-            Session::read(&base, &no_mail).err(),
+            Session::read(&base, &no_mail, Side::Mail).err(),
             Some(ToolError::UpstreamAuth)
         );
+    }
+
+    /// Each side reads its own account, and one without the other is
+    /// enough for it.
+    #[test]
+    fn each_side_reads_its_own_account() {
+        let base = url::Url::parse("https://mail.example.com").unwrap();
+        let mut both = session("/jmap/");
+        both["primaryAccounts"][CONTACTS] = json!("d");
+        let account = |s: &Value, side| Session::read(&base, s, side).map(|s| s.account_id);
+        assert_eq!(account(&both, Side::Mail), Ok("c".into()));
+        assert_eq!(account(&both, Side::Contacts), Ok("d".into()));
+        let mut contacts = session("/jmap/");
+        contacts["primaryAccounts"] = json!({CONTACTS: "d"});
+        assert_eq!(account(&contacts, Side::Contacts), Ok("d".into()));
+        let no_account = Err(ToolError::UpstreamAuth);
+        assert_eq!(account(&contacts, Side::Mail), no_account);
+        assert_eq!(account(&session("/jmap/"), Side::Contacts), no_account);
     }
 
     #[test]
@@ -338,13 +410,13 @@ mod tests {
         let mut no_api = session("/jmap/");
         no_api.as_object_mut().unwrap().remove("apiUrl");
         assert_eq!(
-            Session::read(&base, &no_api).err(),
+            Session::read(&base, &no_api, Side::Mail).err(),
             Some(ToolError::Upstream)
         );
         let mut bad_account = session("/jmap/");
         bad_account["primaryAccounts"]["urn:ietf:params:jmap:mail"] = json!("../x");
         assert_eq!(
-            Session::read(&base, &bad_account).err(),
+            Session::read(&base, &bad_account, Side::Mail).err(),
             Some(ToolError::Upstream)
         );
     }

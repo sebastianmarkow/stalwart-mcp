@@ -16,7 +16,14 @@ use crate::tools::{Reply, ToolSpec};
 
 /// The top-level fields of a result that hold the entries of a list or a
 /// search.
-pub(crate) const LISTS: [&str; 5] = ["collections", "events", "tasks", "emails", "mailboxes"];
+pub(crate) const LISTS: [&str; 6] = [
+    "collections",
+    "events",
+    "tasks",
+    "contacts",
+    "emails",
+    "mailboxes",
+];
 
 /// Written for an argument the tool does not have: the client chooses
 /// names, so only those of the tool's own schema are logged.

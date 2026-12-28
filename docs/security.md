@@ -10,7 +10,7 @@ what each key may do, enforced by the server, not in filtering content.
 - One long random key per client, stored only as a SHA-256 hash.
 - Sent in `Authorization: Bearer <key>` (or the bare key), `X-Api-Key` or
   `X-Auth-Token`; never in the URL.
-- Each key has a calendar level, a tasks level and a mail level (see the
+- Each key has a calendar, a tasks, a contacts and a mail level (see the
   [README](../README.md#key-levels)). A key sees and can call only the tools
   its levels allow.
 - Stalwart's calendar permissions cover events and tasks alike, so the
@@ -26,6 +26,8 @@ keys, so give it the rows for every level any of your keys has:
 | For | Permissions |
 | --- | --- |
 | calendars and tasks | `authenticate`, `davCalPropFind`, `davCalGet`, `davCalQuery`, `davCalPut`, `davCalDelete` |
+| contacts `read` | `authenticate`, `jmapContactCardGet`, `jmapContactCardQuery` |
+| contacts `write` | the `read` row, plus `jmapAddressBookGet`, `jmapContactCardCreate`, `jmapContactCardUpdate`, `jmapContactCardDestroy` |
 | mail `read` | `authenticate`, `jmapMailboxGet`, `jmapEmailGet`, `jmapEmailQuery`, `jmapThreadGet` |
 | mail `write` | the `read` row, plus `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
 | mail `send` | the `read` and `write` rows, plus `emailSend`, `jmapEmailSubmissionCreate` |
@@ -85,6 +87,21 @@ passwords, expired ones included.
 - **Deletes are permanent.** Stalwart without its Enterprise archive keeps no
   copy, and this server keeps no user data between calls. An agent that may
   need an item again reads it first with `get_item` and `raw: true`.
+
+## Changes to contacts
+
+- **No lost edits.** Updates and deletes need the `etag` from `get_contact`.
+  If anyone changed the contact in the meantime, the call fails with
+  `conflict`.
+- **Nothing else changes.** What the tools don't show, such as a photo or an
+  app's own fields, stays. Stalwart writes the stored vCard anew, so its
+  formatting can change.
+- **Changes reach your devices.** A changed or deleted contact changes or goes
+  on every phone that syncs it. Deletes are permanent.
+- **Contacts and mail in one key.** A key that reads mail and changes contacts
+  lets a message try to replace someone's address or number. Keep
+  `update_contact` on "ask before each use", or give contacts a key of their
+  own. Contacts don't widen `send_allowed_recipients`.
 
 ## Mail
 
@@ -178,5 +195,5 @@ instruction hidden in a message, so:
   password can fetch any blob of the account whose id it knows.
   `jmapEmailDestroy` lets it destroy any email; the server uses it only on
   drafts.
-- Logs never contain keys, passwords or mail content (see
+- Logs never contain keys, passwords, or the content of mail or contacts (see
   [operations](operations.md#logs)).

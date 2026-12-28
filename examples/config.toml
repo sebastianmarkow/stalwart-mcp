@@ -31,9 +31,9 @@ allowed_origins = ["https://claude.ai"]
 
 # Per-key limits (defaults shown). writes_per_day counts
 # the calls that create or change something (create_event, update_event,
-# create_task, update_task, create_draft, organize_email); deletes_per_day
-# counts delete_item, delete_draft and moves into the trash or Junk
-# (organize_email). Reads are not counted.
+# create_task, update_task, create_contact, update_contact, create_draft,
+# organize_email); deletes_per_day counts delete_item, delete_contact,
+# delete_draft and moves into the trash or Junk (organize_email). Reads are not counted.
 # limits = { writes_per_day = 300, deletes_per_day = 50 }
 
 [stalwart]
@@ -80,6 +80,15 @@ tasks = "write"
 # sha256 = "3333333333333333333333333333333333333333333333333333333333333333"
 # calendar = "write"
 # tasks = "read"
+
+# A key for contacts, "none" (default), "read" or "write" like the other
+# sides. The app password needs the contacts permissions
+# (docs/security.md). A change reaches every device that syncs the contacts.
+#   stalwart-mcp keygen --name <name> --contacts write
+# [[keys]]
+# name = "contacts-agent"
+# sha256 = "4444444444444444444444444444444444444444444444444444444444444444"
+# contacts = "write"
 
 # A key that may also read mail (list_mailboxes, search_emails, get_email,
 # get_thread). Mail is off unless a key names a mail level, and the app

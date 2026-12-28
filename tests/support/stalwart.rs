@@ -69,6 +69,22 @@ pub const MAIL_SEND_PERMISSIONS: &[&str] = &[
     "jmapEmailSubmissionCreate",
 ];
 
+/// Permissions for the contacts level `read`, and nothing else.
+pub const CONTACTS_READ_PERMISSIONS: &[&str] =
+    &["authenticate", "jmapContactCardGet", "jmapContactCardQuery"];
+
+/// Permissions for the contacts level `write`: reading, creating, changing
+/// and deleting contacts.
+pub const CONTACTS_WRITE_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "jmapContactCardGet",
+    "jmapContactCardQuery",
+    "jmapAddressBookGet",
+    "jmapContactCardCreate",
+    "jmapContactCardUpdate",
+    "jmapContactCardDestroy",
+];
+
 /// A message stored with `import_email`.
 #[derive(Clone, Debug)]
 pub struct Imported {

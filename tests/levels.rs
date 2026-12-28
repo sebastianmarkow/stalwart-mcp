@@ -88,6 +88,41 @@ async fn mail_only_key_lists_no_calendar_tools() {
     assert_eq!(out["message"], "this key has no access to tasks");
 }
 
+const CONTACTS_READ_TOOLS: [&str; 2] = ["get_contact", "search_contacts"];
+const CONTACTS_WRITE_TOOLS: [&str; 3] = ["create_contact", "delete_contact", "update_contact"];
+
+/// Contacts are a side of their own: a key for them sees nothing else, and
+/// no other key sees them, whatever else it may do.
+#[tokio::test]
+async fn contacts_are_seen_by_keys_with_a_contacts_level_only() {
+    let s = offline().await;
+    let writer = client(&s, &s.contacts_key).await;
+    assert_eq!(
+        tool_names(&writer).await,
+        sorted(&[&CONTACTS_READ_TOOLS, &CONTACTS_WRITE_TOOLS])
+    );
+    for tool in ["list_events", "list_tasks", "get_item", "search_emails"] {
+        assert_eq!(error_of(&writer, tool).await, "not_permitted", "{tool}");
+    }
+    let reader = client(&s, &s.contacts_read_key).await;
+    assert_eq!(tool_names(&reader).await, sorted(&[&CONTACTS_READ_TOOLS]));
+    for tool in CONTACTS_WRITE_TOOLS {
+        let (_, out) = call(&reader, tool, json!({"id": "b", "etag": "x"})).await;
+        assert_eq!(out["error"], "not_permitted", "{tool}: {out}");
+        assert!(out["message"].as_str().unwrap().contains("no write level"));
+    }
+    for key in [&s.key, &s.mail_send_key, &s.mail_only_key] {
+        let c = client(&s, key).await;
+        let names = tool_names(&c).await;
+        assert!(!names.iter().any(|n| n.contains("contact")), "{names:?}");
+        for tool in CONTACTS_READ_TOOLS.iter().chain(&CONTACTS_WRITE_TOOLS) {
+            let (_, out) = call(&c, tool, json!({"id": "b", "etag": "x"})).await;
+            assert_eq!(out["error"], "not_permitted", "{tool}: {out}");
+            assert_eq!(out["message"], "this key has no access to contacts");
+        }
+    }
+}
+
 /// Keys with the same level on both sides.
 #[tokio::test]
 async fn keys_with_both_sides() {

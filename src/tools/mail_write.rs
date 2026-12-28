@@ -152,7 +152,7 @@ struct OrganizeEmailArgs {
 /// Whether a one-line field holds what it may not: control characters
 /// (line breaks among them), the line and paragraph separators (line
 /// breaks that are no control characters), or characters no reader sees.
-fn unprintable(text: &str) -> bool {
+pub(super) fn unprintable(text: &str) -> bool {
     let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
     text.chars().any(breaks) || has_invisible(text)
 }

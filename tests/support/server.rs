@@ -30,6 +30,10 @@ pub struct TestServer {
     pub mail_only_key: String,
     /// A key that writes events and only reads tasks.
     pub planner_key: String,
+    /// A key for contacts alone: contacts `write`.
+    pub contacts_key: String,
+    /// A key that reads contacts and nothing else.
+    pub contacts_read_key: String,
     _dir: tempfile::TempDir,
 }
 
@@ -98,6 +102,8 @@ pub async fn spawn_with(
     let (tasks_key, tasks_hash) = stalwart_mcp::keys::generate();
     let (mail_only_key, mail_only_hash) = stalwart_mcp::keys::generate();
     let (planner_key, planner_hash) = stalwart_mcp::keys::generate();
+    let (contacts_key, contacts_hash) = stalwart_mcp::keys::generate();
+    let (contacts_read_key, contacts_read_hash) = stalwart_mcp::keys::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let toml = format!(
@@ -118,7 +124,11 @@ pub async fn spawn_with(
          [[keys]]\nname = \"test-mail-only\"\nsha256 = \"{mail_only_hash}\"\n\
          mail = \"read\"\n\
          [[keys]]\nname = \"test-planner\"\nsha256 = \"{planner_hash}\"\n\
-         calendar = \"write\"\ntasks = \"read\"\n"
+         calendar = \"write\"\ntasks = \"read\"\n\
+         [[keys]]\nname = \"test-contacts\"\nsha256 = \"{contacts_hash}\"\n\
+         contacts = \"write\"\n\
+         [[keys]]\nname = \"test-contacts-reader\"\nsha256 = \"{contacts_read_hash}\"\n\
+         contacts = \"read\"\n"
     );
     std::fs::write(dir.path().join("config.toml"), toml).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
@@ -144,6 +154,8 @@ pub async fn spawn_with(
         tasks_key,
         mail_only_key,
         planner_key,
+        contacts_key,
+        contacts_read_key,
         _dir: dir,
     }
 }

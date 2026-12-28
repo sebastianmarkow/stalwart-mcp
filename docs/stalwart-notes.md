@@ -164,6 +164,44 @@ days ahead: Stalwart sends nothing for events that have ended [R].
 - A VALARM whose `SUMMARY` or `DESCRIPTION` contains `@email` is treated as an
   email alarm [R]; alarms stalwart-mcp writes say `Reminder`.
 
+## Contacts over JMAP
+
+RFC 9610 with JSContact cards (RFC 9553). Checked with 1.3.2 and 1.4.0, which
+behaved alike. `tests/contacts_tools.rs` holds the tests.
+
+- **Session.** An app password with contacts permissions only gets a session
+  whose `primaryAccounts` has `urn:ietf:params:jmap:contacts` and no mail
+  account [T]. One with mail permissions only is the other way round [T].
+- **Permissions**, exactly [T]: `jmapContactCardGet` and
+  `jmapContactCardQuery` to read; `jmapAddressBookGet` (for the default
+  address book), `jmapContactCardCreate`, `jmapContactCardUpdate` and
+  `jmapContactCardDestroy` to change.
+- **Search lags and matches whole words** [O]: of four contacts created one
+  after the other, the first was found by `ContactCard/query` at once and the
+  others after about a second. `müll` does not find `Müller`; `müll*` does.
+  `sort` takes `created` and `updated` only. `search_contacts` therefore reads
+  all contacts and matches them itself; 500 of them took 6 ms.
+- **`state` covers all contacts of the account**, and a change over CardDAV
+  moves it too [O]. `ifInState` with an older one is `stateMismatch`. When
+  another client changes the card while Stalwart does, the answer is
+  `notUpdated` with `forbidden` ("Another process modified this contact
+  card") [O]; both mean: read again.
+- **`ifInState` is not airtight** [O]: in 120 races per version between a JMAP
+  patch and a CardDAV `PUT` with `If-Match`, both were accepted 9 times
+  (1.4.0) and 7 times (1.3.2). The card then held both changes. A patch of a
+  whole list could undo the other change, so patches name single entries.
+- **The written-out name is separate**: a patch of `name/components` leaves
+  `name/full` (vCard `FN`) as it was [O]. `update_contact` sets both.
+- **A patch rewrites the vCard**: 3.0 becomes 4.0, and most lines get
+  `PROP-ID` or `JSCOMPS` parameters. Photos, `X-` properties and
+  `X-ABLabel` groups were still there [T]. Line breaks in a value are escaped,
+  so it cannot add a property [O]. How Apple's Contacts shows the rewritten
+  card was **not tested**.
+- A card may take 524,288 bytes (`tooLarge`) [O].
+- Apple's address books write a birthday without a year as 1604 with
+  `X-APPLE-OMIT-YEAR` (from its vCard format, not checked on a device); the
+  tools show it as `--MM-DD`, and write that form.
+
 ## Mail over JMAP
 
 The mail tools use JMAP (RFC 8620/8621) with the same app password as CalDAV.

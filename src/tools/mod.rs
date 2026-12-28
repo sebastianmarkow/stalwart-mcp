@@ -10,10 +10,12 @@
 //!   about it. What a key has no level for is not there for it.
 //! - `collections::shown`: which calendars and task lists a key sees.
 //!
-//! Mail has no second check: a key's mail level opens a tool or it does
-//! not, and an open tool works on all of the account's mail.
+//! Mail and contacts have no second check: a key's level opens a tool or
+//! it does not, and an open tool works on all of the account's mail or
+//! contacts.
 
 mod collections;
+mod contacts;
 mod events;
 pub(crate) mod item;
 mod mail;
@@ -31,7 +33,7 @@ use tokio::sync::OnceCell;
 use crate::caldav::{CalDav, Comp};
 use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
-use crate::jmap::Jmap;
+use crate::jmap::{Jmap, Side};
 use crate::upstream::AuthLatch;
 
 /// Shared state of all tool calls: configuration and the CalDAV and JMAP
@@ -49,7 +51,12 @@ pub struct Ctx {
     /// test says which.
     pub(crate) names: Box<dyn Fn() -> String + Send + Sync>,
     dav: OnceCell<CalDav>,
+    /// The JMAP client for mail, and the one for contacts: an app password
+    /// may have the permissions for one and not for the other.
     jmap: OnceCell<Jmap>,
+    contacts: OnceCell<Jmap>,
+    /// The request slots the two share.
+    jmap_slots: Arc<tokio::sync::Semaphore>,
     latch: Arc<AuthLatch>,
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
@@ -67,6 +74,7 @@ pub struct Caller<'a> {
     pub name: &'a str,
     pub calendar: Level,
     pub tasks: Level,
+    pub contacts: Level,
     pub mail: MailAccess,
 }
 
@@ -79,12 +87,14 @@ impl Caller<'_> {
                 name: &key.name,
                 calendar: key.calendar,
                 tasks: key.tasks,
+                contacts: key.contacts,
                 mail: key.mail,
             },
             None => Caller {
                 name: "",
                 calendar: Level::None,
                 tasks: Level::None,
+                contacts: Level::None,
                 mail: MailAccess::None,
             },
         }
@@ -92,7 +102,7 @@ impl Caller<'_> {
 
     /// Why this caller may not use the tool, if it may not.
     pub fn refusal(&self, spec: &ToolSpec) -> Option<ToolError> {
-        refusal(spec, self.calendar, self.tasks, self.mail)
+        refusal(spec, self.calendar, self.tasks, self.contacts, self.mail)
     }
 }
 
@@ -106,6 +116,8 @@ pub enum Scope {
     Calendar(Level),
     /// This level for tasks.
     Tasks(Level),
+    /// This level for contacts.
+    Contacts(Level),
     /// This level on either side: the tool works on events and on tasks,
     /// and checks what it is given against the side it belongs to.
     Either(Level),
@@ -225,6 +237,8 @@ impl Ctx {
             writes: Default::default(),
             dav: OnceCell::new(),
             jmap: OnceCell::new(),
+            contacts: OnceCell::new(),
+            jmap_slots: Arc::new(tokio::sync::Semaphore::new(crate::jmap::MAX_IN_FLIGHT)),
             latch: Arc::new(AuthLatch::default()),
             sending: Default::default(),
             confirm: mail_confirm::Signer::random(),
@@ -245,10 +259,23 @@ impl Ctx {
             .await
     }
 
+    /// The JMAP client for mail.
     pub async fn jmap(&self) -> Result<&Jmap, ToolError> {
         self.jmap
-            .get_or_try_init(|| Jmap::connect_with(&self.cfg.stalwart, self.latch.clone()))
+            .get_or_try_init(|| self.connect_jmap(Side::Mail))
             .await
+    }
+
+    /// The JMAP client for contacts.
+    pub async fn contacts(&self) -> Result<&Jmap, ToolError> {
+        self.contacts
+            .get_or_try_init(|| self.connect_jmap(Side::Contacts))
+            .await
+    }
+
+    async fn connect_jmap(&self, side: Side) -> Result<Jmap, ToolError> {
+        let (latch, slots) = (self.latch.clone(), self.jmap_slots.clone());
+        Jmap::connect_for(side, &self.cfg.stalwart, latch, slots).await
     }
 }
 
@@ -335,12 +362,14 @@ fn side(have: Level, need: Level, missing: ToolError) -> Option<ToolError> {
 }
 
 /// Why a key with these levels may not use the tool, if it may not. A mail
-/// tool depends on the mail level alone; every other tool on the calendar
-/// level, the tasks level, or one of the two.
+/// tool depends on the mail level alone, and a contacts tool on the
+/// contacts level; every other tool on the calendar level, the tasks
+/// level, or one of the two.
 pub fn refusal(
     spec: &ToolSpec,
     calendar: Level,
     tasks: Level,
+    contacts: Level,
     mail: MailAccess,
 ) -> Option<ToolError> {
     match spec.scope {
@@ -350,6 +379,7 @@ pub fn refusal(
         }
         Scope::Calendar(need) => side(calendar, need, ToolError::CalendarNotEnabled),
         Scope::Tasks(need) => side(tasks, need, ToolError::TasksNotEnabled),
+        Scope::Contacts(need) => side(contacts, need, ToolError::ContactsNotEnabled),
         // The better side decides; a key with neither has no calendar.
         Scope::Either(need) => side(calendar.max(tasks), need, ToolError::CalendarNotEnabled),
     }
@@ -453,6 +483,7 @@ pub fn changed_nothing(e: &ToolError) -> bool {
             | ToolError::MailNotEnabled
             | ToolError::CalendarNotEnabled
             | ToolError::TasksNotEnabled
+            | ToolError::ContactsNotEnabled
             | ToolError::ReadOnlyKey
             | ToolError::Cancelled
     )
@@ -613,6 +644,7 @@ pub fn specs() -> &'static [ToolSpec] {
         ]
         .into_iter()
         .chain(write::specs())
+        .chain(contacts::specs())
         .chain(mail::specs())
         .chain(mail_write::specs())
         .chain(std::iter::once(mail_send::spec()))
@@ -662,6 +694,11 @@ async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<
         "update_event" => write::update_event(ctx, caller, args).await,
         "update_task" => write::update_task(ctx, caller, args).await,
         "delete_item" => write::delete_item(ctx, caller, args).await,
+        "search_contacts" => contacts::search_contacts(ctx, args).await,
+        "get_contact" => contacts::get_contact(ctx, args).await,
+        "create_contact" => contacts::create_contact(ctx, args).await,
+        "update_contact" => contacts::update_contact(ctx, args).await,
+        "delete_contact" => contacts::delete_contact(ctx, args).await,
         "list_mailboxes" => mail::list_mailboxes(ctx, args).await,
         "search_emails" => mail::search_emails(ctx, args).await,
         "get_email" => mail::get_email(ctx, args).await,
@@ -692,6 +729,17 @@ mod tests {
         }
     }
 
+    /// As `super::refusal`, for a key without contacts: what the tests of
+    /// the other levels are about does not depend on it.
+    fn refusal(
+        spec: &ToolSpec,
+        calendar: Level,
+        tasks: Level,
+        mail: MailAccess,
+    ) -> Option<ToolError> {
+        super::refusal(spec, calendar, tasks, No, mail)
+    }
+
     /// A mail tool that needs the level `mail`.
     fn mail_spec(name: &'static str, mail: MailAccess) -> ToolSpec {
         spec(name, Scope::Mail(mail))
@@ -720,7 +768,7 @@ mod tests {
     fn every_tool_that_changes_data_declares_its_budget() {
         for spec in specs() {
             let expected = match spec.name {
-                "delete_item" | "delete_draft" => Some(Budget::Delete),
+                "delete_item" | "delete_contact" | "delete_draft" => Some(Budget::Delete),
                 "send_draft" => None,
                 _ if spec.hints.read_only => None,
                 _ => Some(Budget::Write),
@@ -945,6 +993,11 @@ mod tests {
             ("update_event", false, true, true, false),
             ("update_task", false, true, true, false),
             ("delete_item", false, true, true, false),
+            ("search_contacts", true, false, true, true),
+            ("get_contact", true, false, true, true),
+            ("create_contact", false, false, false, false),
+            ("update_contact", false, true, true, false),
+            ("delete_contact", false, true, true, false),
             ("list_mailboxes", true, false, true, false),
             ("search_emails", true, false, true, true),
             ("get_email", true, false, true, true),
@@ -1100,6 +1153,7 @@ mod tests {
             ToolError::MailNotEnabled,
             ToolError::CalendarNotEnabled,
             ToolError::TasksNotEnabled,
+            ToolError::ContactsNotEnabled,
             ToolError::ReadOnlyKey,
             ToolError::Cancelled,
         ] {
@@ -1171,6 +1225,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A contacts tool looks at the contacts level alone, and that level
+    /// opens no other tool.
+    #[test]
+    fn contacts_scope_follows_the_contacts_level() {
+        let not_enabled = Some(ToolError::ContactsNotEnabled);
+        for (need, contacts, expected) in [
+            (Read, No, not_enabled.clone()),
+            (Read, Read, None),
+            (Read, Write, None),
+            (Write, No, not_enabled),
+            (Write, Read, Some(ToolError::ReadOnlyKey)),
+            (Write, Write, None),
+        ] {
+            let tool = spec("c", Scope::Contacts(need));
+            for (other, mail) in [(No, MailAccess::None), (Write, MailAccess::Send)] {
+                assert_eq!(
+                    super::refusal(&tool, other, other, contacts, mail),
+                    expected,
+                    "need {need:?}, contacts {contacts:?}, others {other:?}"
+                );
+            }
+        }
+        let opened: Vec<&str> = specs()
+            .iter()
+            .filter(|s| super::refusal(s, No, No, Write, MailAccess::None).is_none())
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                "search_contacts",
+                "get_contact",
+                "create_contact",
+                "update_contact",
+                "delete_contact"
+            ]
+        );
     }
 
     #[test]
@@ -1268,6 +1361,11 @@ mod tests {
             ("list_collections", Scope::Either(Read)),
             ("get_item", Scope::Either(Read)),
             ("delete_item", Scope::Either(Write)),
+            ("search_contacts", Scope::Contacts(Read)),
+            ("get_contact", Scope::Contacts(Read)),
+            ("create_contact", Scope::Contacts(Write)),
+            ("update_contact", Scope::Contacts(Write)),
+            ("delete_contact", Scope::Contacts(Write)),
         ] {
             assert_eq!(scope_of(name), scope, "{name}");
         }
@@ -1275,13 +1373,16 @@ mod tests {
             assert!(
                 !matches!(
                     s.scope,
-                    Scope::Calendar(No) | Scope::Tasks(No) | Scope::Either(No)
+                    Scope::Calendar(No)
+                        | Scope::Tasks(No)
+                        | Scope::Contacts(No)
+                        | Scope::Either(No)
                 ),
                 "{}: a tool needs a level",
                 s.name
             );
         }
-        assert_eq!(specs().len(), 17, "a new tool is listed above");
+        assert_eq!(specs().len(), 22, "a new tool is listed above");
     }
 
     fn object(inner: &str) -> String {
@@ -1309,6 +1410,7 @@ mod tests {
             name: "test",
             calendar,
             tasks,
+            contacts: No,
             mail: MailAccess::Write,
         }
     }

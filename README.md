@@ -5,23 +5,25 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 An [MCP](https://modelcontextprotocol.io) server that gives AI agents access
-to your calendars, tasks and mail on a self-hosted
+to your calendars, tasks, contacts and mail on a self-hosted
 [Stalwart](https://stalw.art) server. It works with claude.ai custom
 connectors, Claude Code and other MCP clients.
 
-Calendars and tasks are reached over CalDAV, mail over JMAP. Each client gets
-its own API key with its own permissions, and the server enforces them.
+Calendars and tasks are reached over CalDAV, contacts and mail over JMAP. Each
+client gets its own API key with its own permissions, and the server enforces
+them.
 
 ## Features
 
 - **Calendars and tasks:** list, read, create, change and delete events and
   tasks; recurring events are expanded; time zones are handled.
+- **Contacts:** search, read, create, change and delete contacts.
 - **Mail:** search, read messages and threads, write drafts, mark, flag, move
   and trash mail, and send drafts.
 - **Per-key permissions:** separate `none` / `read` / `write` levels for the
-  calendar and for tasks, and `none` / `read` / `write` / `send` for mail.
-- **Safe changes:** every update needs the item's etag, edits touch only the
-  lines they change, invitations are never modified, and a recurring series
+  calendar, for tasks and for contacts, and `none` / `read` / `write` / `send` for mail.
+- **Safe changes:** every update needs the item's etag, edits touch only what
+  they change, invitations are never modified, and a recurring series
   is only changed when the agent says so.
 - **Guarded sending:** a recipient allowlist, a daily cap, a strict draft
   validator, and a confirmation form for the person where the client
@@ -123,12 +125,14 @@ The main ones:
 | calendar `write` | adds `create_event`, `update_event`, and `delete_item` for events |
 | tasks `read` | `list_tasks`, and `list_collections`, `get_item` for tasks |
 | tasks `write` | adds `create_task`, `update_task`, and `delete_item` for tasks |
+| contacts `read` | `search_contacts`, `get_contact` |
+| contacts `write` | adds `create_contact`, `update_contact`, `delete_contact` |
 | mail `read` | `list_mailboxes`, `search_emails`, `get_email`, `get_thread` |
 | mail `write` | adds `create_draft`, `delete_draft`, `organize_email` |
 | mail `send` | adds `send_draft` |
 
-The calendar and task levels are independent: a key with only `tasks =
-"write"` never sees an event. The mail levels build on each other.
+The calendar, tasks and contacts levels are independent: a key with only
+`tasks = "write"` never sees an event. The mail levels build on each other.
 
 ## Security
 
@@ -155,6 +159,8 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 - One Stalwart account per server.
 - A single occurrence of a recurring event can't be edited on its own.
 - Events with attendees are read-only.
+- Contact groups, photos and address books can't be changed; new contacts go
+  to the default address book.
 - Mail is plain text: HTML is converted to text, and drafts have no
   attachments.
 - A draft can't be edited: delete it and write a new one.

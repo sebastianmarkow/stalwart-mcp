@@ -37,13 +37,13 @@ TLS reverse proxy
    │  HTTP
 stalwart-mcp   key check, Host/Origin check, per-key levels and limits
    │  HTTPS, Basic auth with an app password
-Stalwart       CalDAV (calendars, tasks)   JMAP (mail)
+Stalwart       CalDAV (calendars, tasks)   JMAP (contacts, mail)
 ```
 
 One Rust binary built on [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
 (stateless Streamable HTTP, MCP 2026-07-28 and older), axum and reqwest.
 Tasks are only reachable over CalDAV in Stalwart, so calendars and tasks use
-CalDAV, mail uses JMAP. Both clients are built on one transport, each with a
+CalDAV, contacts and mail use JMAP. Both clients are built on one transport, each with a
 limit of its own on the requests it has in flight: 2 for CalDAV and 1 for
 JMAP, so at most 3 together (Stalwart allows 4 per account, shared with the
 user's other devices). The transport also retries when Stalwart is busy, caps
@@ -61,7 +61,7 @@ holds the login pause, which the two clients share.
   whose permissions are replaced by the short list its tools need, never
   with the account password. Without `calendarSchedulingSend` it cannot send
   invitations, whatever the server does.
-- **Levels.** A key has a calendar, a tasks and a mail level. Stalwart's
+- **Levels.** A key has a calendar, a tasks, a contacts and a mail level. Stalwart's
   permissions cannot separate events from tasks, so the server checks each
   key's level per tool and again per stored item, before it returns or
   changes anything. An item of a kind the key may not see is `not_found`,
@@ -95,6 +95,28 @@ holds the login pause, which the two clients share.
 - **Deletes are permanent.** Stalwart without its Enterprise archive keeps no
   copy. An in-memory undo was built and removed: it would have held user
   data, vanished on restart and failed across instances.
+
+## Contacts
+
+- **JMAP, not CardDAV.** Stalwart then does the vCard work, and a change is a
+  patch of what changes. The contacts client has a session of its own, since
+  an app password may have the permissions for contacts and not for mail, and
+  shares the one JMAP request slot with the mail client.
+- **Nothing is kept between calls.** JMAP has no etag for a single object,
+  only a state for all contacts of the account. The etag is therefore a
+  digest of the contact as Stalwart returns it: any server can check it, and
+  a change to another contact is no conflict.
+- **A change** reads the contact again, compares the etag, and sends its patch
+  on the condition that no contact changed since (`ifInState`). If one did,
+  it starts over, at most 8 times. A patch names single entries, not lists,
+  so a number added on a phone at that moment stays.
+- **Search runs here.** Stalwart's own finds a contact about a second after it
+  was written and matches whole words. An agent that looks before it creates
+  would make duplicates. The server reads the contacts for each search (at
+  most 5,000; `not_searched` counts the rest) and matches parts of words, and
+  phone numbers in any notation.
+- **What is not shown is named.** `other_fields` lists what a contact also
+  holds, such as a photo, and a change leaves it alone.
 
 ## Mail
 
@@ -153,6 +175,7 @@ before they are kept.
 | Retry-safe draft creation | Needed a lookup chain (derived Message-ID, HMAC, search windows) for a harmless duplicate |
 | Sender authentication results | Cannot be trusted for local or imported mail |
 | `update_draft` | One more tool on every turn's descriptions for a rare flow; delete and create do the same |
+| Contact groups, photos, address books | Rare for an agent, and each would be a tool or a field on every turn |
 | Attendees and invitations | Changing them sends mail; read-only is the safe default |
 
 ## Testing

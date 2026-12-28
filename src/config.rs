@@ -47,8 +47,8 @@ pub struct StalwartConfig {
     pub password: Secret,
 }
 
-/// What a client's key may do with one side, the calendar (events) or the
-/// tasks: nothing, read, or read and write. Ordered: a higher level
+/// What a client's key may do with one side, the calendar (events), the
+/// tasks or the contacts: nothing, read, or read and write. Ordered: a higher level
 /// includes the lower ones.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
@@ -81,8 +81,8 @@ pub enum LogFormat {
 }
 
 /// Whether a key with these levels may do nothing at all.
-pub fn grants_nothing(calendar: Level, tasks: Level, mail: MailAccess) -> bool {
-    calendar == Level::None && tasks == Level::None && mail == MailAccess::None
+pub fn grants_nothing(calendar: Level, tasks: Level, contacts: Level, mail: MailAccess) -> bool {
+    [calendar, tasks, contacts] == [Level::None; 3] && mail == MailAccess::None
 }
 
 /// What a client's key may do with mail. The levels are a ladder, in this
@@ -122,6 +122,8 @@ pub struct KeyConfig {
     pub calendar: Level,
     /// Level for tasks.
     pub tasks: Level,
+    /// Level for contacts.
+    pub contacts: Level,
     pub mail: MailAccess,
 }
 
@@ -226,11 +228,11 @@ struct RawMail {
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Calls that change data without deleting it (create_event,
-    /// update_event, create_task, update_task, create_draft, organize_email)
-    /// per key per UTC day.
+    /// update_event, create_task, update_task, create_contact, update_contact,
+    /// create_draft, organize_email) per key per UTC day.
     pub writes_per_day: u32,
-    /// Deletions (delete_item, delete_draft, organize_email into the trash
-    /// or Junk) per key per UTC day.
+    /// Deletions (delete_item, delete_contact, delete_draft, organize_email
+    /// into the trash or Junk) per key per UTC day.
     pub deletes_per_day: u32,
 }
 
@@ -296,6 +298,8 @@ struct RawKey {
     calendar: Level,
     #[serde(default)]
     tasks: Level,
+    #[serde(default)]
+    contacts: Level,
     #[serde(default)]
     mail: MailAccess,
 }
@@ -420,9 +424,9 @@ fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
                 existing.name, k.name
             )));
         }
-        if grants_nothing(k.calendar, k.tasks, k.mail) {
+        if grants_nothing(k.calendar, k.tasks, k.contacts, k.mail) {
             return Err(invalid(format!(
-                "key \"{}\" grants nothing: set calendar, tasks or mail",
+                "key \"{}\" grants nothing: set calendar, tasks, contacts or mail",
                 k.name
             )));
         }
@@ -431,6 +435,7 @@ fn keys(raw: Vec<RawKey>) -> Result<Vec<KeyConfig>, ConfigError> {
             sha256,
             calendar: k.calendar,
             tasks: k.tasks,
+            contacts: k.contacts,
             mail: k.mail,
         });
     }
@@ -737,7 +742,7 @@ mod tests {
             "",
             "mail = \"none\"",
             "calendar = \"none\"\ntasks = \"none\"",
-            "calendar = \"none\"\ntasks = \"none\"\nmail = \"none\"",
+            "calendar = \"none\"\ntasks = \"none\"\ncontacts = \"none\"\nmail = \"none\"",
         ] {
             let err = load(&bare_key(levels)).expect_err(levels).to_string();
             assert!(
@@ -745,8 +750,19 @@ mod tests {
                 "{levels:?}: {err}"
             );
             // What to set is named.
-            assert!(err.contains("calendar, tasks or mail"), "{levels:?}: {err}");
+            let sides = "calendar, tasks, contacts or mail";
+            assert!(err.contains(sides), "{levels:?}: {err}");
         }
+    }
+
+    /// The contacts level is one of its own: off unless a key names it.
+    #[test]
+    fn a_key_for_contacts_alone_is_accepted() {
+        let contacts_of = |levels| load(&bare_key(levels)).unwrap().keys[0].contacts;
+        assert_eq!(contacts_of("contacts = \"read\""), Level::Read);
+        assert_eq!(contacts_of("contacts = \"write\""), Level::Write);
+        assert_eq!(contacts_of("mail = \"send\""), Level::None);
+        assert!(load(&bare_key("contacts = \"send\"")).is_err());
     }
 
     #[test]

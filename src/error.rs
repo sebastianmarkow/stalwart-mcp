@@ -22,6 +22,9 @@ pub enum ToolError {
     /// The client's key has no tasks level and the tool or the item is
     /// about tasks.
     TasksNotEnabled,
+    /// The client's key has no contacts level and the tool is about
+    /// contacts.
+    ContactsNotEnabled,
     /// Stalwart refused the change (HTTP 403 on a write).
     UpstreamForbidden,
     /// The item changed since the caller read it (etag mismatch, HTTP 412).
@@ -51,7 +54,8 @@ impl ToolError {
             ToolError::ReadOnlyKey
             | ToolError::MailNotEnabled
             | ToolError::CalendarNotEnabled
-            | ToolError::TasksNotEnabled => "not_permitted",
+            | ToolError::TasksNotEnabled
+            | ToolError::ContactsNotEnabled => "not_permitted",
             ToolError::Refused { .. } => "refused",
             ToolError::Cancelled => "cancelled",
             ToolError::Upstream
@@ -78,6 +82,7 @@ impl ToolError {
             ToolError::MailNotEnabled => "this key has no access to mail".into(),
             ToolError::CalendarNotEnabled => "this key has no access to the calendar".into(),
             ToolError::TasksNotEnabled => "this key has no access to tasks".into(),
+            ToolError::ContactsNotEnabled => "this key has no access to contacts".into(),
             ToolError::UpstreamForbidden => "Stalwart refused this change".into(),
             ToolError::Conflict => {
                 "the item changed since you read it; read it again and retry with its new etag"
@@ -124,6 +129,7 @@ mod tests {
             (ToolError::MailNotEnabled, "not_permitted", "mail"),
             (ToolError::CalendarNotEnabled, "not_permitted", "calendar"),
             (ToolError::TasksNotEnabled, "not_permitted", "tasks"),
+            (ToolError::ContactsNotEnabled, "not_permitted", "contacts"),
             (ToolError::refused("why", "hint"), "refused", "hint"),
             (
                 ToolError::Upstream,

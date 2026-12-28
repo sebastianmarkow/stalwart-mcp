@@ -140,6 +140,8 @@ fn keygen_prints_the_levels() {
         &'static [&'static str],
         (Level, Level, MailAccess),
     );
+    let contacts = loaded(&keygen(&["--name", "k", "--contacts", "write"])).contacts;
+    assert_eq!(contacts, Write);
     let cases: [Case; 4] = [
         (
             &["--tasks", "write"],
@@ -162,7 +164,7 @@ fn keygen_prints_the_levels() {
         (
             &["--mail", "send"],
             &["mail = \"send\""],
-            &["calendar", "tasks"],
+            &["calendar", "tasks", "contacts"],
             (No, No, MailAccess::Send),
         ),
     ];
@@ -219,7 +221,7 @@ fn keygen_refuses_a_key_that_grants_nothing() {
 
 #[test]
 fn keygen_rejects_an_unknown_level() {
-    for flag in ["--calendar", "--tasks"] {
+    for flag in ["--calendar", "--tasks", "--contacts"] {
         let out = Command::new(env!("CARGO_BIN_EXE_stalwart-mcp"))
             .args(["keygen", "--name", "n", flag, "admin"])
             .output()
@@ -249,6 +251,13 @@ fn example_config_keys_load_when_uncommented() {
     std::fs::write(dir.path().join("stalwart-app-password"), "x").unwrap();
     std::fs::write(dir.path().join("config.toml"), uncommented.join("\n")).unwrap();
     let cfg = stalwart_mcp::config::Config::load(&dir.path().join("config.toml")).unwrap();
+    let contacts: Vec<&str> = cfg
+        .keys
+        .iter()
+        .filter(|k| k.contacts == Level::Write)
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(contacts, ["contacts-agent"]);
     let levels: Vec<(&str, Level, Level, MailAccess)> = cfg
         .keys
         .iter()
@@ -260,6 +269,7 @@ fn example_config_keys_load_when_uncommented() {
             ("claude-ai", Level::Write, Level::Write, MailAccess::None),
             ("task-agent", Level::None, Level::Write, MailAccess::None),
             ("planner", Level::Write, Level::Read, MailAccess::None),
+            ("contacts-agent", Level::None, Level::None, MailAccess::None),
             ("mail-reader", Level::None, Level::None, MailAccess::Read),
         ]
     );

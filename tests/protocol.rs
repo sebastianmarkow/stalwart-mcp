@@ -107,12 +107,12 @@ async fn older_versions_are_still_served_through_initialize() {
 /// Every tool says all four hints in `tools/list` as it goes over the wire,
 /// as booleans: a hint left out reads as its default in the specification,
 /// which is not what the tool does. No key sees every tool, so the lists of
-/// two are taken together, and a tool that neither sees fails here too.
+/// three are taken together, and a tool that none sees fails here too.
 #[tokio::test]
 async fn every_listed_tool_has_all_four_hints() {
     let s = server().await;
     let mut listed = std::collections::BTreeMap::new();
-    for key in [&s.key, &s.mail_send_key] {
+    for key in [&s.key, &s.contacts_key, &s.mail_send_key] {
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
         let (status, out) = rpc(&s, Some(key), Some("2025-11-25"), list).await;
         assert_eq!(status, 200, "{out}");

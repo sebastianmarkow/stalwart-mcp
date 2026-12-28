@@ -12,15 +12,16 @@ the conventions; each tool's own description says what it takes.
   carry `total`. Results stay under about 100,000 characters.
 - **Lists are short, single items are full.** A list row has what it takes to
   choose an item, including the `id` and the `etag` a change needs.
-  `get_item` and `get_email` return the whole item.
+  `get_item`, `get_contact` and `get_email` return the whole item. A row of
+  `search_contacts` has no `etag`: a contact is read before it is changed.
 - **Untrusted text.** Results that carry other people's text start with
   `content_warning`.
 - **Ids.** A calendar or task list is named by its path segment (`default`),
   an event or task by `<collection>/<name>`: the name it is stored under,
   without `.ics` (`default/dentist`). A name of another form is written
   whole after a `~` (`default/~dentist.vcs`). Items this server creates get
-  twelve random letters and digits (`default/Kq3ZxP0aB7tY`). Mail ids are
-  Stalwart's own. Ids are for passing back, not for building: take them from
+  twelve random letters and digits (`default/Kq3ZxP0aB7tY`). Contact and mail
+  ids are Stalwart's own. Ids are for passing back, not for building: take them from
   a result. A character Stalwart encodes in a name (a space, `%`, anything
   outside ASCII) stays encoded in the id (`default/caf%C3%A9`), and no other
   spelling of an id is accepted.
@@ -93,6 +94,29 @@ the priority. A new time for an event gives `start` and `end` together.
 
 Calling a create tool twice makes two items. After an error, look before
 calling again.
+
+## Contacts
+
+`search_contacts` lists contacts in the order of their names, with up to five
+email addresses and phone numbers each. `get_contact`, `create_contact` and
+`update_contact` return the contact in full:
+
+```json
+{"content_warning": "...", "id": "b", "etag": "954181724eda4c17d06b207ef99c62ba",
+ "name": "Ada Lovelace", "given_name": "Ada", "surname": "Lovelace", "organization": "Engines Ltd",
+ "email_addresses": [{"address": "ada@example.org", "label": "home"}],
+ "phones": [{"number": "+49 170 1234567", "label": "work mobile"}],
+ "birthday": "--12-10", "other_fields": ["media"]}
+```
+
+`name` is what the contact is called: its name, or else its organization,
+nickname or address. A birthday without a year is `--MM-DD`. `other_fields`
+names what the contact also holds and the result does not show. Fields are cut
+at 150 characters, the note at 8,000 (`note_truncated`), and lists at 20
+entries.
+
+`email_addresses`, `phones` and `addresses` replace the whole list. An entry
+given as it was read keeps everything stored with it.
 
 ## Mail
 

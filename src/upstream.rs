@@ -177,15 +177,15 @@ pub(crate) fn begin_change() -> Result<(), ToolError> {
 const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 /// One client's way to Stalwart: every request it sends goes through
-/// `send`, which holds what the two clients must do alike. At most
-/// `max_in_flight` of its requests run at once; none is sent while the
+/// `send`, which holds what the two clients must do alike. A request runs
+/// only while it holds one of the slots of `in_flight`; none is sent while the
 /// latch is closed; each carries the app password; the answer settles the
 /// latch; a body is read up to `MAX_RESPONSE_BYTES`; a request refused for
 /// Stalwart's concurrency limit is tried again.
 pub(crate) struct Upstream {
     http: reqwest::Client,
     latch: Arc<AuthLatch>,
-    in_flight: tokio::sync::Semaphore,
+    in_flight: Arc<tokio::sync::Semaphore>,
     user: String,
     password: Secret,
 }
@@ -218,13 +218,13 @@ impl Upstream {
     pub(crate) fn new(
         cfg: &StalwartConfig,
         latch: Arc<AuthLatch>,
-        max_in_flight: usize,
+        in_flight: Arc<tokio::sync::Semaphore>,
         redirects: reqwest::redirect::Policy,
     ) -> Result<Upstream, ToolError> {
         Ok(Upstream {
             http: http_client(cfg, redirects)?,
             latch,
-            in_flight: tokio::sync::Semaphore::new(max_in_flight),
+            in_flight,
             user: cfg.username.clone(),
             password: cfg.password.clone(),
         })
