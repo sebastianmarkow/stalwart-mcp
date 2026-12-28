@@ -33,29 +33,6 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_MESSAGE_ID_CHARS: usize = 256;
 /// Message ids a reply's `References` holds: the first and the newest.
 const MAX_REFERENCES: usize = 20;
-/// Every call writes a draft; repeating one writes a second.
-const CREATE_DRAFT: Hints = Hints {
-    read_only: false,
-    destructive: false,
-    idempotent: false,
-    open_world: false,
-};
-
-/// Repeating a deletion finds no draft and changes nothing.
-const DELETE_DRAFT: Hints = Hints {
-    read_only: false,
-    destructive: true,
-    idempotent: true,
-    open_world: false,
-};
-
-/// Repeating an update leaves the message as the first one did.
-const ORGANIZE_EMAIL: Hints = Hints {
-    read_only: false,
-    destructive: true,
-    idempotent: true,
-    open_world: false,
-};
 
 /// For keys that write mail.
 const MAIL_WRITE: Scope = Scope::Mail(crate::config::MailAccess::Write);
@@ -72,7 +49,7 @@ pub fn specs() -> Vec<ToolSpec> {
              name the recipients. Every call writes a draft: after an error, look in Drafts \
              (search_emails) before calling again.",
             MAIL_WRITE,
-            CREATE_DRAFT,
+            Hints::CREATE,
         )
         .budget(Budget::Write),
         ToolSpec::new::<IdArgs>(
@@ -80,7 +57,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Delete a draft",
             "Delete a draft for good. There is no undo. Only drafts can be deleted.",
             MAIL_WRITE,
-            DELETE_DRAFT,
+            Hints::CHANGE,
         )
         .budget(Budget::Delete),
         ToolSpec::new::<OrganizeEmailArgs>(
@@ -91,7 +68,7 @@ pub fn specs() -> Vec<ToolSpec> {
              A move takes the message out of every mailbox it was in; nothing is deleted. Give \
              at least one change.",
             MAIL_WRITE,
-            ORGANIZE_EMAIL,
+            Hints::CHANGE,
         )
         // A move into the trash or into Junk takes a deletion as well
         // (`organize_email`).

@@ -121,7 +121,6 @@ async fn a_new_contact_is_stored_and_found_at_once() {
     assert!(new.get("other_fields").is_none(), "{new}");
     assert_eq!(unset_fields(&new), [""; 0]);
 
-    // Stalwart's own search would not have it yet.
     for text in [
         "hopperton",
         "Grace compilers",
@@ -274,6 +273,8 @@ async fn a_group_is_shown_and_not_changed() {
         "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:keeps",
     ];
     phone_writes(s, "waders", &lines).await;
+    let listed = ok(&c, "search_contacts", json!({"text": "waders"})).await;
+    assert_eq!(listed["contacts"][0]["kind"], "group");
     let group = found(&c, "waders").await;
     assert_eq!(group["kind"], "group");
     for (tool, fields) in [

@@ -12,7 +12,7 @@ mod vcard;
 
 use self::card::{Address, Email, Fields, Found, Phone};
 use super::mail::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, off_the_runtime};
-use super::write::{CHANGE, CREATE, check_etag, check_given, normalised_etag};
+use super::write::{check_etag, check_given, normalised_etag};
 use super::{Budget, Ctx, Hints, Scope, ToolSpec, fit, parse};
 use crate::carddav::CardDav;
 use crate::config::Level;
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<ToolSpec> {
              an organization. Look with search_contacts first whether the contact is there \
              already. Every call creates one: after an error, look again before calling again.",
             write,
-            CREATE,
+            Hints::CREATE,
         )
         .budget(Budget::Write),
         ToolSpec::new::<UpdateArgs>(
@@ -61,11 +61,12 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change a contact",
             "Change fields of a contact. Fields left out or null stay as they are, and \
              everything else stored in the contact is kept. email_addresses, phones and addresses \
-             replace the whole list: to add one, give those of your read as well. Needs the \
-             etag from your read; after a conflict, read the contact again. A group (kind: \
-             group) cannot be changed or deleted.",
+             replace the whole list: to add one, give those of your read as well. A new \
+             given_name or surname changes name too, unless name is written in another way: \
+             see the result. Needs the etag from your read; after a conflict, read the \
+             contact again. A group (kind: group) cannot be changed or deleted.",
             write,
-            CHANGE,
+            Hints::CHANGE,
         )
         .budget(Budget::Write),
         ToolSpec::new::<DeleteArgs>(
@@ -74,7 +75,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Delete a contact for good, on every device that has it; there is no undo. Needs \
              the etag from your read; a conflict means the contact changed since.",
             write,
-            CHANGE,
+            Hints::CHANGE,
         )
         .budget(Budget::Delete),
     ]
@@ -274,7 +275,9 @@ pub async fn update_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
     };
     let dav = ctx.contacts().await?;
     let card = load_for_change(dav, &a.id, &a.etag).await?;
-    let Some(new) = card::changed(&card.text, &fields, ctx.now())? else {
+    let (stored, now) = (card.text.clone(), ctx.now());
+    let changed = off_the_runtime(move || card::changed(&stored, &fields, now)).await?;
+    let Some(new) = changed? else {
         return Ok(result(&a.id, &card));
     };
     let unchanged = Precondition::IfMatch(normalised_etag(&card.etag));

@@ -9,21 +9,6 @@ use crate::error::ToolError;
 use crate::ical_write::{self, EventInput, TaskInput, TaskStatus};
 use crate::{ical, ids};
 
-pub(super) const CREATE: Hints = Hints {
-    read_only: false,
-    destructive: false,
-    idempotent: false,
-    open_world: false,
-};
-/// Updates and deletes are conditional on the etag, so repeating one is
-/// harmless.
-pub(super) const CHANGE: Hints = Hints {
-    read_only: false,
-    destructive: true,
-    idempotent: true,
-    open_world: false,
-};
-
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct UpdateEventArgs {
@@ -170,7 +155,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 the item changed since. An item with attendees is refused, and a recurring \
                 one needs whole_series: true, which removes every occurrence.",
             Scope::Either(Level::Write),
-            CHANGE,
+            Hints::CHANGE,
         )
         .budget(super::Budget::Delete),
         ToolSpec::new::<UpdateEventArgs>(
@@ -180,7 +165,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 everything else stored in the event is kept. Needs the etag from your read; \
                 after a conflict, read the event again. An event with attendees is refused.",
             Scope::Calendar(Level::Write),
-            CHANGE,
+            Hints::CHANGE,
         )
         .budget(super::Budget::Write),
         ToolSpec::new::<UpdateTaskArgs>(
@@ -190,7 +175,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 left out or null stay as they are. Needs the etag from your read; after a \
                 conflict, read the task again.",
             Scope::Tasks(Level::Write),
-            CHANGE,
+            Hints::CHANGE,
         )
         .budget(super::Budget::Write),
         ToolSpec::new::<CreateEventArgs>(
@@ -201,7 +186,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 event has no attendees. The result's set names the fields stored. Every \
                 call creates one: after an error, look with list_events before calling again.",
             Scope::Calendar(Level::Write),
-            CREATE,
+            Hints::CREATE,
         )
         .budget(super::Budget::Write),
         ToolSpec::new::<CreateTaskArgs>(
@@ -211,7 +196,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 no alarm. The result's set names the fields stored. Every call creates one: \
                 after an error, look with list_tasks before calling again.",
             Scope::Tasks(Level::Write),
-            CREATE,
+            Hints::CREATE,
         )
         .budget(super::Budget::Write),
     ]
@@ -645,6 +630,23 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An item Stalwart returns without an etag is not changed, whatever
+    /// the caller says it read.
+    #[test]
+    fn a_change_needs_an_etag_from_stalwart_too() {
+        let of = |stored: &str, given: &str| {
+            let item = RawItem {
+                href: String::new(),
+                etag: stored.into(),
+                text: String::new(),
+            };
+            check_etag(&item, given)
+        };
+        assert_eq!(of("", "\"\""), Err(ToolError::Upstream));
+        assert_eq!(of("\"1\"", "2"), Err(ToolError::Conflict));
+        assert_eq!(of("\"1\"", "W/\"1\""), Ok(()));
+    }
 
     /// A client may send null for a field it leaves out: it reads as
     /// absent, though the schema no longer says "or null".

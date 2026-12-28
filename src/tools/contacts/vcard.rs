@@ -5,6 +5,8 @@
 //! label of the user's own as a line next to the one it names:
 //! `item1.TEL:…` and `item1.X-ABLabel:Boat`.
 
+use std::collections::HashSet;
+
 use calcard::vcard::VCard;
 
 use crate::content_lines::{self, Line, escape};
@@ -106,6 +108,8 @@ pub(super) fn unescape(value: &str) -> String {
     while let Some(c) = chars.next() {
         match (c, if c == '\\' { chars.next() } else { None }) {
             ('\\', Some('n' | 'N')) => out.push('\n'),
+            // Stalwart's own, for the line break of an old card.
+            ('\\', Some('r')) => {}
             ('\\', Some(c @ (',' | ';' | ':' | '\\'))) => out.push(c),
             ('\\', Some(other)) => out.extend(['\\', other]),
             _ => out.push(c),
@@ -156,6 +160,10 @@ impl Prop {
 
     fn in_group(&self, group: &str) -> bool {
         !group.is_empty() && self.group().eq_ignore_ascii_case(group)
+    }
+
+    fn about_another(&self) -> bool {
+        ABOUT_ANOTHER.contains(&self.name.as_str())
     }
 
     fn set_group(&mut self, group: &str) {
@@ -281,13 +289,12 @@ impl Card {
         entry.prop = prop;
     }
 
-    /// Replaces the line at `at`, or adds one. One without a value is
-    /// removed, or not added.
+    /// Replaces the line at `at`, or adds one. One that is left without a
+    /// value is removed.
     pub(super) fn put(&mut self, at: Option<usize>, prop: Prop) {
         match at {
             Some(at) if prop.value.is_empty() => self.remove(at),
             Some(at) => self.set(at, prop),
-            None if prop.value.is_empty() => {}
             None => self.added.push(prop),
         }
     }
@@ -296,14 +303,15 @@ impl Card {
     pub(super) fn remove(&mut self, at: usize) {
         let group = self.entries[at].prop.group().to_string();
         self.take(at);
-        let left: Vec<(usize, bool)> = self
-            .props()
-            .filter(|(_, p)| p.in_group(&group))
-            .map(|(at, p)| (at, ABOUT_ANOTHER.contains(&p.name.as_str())))
-            .collect();
-        if left.iter().all(|(_, about_another)| *about_another) {
-            left.into_iter().for_each(|(at, _)| self.take(at));
+        if group.is_empty() {
+            return;
         }
+        let left = || self.props().filter(|(_, p)| p.in_group(&group));
+        if left().any(|(_, p)| !p.about_another()) {
+            return;
+        }
+        let about_it: Vec<usize> = left().map(|(at, _)| at).collect();
+        about_it.into_iter().for_each(|at| self.take(at));
     }
 
     fn take(&mut self, at: usize) {
@@ -327,11 +335,9 @@ impl Card {
         label: Option<&str>,
     ) {
         // A label two lines share is not changed for one of them.
-        let shared = self.props().any(|(other, p)| {
-            Some(other) != at
-                && p.in_group(prop.group())
-                && !ABOUT_ANOTHER.contains(&p.name.as_str())
-        });
+        let shared = self
+            .props()
+            .any(|(other, p)| Some(other) != at && p.in_group(prop.group()) && !p.about_another());
         let old = self.own_label(prop);
         let old = match old {
             Some(_) if shared => {
@@ -361,10 +367,10 @@ impl Card {
 
     /// A group no line has, or had.
     fn free_group(&self) -> String {
-        let props = || self.entries.iter().map(|e| &e.prop).chain(&self.added);
+        let props = self.entries.iter().map(|e| &e.prop).chain(&self.added);
+        let taken: HashSet<String> = props.map(|p| p.group().to_ascii_lowercase()).collect();
         let mut names = (1..).map(|n| format!("item{n}"));
-        let free = names.find(|name| !props().any(|p| p.in_group(name)));
-        free.unwrap_or_default()
+        names.find(|n| !taken.contains(n)).unwrap_or_default()
     }
 
     pub(super) fn changed(&self) -> bool {
@@ -431,6 +437,8 @@ mod tests {
         assert_eq!(p.param("LABEL"), Some("Lane 1;\nBonn: \"x\""));
         assert_eq!(p.parts(), ["", "", r"a\;b", r"c\,d", "", "1", ""]);
         assert_eq!(unescape(r"a\;b\,c\\n\nd\N\x\"), "a;b,c\\n\nd\n\\x\\");
+        // Stalwart writes the carriage return of an old card like this.
+        assert_eq!(unescape(r"one\r\ntwo"), "one\ntwo");
     }
 
     #[test]

@@ -501,7 +501,7 @@ pub(in crate::tools) async fn off_the_runtime<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ToolError> {
     tokio::task::spawn_blocking(work).await.map_err(|_| {
-        tracing::warn!("rendering a message failed");
+        tracing::warn!("work on a thread of its own failed");
         ToolError::Upstream
     })
 }

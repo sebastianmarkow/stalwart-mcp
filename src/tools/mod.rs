@@ -349,6 +349,20 @@ impl Hints {
         open_world: true,
         ..Hints::READ
     };
+    /// Every call makes something new; repeating one makes a second.
+    pub const CREATE: Hints = Hints {
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    };
+    /// Changes or deletes what is there. Repeating it does nothing more: the
+    /// etag is spent, the draft is gone, the message is as it was asked for.
+    pub const CHANGE: Hints = Hints {
+        destructive: true,
+        idempotent: true,
+        ..Hints::CREATE
+    };
 }
 
 /// Why a key with the level `have` on one side may not do what needs

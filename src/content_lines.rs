@@ -1,6 +1,8 @@
 //! iCalendar and vCard text as content lines, for edits in place: every line
 //! an edit does not name keeps its stored bytes, folding included.
 
+use std::collections::HashMap;
+
 /// A content line: as it is stored, and with its folds undone.
 #[derive(Clone)]
 pub(crate) struct Line {
@@ -56,18 +58,24 @@ pub(crate) fn render(lines: &[Line]) -> String {
 /// Whether every line of `stored` is among `lines` byte for byte, but for
 /// those whose text is in `removed`.
 pub(crate) fn preserved(stored: &str, lines: &[Line], removed: &[String]) -> bool {
-    let mut kept: Vec<&str> = lines.iter().map(|l| l.raw.as_str()).collect();
-    let mut removed = removed.to_vec();
-    self::lines(stored).iter().all(|line| {
-        if let Some(i) = removed.iter().position(|r| *r == line.text) {
-            removed.swap_remove(i);
-        } else if let Some(i) = kept.iter().position(|k| *k == line.raw) {
-            kept.swap_remove(i);
-        } else {
-            return false;
-        }
-        true
-    })
+    let mut kept = counted(lines.iter().map(|l| l.raw.as_str()));
+    let mut removed = counted(removed.iter().map(String::as_str));
+    self::lines(stored)
+        .iter()
+        .all(|line| take(&mut removed, &line.text) || take(&mut kept, &line.raw))
+}
+
+/// How often each text is there.
+fn counted<'a>(texts: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut out = HashMap::new();
+    texts.for_each(|text| *out.entry(text).or_default() += 1);
+    out
+}
+
+/// Takes one `text` away, if there is one.
+fn take(from: &mut HashMap<&str, usize>, text: &str) -> bool {
+    let left = from.get_mut(text).filter(|n| **n > 0);
+    left.map(|n| *n -= 1).is_some()
 }
 
 /// Folds a content line at 75 octets (RFC 5545, 3.1; RFC 6350, 3.2).
@@ -100,4 +108,21 @@ pub(crate) fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of lines that are the same, each one counts.
+    #[test]
+    fn a_line_that_is_there_twice_is_missed_once() {
+        let left = |text: &str, removed: &[&str]| {
+            let removed: Vec<String> = removed.iter().map(|r| r.to_string()).collect();
+            preserved("A\r\nA\r\nB\r\n", &lines(text), &removed)
+        };
+        assert!(left("A\r\nB\r\nA\r\nNEW\r\n", &[]));
+        assert!(left("A\r\nB\r\n", &["A"]) && left("B\r\n", &["A", "A"]));
+        assert!(!left("A\r\nB\r\n", &[]) && !left("B\r\n", &["A"]));
+    }
 }

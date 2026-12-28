@@ -178,16 +178,17 @@ fn organization(card: &Card) -> (String, String) {
 /// Between the units of a department, where it has several.
 const UNITS: &str = "; ";
 
+fn nicknames(card: &Card) -> impl Iterator<Item = String> {
+    card.all("NICKNAME").flat_map(|(_, n)| values(&n.value))
+}
+
 /// What the contact is called: its name, or what stands in for one.
 fn display_name(card: &Card) -> String {
-    let nickname = card
-        .first("NICKNAME")
-        .and_then(|(_, n)| values(&n.value).next());
     let candidates = [
         text(card, "FN"),
         written_out(&name_parts(card)),
         organization(card).0,
-        nickname.unwrap_or_default(),
+        nicknames(card).next().unwrap_or_default(),
         text(card, "EMAIL"),
     ];
     let mut named = candidates
@@ -320,6 +321,8 @@ fn other_fields(card: &Card) -> Vec<String> {
         name_it(name);
     }
     for (name, shown) in [
+        ("N", 1),
+        ("FN", 1),
         ("ORG", 1),
         ("TITLE", 1),
         ("BDAY", 1),
@@ -331,6 +334,9 @@ fn other_fields(card: &Card) -> Vec<String> {
         if card.all(name).count() > shown {
             name_it(name);
         }
+    }
+    if nicknames(card).nth(LIST_MAX).is_some() {
+        name_it("NICKNAME");
     }
     out
 }
@@ -352,8 +358,7 @@ pub(super) fn contact(vcard: &str) -> Value {
     let (organization, department) = organization(&card);
     let name = name_parts(&card);
     let note = note(&card);
-    let nicknames = card.all("NICKNAME").flat_map(|(_, n)| values(&n.value));
-    let nicknames: Vec<String> = nicknames.take(LIST_MAX).map(|n| shown(&n)).collect();
+    let nicknames = nicknames(&card).take(LIST_MAX).map(|n| shown(&n));
     let links = card.all("URL").take(LIST_MAX);
     let mut out = json!({
         "name": display_name(&card),
@@ -362,7 +367,7 @@ pub(super) fn contact(vcard: &str) -> Value {
         "middle_name": shown(&name[MIDDLE]),
         "surname": shown(&name[SURNAME]),
         "suffix": shown(&name[SUFFIX]),
-        "nicknames": nicknames,
+        "nicknames": nicknames.collect::<Vec<_>>(),
         "organization": shown(&organization),
         "department": shown(&department),
         "job_title": shown(&text(&card, "TITLE")),
@@ -621,10 +626,7 @@ fn edit_list(card: &mut Card, list: &List, given: Vec<Given>) -> Result<(), Tool
             list.field
         )));
     }
-    let mut stored: Vec<_> = listed(card, list)
-        .map(|(at, prop, shown)| (at, shown, label(card, prop), prop.clone()))
-        .collect();
-    if stored.len() > LIST_MAX {
+    if listed(card, list).nth(LIST_MAX).is_some() {
         return Err(ToolError::refused(
             "too_many_entries",
             format!(
@@ -634,6 +636,9 @@ fn edit_list(card: &mut Card, list: &List, given: Vec<Given>) -> Result<(), Tool
             ),
         ));
     }
+    let mut stored: Vec<_> = listed(card, list)
+        .map(|(at, prop, shown)| (at, shown, label(card, prop), prop.clone()))
+        .collect();
     // Each entry is taken once, by the one given that is the same in all it
     // says: where a number is stored twice, neither gets the other's label.
     let mut same: Vec<Option<(usize, String, Prop)>> = given.iter().map(|_| None).collect();
@@ -687,6 +692,10 @@ fn only_word(text: &str, word: &str) -> Option<std::ops::Range<usize>> {
 /// name that change replaced where they stand. One that does not hold them
 /// stays as it is.
 fn follow(full: &str, old: &[String; 5], new: &[String; 5]) -> String {
+    // Chinese and Japanese names have no space between their parts.
+    if full == format!("{}{}", old[SURNAME], old[GIVEN]) {
+        return format!("{}{}", new[SURNAME], new[GIVEN]);
+    }
     let mut edits: Vec<_> = [GIVEN, SURNAME]
         .iter()
         .filter(|at| old[**at] != new[**at])
@@ -738,7 +747,10 @@ fn edit_name(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
     };
     let by_name = written_out(&new);
     let called_by_organization = !old_full.is_empty() && old_full == old_organization;
-    let new_full = if old_full == written_out(&old) || called_by_organization && !had_parts {
+    let new_full = if old_full.is_empty()
+        || old_full == written_out(&old)
+        || called_by_organization && !had_parts
+    {
         first_of(&by_name, organization)
     } else if called_by_organization {
         // A company that also has the name of a person.
@@ -1082,6 +1094,7 @@ mod tests {
             "ADR:;;;;;;",
             r"ORG:A\;B;C;D",
             "ORG:Second",
+            "N;ALTID=1;LANGUAGE=de:Schwan;Eva;;;",
             "KIND:org",
         ]));
         assert_eq!(out["name"], "Eve Maria Swan");
@@ -1103,7 +1116,7 @@ mod tests {
         );
         assert_eq!(
             (&out["kind"], &out["other_fields"]),
-            (&json!("org"), &json!(["org"]))
+            (&json!("org"), &json!(["n", "org"]))
         );
     }
 
@@ -1370,6 +1383,8 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let stored = card(&many);
         assert_eq!(contact(&stored)["other_fields"], json!(["email"]));
+        let nicknames = card(&[&format!("NICKNAME:{}", ["a"; 21].join(","))]);
+        assert_eq!(contact(&nicknames)["other_fields"], json!(["nickname"]));
         refused(&stored, json!({"email_addresses": []}), "too_many_entries");
 
         let line = format!("NOTE:{}", "y".repeat(NOTE_CHARS + 1));
@@ -1389,6 +1404,35 @@ mod tests {
             &["NOTE:a", "NOTE:b"],
             &["NOTE:c"],
         );
+    }
+
+    /// As many lines as Stalwart stores in one card (512 KiB): no edit looks
+    /// at all of them for each of them.
+    #[test]
+    fn a_card_of_many_lines_is_edited_in_time() {
+        let many = |line: fn(usize) -> String, n: usize| {
+            let lines: Vec<String> = (0..n).map(line).collect();
+            card(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let numbers = many(|_| "TEL:1".into(), 74_000);
+        let groups = many(|i| format!("item{i}.X-A:1"), 33_000);
+        let notes = many(|_| "NOTE:".into(), 74_000);
+        let grouped = many(|_| "a.NOTE:".into(), 58_000);
+        let started = std::time::Instant::now();
+        refused(&numbers, json!({"phones": []}), "too_many_entries");
+        let boat = json!({"phones": [{"number": "1", "label": "Boat"}]});
+        changes(
+            &card(&["FN:A"]),
+            boat.clone(),
+            &[],
+            &["item1.X-ABLabel:Boat", "item1.TEL:1"],
+        );
+        edited(&groups, boat);
+        edited(&notes, json!({"note": "x"}));
+        edited(&grouped, json!({"note": "x"}));
+        edited(&numbers, json!({"note": "x"}));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
@@ -1459,6 +1503,9 @@ mod tests {
             ("Wu;Li;;;", "Coach", Some(""), Some(""), "Coach"),
             ("Wu;Li;;;", "Li Wu", Some(""), None, "Wu"),
             (";Li;;;", "Li", None, Some("Wu"), "Li Wu"),
+            // Written without a space.
+            ("王;小明;;;", "王小明", None, Some("李"), "李小明"),
+            ("王;小明;;;", "王小明", Some("大"), None, "王大"),
         ] {
             let stored = card(&[&format!("N:{n}"), &format!("FN:{full}")]);
             let to = json!({"given_name": given, "surname": surname});
@@ -1475,6 +1522,25 @@ mod tests {
         ]);
         let new = &["N;LANGUAGE=zh:Wu;Mei;;;;x;y", "FN:Wu Mei"];
         assert_eq!(diff(&stored, json!({"given_name": "Mei"})).1, new);
+    }
+
+    /// Some apps store the parts of a name and not the whole of it.
+    #[test]
+    fn a_name_that_is_not_written_out_is_with_the_next_change_of_it() {
+        let stored = card(&["N:Lovelace;Ada;;;"]);
+        for (to, new) in [
+            (
+                json!({"surname": "Byron"}),
+                &["N:Byron;Ada;;;", "FN:Ada Byron"][..],
+            ),
+            (
+                json!({"organization": "Engines"}),
+                &["FN:Ada Lovelace", "ORG:Engines"],
+            ),
+            (json!({"note": "x"}), &["NOTE:x"]),
+        ] {
+            assert_eq!(diff(&stored, to).1, new);
+        }
     }
 
     #[test]

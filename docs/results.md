@@ -119,10 +119,14 @@ at 7,000 (`note_truncated`), and lists at 20 entries.
 
 `email_addresses`, `phones` and `addresses` replace the whole list. An entry
 given as it was read keeps everything stored with it, and its label also when
-that is left out; a corrected number or address is a new entry. A `note` that
-was truncated can be removed and not replaced (`refused`, `note_too_long`), and
-so it is with a list of more than 20 entries (`too_many_entries`). A group has
+that is left out; a corrected number or address is a new entry. A list of more
+than 20 entries can't be changed (`refused`, `too_many_entries`), and a `note`
+that was truncated can only be removed (`note_too_long`). A group has
 `kind: "group"` and is not changed or deleted (`contact_group`).
+
+A new `given_name` or `surname` changes `name` with it where `name` holds the
+old one. A name written out in another way (`ADA LOVELACE`, a nickname) stays,
+and the result shows it.
 
 `incomplete: true` in a search says that it did not reach every contact:
 Stalwart returned only part of them, or one is stored under a name that makes

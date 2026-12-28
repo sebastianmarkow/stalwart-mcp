@@ -185,7 +185,8 @@ tests.
   version=3.0` [T]. Types are merged (`TYPE=CELL,VOICE,pref`), a photo becomes a
   `data:` URI. Groups (`item1.TEL` with `item1.X-ABLabel`), `X-` lines and their
   parameters stay. A card read, changed in one line and stored again comes
-  back with only that line changed [T].
+  back with only that line changed [T]. One malformed line was found that is
+  not: of two `PREF` on a line, the second storing keeps one [O].
 - **Of two cards in one text the first is stored** [O].
 - **Birthdays without a year** are 1604 with `X-APPLE-OMIT-YEAR=1604` when they
   come from an Apple device; the parameter stays [T]. `update_contact` writes
