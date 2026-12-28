@@ -1,4 +1,4 @@
-//! What the CalDAV and JMAP clients share: how a request is sent to
+//! What the DAV and JMAP clients share: how a request is sent to
 //! Stalwart with the app password, and when none is.
 
 use std::cell::Cell;
@@ -16,7 +16,7 @@ use crate::error::ToolError;
 /// 100 a day). With one probe per pause this is 48 failed logins a day.
 pub const AUTH_FAILURE_PAUSE: Duration = Duration::from_secs(30 * 60);
 
-/// Remembers a rejected app password, shared by the CalDAV and JMAP
+/// Remembers a rejected app password, shared by the DAV and JMAP
 /// clients. While the pause lasts no request is sent. After it, exactly one
 /// request, the probe, is let through; the others are still refused until
 /// the probe has been accepted. A probe that is rejected starts the pause
@@ -177,7 +177,7 @@ pub(crate) fn begin_change() -> Result<(), ToolError> {
 const LIMIT_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 /// One client's way to Stalwart: every request it sends goes through
-/// `send`, which holds what the two clients must do alike. A request runs
+/// `send`, which holds what the clients must do alike. A request runs
 /// only while it holds one of the slots of `in_flight`; none is sent while the
 /// latch is closed; each carries the app password; the answer settles the
 /// latch; a body is read up to `MAX_RESPONSE_BYTES`; a request refused for
@@ -193,13 +193,25 @@ pub(crate) struct Upstream {
 /// What differs between requests.
 #[derive(Clone, Copy)]
 pub(crate) struct Rules {
-    /// A 403 says Stalwart refused the app password, as a 401 does. (To a
-    /// CalDAV write it says Stalwart refused the change.)
-    pub(crate) forbidden_rejects_login: bool,
+    /// What a 403 says.
+    pub(crate) forbidden: Forbidden,
     /// A 503 is tried again like a concurrency limit.
     pub(crate) retry_unavailable: bool,
     /// The request changes something at Stalwart.
     pub(crate) changes: bool,
+}
+
+/// What a 403 from Stalwart says.
+#[derive(Clone, Copy)]
+pub(crate) enum Forbidden {
+    /// Stalwart refused the app password, as with a 401.
+    RejectsLogin,
+    /// The same, if it has a body. Without one the app password is good and
+    /// lacks a permission: Stalwart does not count that as a failed login,
+    /// and the account's other tools go on.
+    RejectsLoginIfExplained,
+    /// It is the answer to this request.
+    Answer,
 }
 
 /// Stalwart's answer to a request, whatever its status.
@@ -279,7 +291,7 @@ impl Upstream {
             still_wanted()?;
         }
         let pass = self.latch.enter().ok_or(ToolError::UpstreamAuth)?;
-        let resp = request(&self.http)
+        let mut resp = request(&self.http)
             .basic_auth(&self.user, Some(self.password.expose()))
             .send()
             .await
@@ -290,9 +302,16 @@ impl Upstream {
         let status = resp.status();
         // A 403 for the credential counts toward Stalwart's ban like a 401
         // (e.g. an allowedIps mismatch): pause too.
-        if status == StatusCode::UNAUTHORIZED
-            || (status == StatusCode::FORBIDDEN && rules.forbidden_rejects_login)
-        {
+        let rejected = match (status, rules.forbidden) {
+            (StatusCode::UNAUTHORIZED, _) => true,
+            (StatusCode::FORBIDDEN, Forbidden::RejectsLogin) => true,
+            (StatusCode::FORBIDDEN, Forbidden::RejectsLoginIfExplained) => {
+                let start = resp.chunk().await.map_err(|_| ToolError::Upstream)?;
+                start.is_some_and(|bytes| !bytes.is_empty())
+            }
+            _ => false,
+        };
+        if rejected {
             tracing::warn!(%status, "Stalwart rejected the app password; pausing calls to it");
             pass.rejected();
             return Err(ToolError::UpstreamAuth);

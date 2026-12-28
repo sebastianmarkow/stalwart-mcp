@@ -6,6 +6,7 @@ use quick_xml::reader::NsReader;
 
 pub const DAV: &str = "DAV:";
 pub const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
+pub const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 
 #[derive(Debug, Default, Clone)]
 pub struct Element {

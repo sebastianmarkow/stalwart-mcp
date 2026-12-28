@@ -8,6 +8,7 @@ use calcard::icalendar::{
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 
+use crate::content_lines::{self, Line, escape};
 use crate::error::ToolError;
 use crate::ical;
 
@@ -72,28 +73,12 @@ fn stamp(t: DateTime<Utc>) -> String {
     t.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// TEXT value escaping (RFC 5545, 3.3.11).
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            ';' => out.push_str("\\;"),
-            ',' => out.push_str("\\,"),
-            '\n' => out.push_str("\\n"),
-            '\r' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// A content line for a TEXT property.
 fn text_line(name: &str, value: &str) -> String {
     format!("{name}:{}", escape(value))
 }
 
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     let bytes: [u8; 16] = rand::random();
     format!("{}@stalwart-mcp", crate::keys::hex(&bytes))
 }
@@ -441,28 +426,6 @@ struct Doc {
     kind: &'static str,
 }
 
-#[derive(Clone)]
-struct Line {
-    raw: String,
-    text: String,
-}
-
-/// Folds a content line at 75 octets (RFC 5545, 3.1).
-fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut width = 0;
-    for ch in text.chars() {
-        let len = ch.len_utf8();
-        if width + len > 75 {
-            out.push_str("\r\n ");
-            width = 1;
-        }
-        out.push(ch);
-        width += len;
-    }
-    out
-}
-
 fn line_name(text: &str) -> String {
     text.split([':', ';'])
         .next()
@@ -482,37 +445,15 @@ fn is_end(text: &str) -> bool {
 
 impl Doc {
     fn new(ics: &str, kind: &'static str) -> Doc {
-        let mut lines: Vec<Line> = Vec::new();
-        for phys in ics.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
-            if phys.is_empty() {
-                continue;
-            }
-            match (phys.starts_with([' ', '\t']), lines.last_mut()) {
-                (true, Some(last)) => {
-                    last.raw.push_str("\r\n");
-                    last.raw.push_str(phys);
-                    last.text.push_str(&phys[1..]);
-                }
-                _ => lines.push(Line {
-                    raw: phys.to_string(),
-                    text: phys.to_string(),
-                }),
-            }
-        }
         Doc {
-            lines,
+            lines: content_lines::lines(ics),
             removed: Vec::new(),
             kind,
         }
     }
 
     fn render(&self) -> String {
-        let mut out = String::new();
-        for l in &self.lines {
-            out.push_str(&l.raw);
-            out.push_str("\r\n");
-        }
-        out
+        content_lines::render(&self.lines)
     }
 
     /// Nesting depth of each line; a BEGIN/END line has the depth of the
@@ -580,10 +521,7 @@ impl Doc {
             .into_iter()
             .filter(|i| line_name(&self.lines[*i].text) == name)
             .collect();
-        let new = Line {
-            raw: fold(&text),
-            text,
-        };
+        let new = Line::new(text);
         match same.split_first() {
             Some((first, rest)) => {
                 self.removed.push(self.lines[*first].text.clone());
@@ -735,18 +673,9 @@ impl Doc {
     /// The edited text, after checking that every stored line no edit
     /// removed or replaced is still there byte for byte.
     fn finish(self, original: &str) -> Result<String, ToolError> {
-        let before = Doc::new(original, self.kind);
-        let mut kept: Vec<&str> = self.lines.iter().map(|l| l.raw.as_str()).collect();
-        let mut removed = self.removed.clone();
-        for line in &before.lines {
-            if let Some(i) = removed.iter().position(|r| *r == line.text) {
-                removed.swap_remove(i);
-            } else if let Some(i) = kept.iter().position(|k| *k == line.raw) {
-                kept.swap_remove(i);
-            } else {
-                tracing::error!("preservation check failed; write refused");
-                return Err(ToolError::Upstream);
-            }
+        if !content_lines::preserved(original, &self.lines, &self.removed) {
+            tracing::error!("preservation check failed; write refused");
+            return Err(ToolError::Upstream);
         }
         Ok(self.render())
     }

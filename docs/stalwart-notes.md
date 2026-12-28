@@ -164,43 +164,47 @@ days ahead: Stalwart sends nothing for events that have ended [R].
 - A VALARM whose `SUMMARY` or `DESCRIPTION` contains `@email` is treated as an
   email alarm [R]; alarms stalwart-mcp writes say `Reminder`.
 
-## Contacts over JMAP
+## Contacts over CardDAV
 
-RFC 9610 with JSContact cards (RFC 9553). Checked with 1.3.2 and 1.4.0, which
-behaved alike. `tests/contacts_tools.rs` holds the tests.
+RFC 6352. Checked with 1.3.2 and 1.4.0; `tests/contacts_tools.rs` holds the
+tests.
 
-- **Session.** An app password with contacts permissions only gets a session
-  whose `primaryAccounts` has `urn:ietf:params:jmap:contacts` and no mail
-  account [T]. One with mail permissions only is the other way round [T].
-- **Permissions**, exactly [T]: `jmapContactCardGet` and
-  `jmapContactCardQuery` to read; `jmapAddressBookGet` (for the default
-  address book), `jmapContactCardCreate`, `jmapContactCardUpdate` and
-  `jmapContactCardDestroy` to change.
-- **Search lags and matches whole words** [O]: of four contacts created one
-  after the other, the first was found by `ContactCard/query` at once and the
-  others after about a second. `müll` does not find `Müller`; `müll*` does.
-  `sort` takes `created` and `updated` only. `search_contacts` therefore reads
-  all contacts and matches them itself; 500 of them took 6 ms.
-- **`state` covers all contacts of the account**, and a change over CardDAV
-  moves it too [O]. `ifInState` with an older one is `stateMismatch`. When
-  another client changes the card while Stalwart does, the answer is
-  `notUpdated` with `forbidden` ("Another process modified this contact
-  card") [O]; both mean: read again.
-- **`ifInState` is not airtight** [O]: in 120 races per version between a JMAP
-  patch and a CardDAV `PUT` with `If-Match`, both were accepted 9 times
-  (1.4.0) and 7 times (1.3.2). The card then held both changes. A patch of a
-  whole list could undo the other change, so patches name single entries.
-- **The written-out name is separate**: a patch of `name/components` leaves
-  `name/full` (vCard `FN`) as it was [O]. `update_contact` sets both.
-- **A patch rewrites the vCard**: 3.0 becomes 4.0, and most lines get
-  `PROP-ID` or `JSCOMPS` parameters. Photos, `X-` properties and
-  `X-ABLabel` groups were still there [T]. Line breaks in a value are escaped,
-  so it cannot add a property [O]. How Apple's Contacts shows the rewritten
-  card was **not tested**.
-- A card may take 524,288 bytes (`tooLarge`) [O].
-- Apple's address books write a birthday without a year as 1604 with
-  `X-APPLE-OMIT-YEAR` (from its vCard format, not checked on a device); the
-  tools show it as `--MM-DD`, and write that form.
+- **Discovery.** `/.well-known/carddav` redirects to `/dav/card/`, which answers
+  any login that Stalwart accepts, also one without a permission for contacts
+  [O]. A fresh account has one address book, `default`.
+- **Permissions** [O]: `davCardPropFind`, `davCardGet` and `davCardQuery` to
+  read, `davCardPut` and `davCardDelete` to change. Each of them is needed.
+- **Two kinds of 403** [O]. Without the permission a request gets an empty
+  403, which does not count as a failed login: after 130 in a row the account
+  still answered. A login that is refused (an `allowedIps` mismatch, or no
+  `authenticate`) gets a 403 with a JSON problem, and after about 100 of them
+  the address is blocked. The contacts client pauses every tool only after the
+  second kind [T]; the CalDAV client does so after either.
+- **A stored card is not kept as text.** Stalwart parses it and writes it out
+  for each request: as vCard 4.0, or as 3.0 for `Accept: text/vcard;
+  version=3.0` [T]. Types are merged (`TYPE=CELL,VOICE,pref`), a photo becomes a
+  `data:` URI. Groups (`item1.TEL` with `item1.X-ABLabel`), `X-` lines and their
+  parameters stay. A card read, changed in one line and stored again comes
+  back with only that line changed [T].
+- **Of two cards in one text the first is stored** [O].
+- **Birthdays without a year** are 1604 with `X-APPLE-OMIT-YEAR=1604` when they
+  come from an Apple device; the parameter stays [T]. `update_contact` writes
+  them the same way.
+- **Search.** Every contact written is in the next `addressbook-query` [T].
+  `address-data` with `prop` elements returns those lines only; 500 contacts
+  took 4 ms [O]. Above `maxResults` (2,000) the answer is cut and has a 507 for
+  the address book [O]. A `text-match` found 11 (1.3.2) and 1 (1.4.0) of 111
+  contacts it should have found [O], so `search_contacts` does not use it.
+- **Conditions hold.** In 100 races each between two `PUT`s and between a
+  `DELETE` and a `PUT`, with `If-Match`, never were both accepted [O].
+- **Errors** [O]: a UID another card has is 403 `no-uid-conflict`, a card above
+  524,288 bytes 412 `max-resource-size`, and text that is no vCard 412
+  `supported-address-data`.
+- **JMAP for Contacts was tried and dropped.** On 1.3.2 `ContactCard/set`
+  deleted a labelled `ORG` and `TITLE` with any change, and a `TEL` whose own
+  label was replaced by a type; 1.4.0 did not [O]. On both, `ifInState` let a
+  `PUT` with `If-Match` be overwritten in 2 to 3 of 100 races [O].
+- How Apple's Contacts shows a changed card was **not tested**.
 
 ## Mail over JMAP
 

@@ -1,22 +1,23 @@
-//! The contacts tools (JMAP for Contacts, RFC 9610). No tool logs its
-//! arguments or anything a contact contains.
+//! The contacts tools (CardDAV, RFC 6352). No tool logs its arguments or
+//! anything a contact contains.
 //!
-//! A change is safe against another one at the same time in three steps.
-//! The caller names the etag of the contact it read (`card::etag`), and the
-//! card is read again and must still have it. Stalwart then takes the
-//! change only if no contact changed since that read (`ifInState`), and a
-//! patch names only what changes.
+//! A contact is changed as an event is: the caller names the etag of the
+//! contact it read, the vCard is read again and edited line by line
+//! (`vcard`), and Stalwart takes it only if it still has that etag.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 mod card;
+mod vcard;
 
 use self::card::{Address, Email, Fields, Found, Phone};
-use super::mail::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, list, off_the_runtime};
+use super::mail::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, off_the_runtime};
+use super::write::normalised_etag;
 use super::{Budget, Ctx, Hints, Scope, ToolSpec, fit, parse};
+use crate::carddav::CardDav;
 use crate::config::Level;
+use crate::dav::{Precondition, RawItem};
 use crate::error::ToolError;
-use crate::jmap::{Jmap, loggable_type, method_results, set_error, valid_id};
 
 /// The first field of every result, so it is read before the content.
 const CONTENT_WARNING: &str =
@@ -47,8 +48,9 @@ pub fn specs() -> Vec<ToolSpec> {
             "search_contacts",
             "Search contacts",
             "Search the account's contacts, in order of their names; without text, it lists \
-             them all. When truncated is true, ask for the next page with offset. get_contact \
-             reads a contact in full.",
+             them all. When truncated is true, ask for the next page with offset. When \
+             incomplete is true, the search did not reach every contact: one it does not \
+             find may exist. get_contact reads a contact in full.",
             read,
             Hints::READ_CONTENT,
         ),
@@ -57,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read a contact",
             "Read one contact in full, with the etag a change or a deletion needs. \
              other_fields names what the contact also holds and the result does not show, \
-             such as a photo (media).",
+             such as a photo.",
             read,
             Hints::READ_CONTENT,
         ),
@@ -77,7 +79,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Change fields of a contact. Fields left out or null stay as they are, and \
              everything else stored in the contact is kept. email_addresses, phones and addresses \
              replace the whole list: to add one, give those of your read as well. Needs the \
-             etag from your read; after a conflict, read the contact again.",
+             etag from your read; after a conflict, read the contact again. A group (kind: \
+             group) cannot be changed or deleted.",
             write,
             CHANGE,
         )
@@ -127,7 +130,7 @@ struct CreateArgs {
     addresses: Option<Vec<Address>>,
     /// YYYY-MM-DD, or --MM-DD without the year.
     birthday: Option<String>,
-    /// Plain text, at most 8,000 characters.
+    /// Plain text, at most 7,000 characters.
     note: Option<String>,
 }
 
@@ -144,8 +147,8 @@ struct UpdateArgs {
     organization: Option<String>,
     department: Option<String>,
     job_title: Option<String>,
-    /// Replaces all of them; [] removes them. One without a label keeps
-    /// the label it has.
+    /// Replaces all of them; [] removes them. One of your read without its
+    /// label keeps it; a corrected one is new: give its label again.
     email_addresses: Option<Vec<Email>>,
     /// As email_addresses.
     phones: Option<Vec<Phone>>,
@@ -153,7 +156,7 @@ struct UpdateArgs {
     addresses: Option<Vec<Address>>,
     /// YYYY-MM-DD, or --MM-DD without the year.
     birthday: Option<String>,
-    /// Replaces the note: plain text, at most 8,000 characters.
+    /// Replaces the note: plain text, at most 7,000 characters.
     note: Option<String>,
 }
 
@@ -166,29 +169,26 @@ struct DeleteArgs {
     etag: String,
 }
 
-/// Contacts Stalwart returns for one `ContactCard/get` (`maxObjectsInGet`).
-const GET_MAX: usize = 500;
-/// Contacts a search looks at. A result says when there are more.
-const SEARCH_MAX: usize = 5000;
+/// The address book new contacts go to: the one every account of Stalwart
+/// starts with, or the first there is.
+fn default_book<'a>(home: &str, books: &'a [String]) -> Option<&'a String> {
+    let default = format!("{home}default/");
+    books.iter().find(|b| **b == default).or(books.first())
+}
 
-/// Every contact of the account as a search needs it, and how many there
-/// are.
+/// Every contact of the account as a search needs it, and whether there
+/// are more.
 ///
-/// They are matched here and not by Stalwart: its search finds a contact
-/// about a second after it was written, so one that was just created would
-/// be created again, and it finds whole words only.
-async fn all(jmap: &Jmap) -> Result<(Vec<Value>, u64), ToolError> {
-    let query = json!({"limit": SEARCH_MAX, "calculateTotal": true});
-    let found = jmap.call(vec![("ContactCard/query", query)]).await?;
-    let ids = list(&found[0], "ids")?;
-    let total = found[0]["total"].as_u64().ok_or(ToolError::Upstream)?;
-    let mut cards = Vec::with_capacity(ids.len());
-    for ids in ids.chunks(GET_MAX) {
-        let get = json!({"ids": ids, "properties": card::SEARCHED});
-        let read = jmap.call(vec![("ContactCard/get", get)]).await?;
-        cards.extend(list(&read[0], "list")?.iter().cloned());
+/// They are matched here and not by Stalwart, whose own search of cards
+/// misses most of what it should find.
+async fn all(dav: &CardDav) -> Result<(Vec<RawItem>, bool), ToolError> {
+    let (mut cards, mut incomplete) = (Vec::new(), false);
+    for book in dav.address_books().await? {
+        let found = dav.all(&book, &card::READ).await?;
+        incomplete |= found.truncated;
+        cards.extend(found.items);
     }
-    Ok((cards, total.saturating_sub(ids.len() as u64)))
+    Ok((cards, incomplete))
 }
 
 pub async fn search_contacts(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
@@ -201,10 +201,20 @@ pub async fn search_contacts(ctx: &Ctx, args: Value) -> Result<Value, ToolError>
     }
     let offset = args.offset.unwrap_or(0) as usize;
     let text = args.text.unwrap_or_default();
-    let (cards, not_searched) = all(ctx.contacts().await?).await?;
+    let dav = ctx.contacts().await?;
+    let (cards, mut incomplete) = all(dav).await?;
+    let mut with_ids = Vec::with_capacity(cards.len());
+    for card in cards {
+        // One whose name makes no id could not be read or changed: it must
+        // not fail the search, and is not passed over in silence.
+        match dav.id(&card.href) {
+            Ok(id) => with_ids.push((id, card.text)),
+            Err(_) => incomplete = true,
+        }
+    }
     let mut found = off_the_runtime(move || {
-        let mut found: Vec<Found> = cards.iter().map(Found::of).collect();
-        found.retain(|f| f.matches(&text));
+        let all = with_ids.into_iter().map(|(id, card)| Found::of(id, &card));
+        let mut found: Vec<Found> = all.filter(|f| f.matches(&text)).collect();
         found.sort_by(|a, b| a.order.cmp(&b.order));
         found
     })
@@ -219,29 +229,28 @@ pub async fn search_contacts(ctx: &Ctx, args: Value) -> Result<Value, ToolError>
         "truncated": truncated,
         "contacts": contacts,
     });
-    if not_searched > 0 {
-        out["not_searched"] = json!(not_searched);
+    if incomplete {
+        out["incomplete"] = json!(true);
     }
     Ok(out)
 }
 
-/// The contact `id` with everything it holds, and the state of the
-/// account's contacts it was read in.
-async fn read(jmap: &Jmap, id: &str) -> Result<(Value, String), ToolError> {
-    let mut read = jmap
-        .call(vec![("ContactCard/get", json!({"ids": [id]}))])
-        .await?;
-    let card = list(&read[0], "list")?.first().ok_or(ToolError::NotFound)?;
-    let card = card.clone();
-    match read[0]["state"].take() {
-        Value::String(state) => Ok((card, state)),
-        _ => Err(ToolError::Upstream),
+/// The contact at `id`. An address book is none.
+async fn read(dav: &CardDav, id: &str) -> Result<RawItem, ToolError> {
+    let href = dav.href(id)?;
+    if href.ends_with('/') {
+        return Err(ToolError::InvalidId);
     }
+    dav.get(&href).await
 }
 
-fn result(card: &Value) -> Value {
-    let mut out = json!({"content_warning": CONTENT_WARNING});
-    if let (Value::Object(out), Value::Object(fields)) = (&mut out, card::contact(card)) {
+fn result(id: &str, card: &RawItem) -> Value {
+    let mut out = json!({
+        "content_warning": CONTENT_WARNING,
+        "id": id,
+        "etag": card.etag,
+    });
+    if let (Value::Object(out), Value::Object(fields)) = (&mut out, card::contact(&card.text)) {
         out.extend(fields);
     }
     out
@@ -249,38 +258,8 @@ fn result(card: &Value) -> Value {
 
 pub async fn get_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let args: GetArgs = parse(args)?;
-    let id = valid_id(&args.id)?;
-    let (card, _) = read(ctx.contacts().await?, id).await?;
-    Ok(result(&card))
-}
-
-/// What an error Stalwart gives for one contact of a `/set` means.
-fn refused(kind: &str) -> ToolError {
-    tracing::warn!(
-        error_type = loggable_type(kind),
-        "Stalwart did not change the contact"
-    );
-    match kind {
-        "notFound" => ToolError::NotFound,
-        "forbidden" => ToolError::UpstreamForbidden,
-        "invalidProperties" | "tooLarge" => {
-            ToolError::invalid("Stalwart did not accept the contact as written")
-        }
-        _ => ToolError::Upstream,
-    }
-}
-
-/// The address book new contacts go to: the account's default one.
-async fn default_book(jmap: &Jmap) -> Result<String, ToolError> {
-    let get = json!({"ids": null, "properties": ["isDefault"]});
-    let books = jmap.call(vec![("AddressBook/get", get)]).await?;
-    let books = list(&books[0], "list")?;
-    let default = books.iter().find(|b| b["isDefault"] == true);
-    let id = default.or(books.first()).and_then(|b| b["id"].as_str());
-    id.map(str::to_string).ok_or_else(|| {
-        tracing::warn!("the account has no address book");
-        ToolError::Upstream
-    })
+    let card = read(ctx.contacts().await?, &args.id).await?;
+    Ok(result(&args.id, &card))
 }
 
 pub async fn create_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
@@ -297,80 +276,46 @@ pub async fn create_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
         birthday: a.birthday,
         note: a.note,
     };
-    let mut new = card::patch(&Value::Null, &fields)?;
-    let jmap = ctx.contacts().await?;
-    let book = default_book(jmap).await?;
-    new.insert("@type".into(), json!("Card"));
-    new.insert("version".into(), json!("1.0"));
-    new.insert("addressBookIds".into(), json!({book: true}));
-    let set = json!({"create": {"c": new}});
-    let answer = jmap.call(vec![("ContactCard/set", set)]).await?;
-    let Some(id) = answer[0]["created"]["c"]["id"].as_str() else {
-        return Err(refused(set_error(&answer[0], "notCreated", "c")));
+    let new = card::new(&fields, &crate::ical_write::new_uid(), ctx.now())?;
+    let dav = ctx.contacts().await?;
+    let books = dav.address_books().await?;
+    let Some(book) = default_book(dav.home(), &books) else {
+        tracing::warn!("the account has no address book");
+        return Err(ToolError::Upstream);
     };
-    let id = valid_id(id).map_err(|_| ToolError::Upstream)?;
+    let id = dav.create(book, &new, &ctx.names, card::uid).await?;
     tracing::info!(contact = %id, "created");
-    let (card, _) = read(jmap, id).await?;
-    Ok(result(&card))
+    Ok(result(&id, &read(dav, &id).await?))
 }
 
-/// Times a change is tried again because another contact changed at the
-/// same moment.
-const CHANGE_ATTEMPTS: usize = 8;
-
-/// Changes the contact `id`, if it is still the one with `etag`. `change`
-/// makes the arguments of the `ContactCard/set` from the card as it is, or
-/// none when there is nothing to do. Returns the card it was made for.
-async fn change(
-    jmap: &Jmap,
-    id: &str,
-    etag: &str,
-    change: impl Fn(&Value) -> Result<Option<Value>, ToolError>,
-) -> Result<Value, ToolError> {
+/// The contact at `id`, if it is still the one with `etag`. Stalwart is
+/// asked the same once more with the change itself (`If-Match`).
+async fn load_for_change(dav: &CardDav, id: &str, etag: &str) -> Result<RawItem, ToolError> {
     if etag.trim().is_empty() {
         return Err(ToolError::invalid(
             "etag is required: pass the etag from your read",
         ));
     }
-    let mut last = ToolError::Conflict;
-    for _ in 0..CHANGE_ATTEMPTS {
-        let (card, state) = read(jmap, id).await?;
-        if card::etag(&card) != etag.trim() {
-            return Err(ToolError::Conflict);
-        }
-        let Some(mut set) = change(&card)? else {
-            return Ok(card);
-        };
-        let deletes = set["destroy"].is_array();
-        set["ifInState"] = json!(state);
-        let answer = jmap.request(vec![("ContactCard/set", set)]).await?;
-        let first = &answer["methodResponses"][0];
-        if first[0] == "error" && first[1]["type"] == "stateMismatch" {
-            last = ToolError::Conflict;
-            continue;
-        }
-        let answer = method_results(&answer, 1)?;
-        let destroyed = answer[0]["destroyed"].as_array();
-        let done = answer[0]["updated"].get(id).is_some()
-            || destroyed.is_some_and(|ids| ids.iter().any(|d| d == id));
-        if done {
-            tracing::info!(contact = %id, "{}", if deletes { "deleted" } else { "updated" });
-            return Ok(card);
-        }
-        let failed = ["notUpdated", "notDestroyed"].map(|key| set_error(&answer[0], key, id));
-        match failed.concat().as_str() {
-            // Also what Stalwart says when the contact changed while it was
-            // changing it. Then the next read shows another etag.
-            "forbidden" => last = ToolError::UpstreamForbidden,
-            kind => return Err(refused(kind)),
-        }
+    let card = read(dav, id).await?;
+    // Without an etag from Stalwart the contact cannot be changed safely.
+    if card.etag.trim().is_empty() {
+        tracing::warn!("Stalwart returned no etag for a contact");
+        return Err(ToolError::Upstream);
     }
-    Err(last)
+    if normalised_etag(&card.etag) != normalised_etag(etag) {
+        return Err(ToolError::Conflict);
+    }
+    if card::is_group(&card.text) {
+        return Err(ToolError::refused(
+            "contact_group",
+            "this is a group of contacts, not a contact; change it in an address book",
+        ));
+    }
+    Ok(card)
 }
 
 pub async fn update_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: UpdateArgs = parse(args)?;
-    let id = valid_id(&a.id)?;
     let fields = Fields {
         given_name: a.given_name,
         surname: a.surname,
@@ -383,20 +328,43 @@ pub async fn update_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
         birthday: a.birthday,
         note: a.note,
     };
-    let jmap = ctx.contacts().await?;
-    change(jmap, id, &a.etag, |card| {
-        let patch: Map<String, Value> = card::patch(card, &fields)?;
-        Ok((!patch.is_empty()).then(|| json!({"update": {id: patch}})))
-    })
-    .await?;
-    let (card, _) = read(jmap, id).await?;
-    Ok(result(&card))
+    let dav = ctx.contacts().await?;
+    let card = load_for_change(dav, &a.id, &a.etag).await?;
+    let Some(new) = card::changed(&card.text, &fields, ctx.now())? else {
+        return Ok(result(&a.id, &card));
+    };
+    let unchanged = Precondition::IfMatch(normalised_etag(&card.etag));
+    dav.put(&card.href, &new, unchanged).await?;
+    tracing::info!(contact = %a.id, "updated");
+    Ok(result(&a.id, &read(dav, &a.id).await?))
 }
 
 pub async fn delete_contact(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
-    let id = valid_id(&a.id)?;
-    let jmap = ctx.contacts().await?;
-    change(jmap, id, &a.etag, |_| Ok(Some(json!({"destroy": [id]})))).await?;
-    Ok(json!({"id": id, "deleted": true}))
+    let dav = ctx.contacts().await?;
+    let card = load_for_change(dav, &a.id, &a.etag).await?;
+    dav.delete(&card.href, &normalised_etag(&card.etag)).await?;
+    tracing::info!(contact = %a.id, "deleted");
+    Ok(json!({"id": a.id, "deleted": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_contact_goes_to_the_default_address_book() {
+        let books = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| format!("/dav/card/a/{n}/")).collect()
+        };
+        for (there, expected) in [
+            (&["club", "default"][..], Some("/dav/card/a/default/")),
+            (&["club", "work"], Some("/dav/card/a/club/")),
+            (&[], None),
+        ] {
+            let books = books(there);
+            let book = default_book("/dav/card/a/", &books);
+            assert_eq!(book.map(String::as_str), expected);
+        }
+    }
 }

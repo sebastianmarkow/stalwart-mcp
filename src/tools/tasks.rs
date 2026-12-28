@@ -92,7 +92,7 @@ pub async fn call(ctx: &Ctx, caller: super::Caller<'_>, args: Value) -> Result<V
             let Ok(id) = ids::encode(dav.home(), &item.href) else {
                 continue;
             };
-            let Some(cal) = ical::parse(&item.ical) else {
+            let Some(cal) = ical::parse(&item.text) else {
                 tracing::warn!(href = %item.href, "unparseable calendar object skipped");
                 continue;
             };

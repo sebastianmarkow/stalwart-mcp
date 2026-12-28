@@ -20,11 +20,12 @@ the conventions; each tool's own description says what it takes.
   an event or task by `<collection>/<name>`: the name it is stored under,
   without `.ics` (`default/dentist`). A name of another form is written
   whole after a `~` (`default/~dentist.vcs`). Items this server creates get
-  twelve random letters and digits (`default/Kq3ZxP0aB7tY`). Contact and mail
-  ids are Stalwart's own. Ids are for passing back, not for building: take them from
-  a result. A character Stalwart encodes in a name (a space, `%`, anything
-  outside ASCII) stays encoded in the id (`default/caf%C3%A9`), and no other
-  spelling of an id is accepted.
+  twelve random letters and digits (`default/Kq3ZxP0aB7tY`). A contact is
+  named the same way, without `.vcf`. Mail ids are Stalwart's own. Ids are for
+  passing back, not for building: take them from a result. A character
+  Stalwart encodes in a name (a space, `%`, anything outside ASCII) stays
+  encoded in the id (`default/caf%C3%A9`), and no other spelling of an id is
+  accepted.
 
 ## Events
 
@@ -102,21 +103,30 @@ email addresses and phone numbers each. `get_contact`, `create_contact` and
 `update_contact` return the contact in full:
 
 ```json
-{"content_warning": "...", "id": "b", "etag": "954181724eda4c17d06b207ef99c62ba",
+{"content_warning": "...", "id": "default/Kq3ZxP0aB7tY", "etag": "\"2464921665\"",
  "name": "Ada Lovelace", "given_name": "Ada", "surname": "Lovelace", "organization": "Engines Ltd",
  "email_addresses": [{"address": "ada@example.org", "label": "home"}],
  "phones": [{"number": "+49 170 1234567", "label": "work mobile"}],
- "birthday": "--12-10", "other_fields": ["media"]}
+ "birthday": "--12-10", "other_fields": ["photo"]}
 ```
 
 `name` is what the contact is called: its name, or else its organization,
-nickname or address. A birthday without a year is `--MM-DD`. `other_fields`
-names what the contact also holds and the result does not show. Fields are cut
-at 150 characters, the note at 8,000 (`note_truncated`), and lists at 20
-entries.
+nickname or address. `prefix`, `middle_name`, `suffix`, `nicknames` and
+`links` are shown and can't be set. A birthday without a year is `--MM-DD`, and
+one stored as text is shown as it is. `other_fields` names what the contact also
+holds and the result does not show. Fields are cut at 150 characters, the note
+at 7,000 (`note_truncated`), and lists at 20 entries.
 
 `email_addresses`, `phones` and `addresses` replace the whole list. An entry
-given as it was read keeps everything stored with it.
+given as it was read keeps everything stored with it, and its label also when
+that is left out; a corrected number or address is a new entry. A `note` that
+was truncated can be removed and not replaced (`refused`, `note_too_long`), and
+so it is with a list of more than 20 entries (`too_many_entries`). A group has
+`kind: "group"` and is not changed or deleted (`contact_group`).
+
+`incomplete: true` in a search says that it did not reach every contact:
+Stalwart returned only part of them, or one is stored under a name that makes
+no id. Another page does not help then, unlike with `truncated`.
 
 ## Mail
 

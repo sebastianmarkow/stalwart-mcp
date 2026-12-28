@@ -31,14 +31,15 @@ use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
 use crate::caldav::{CalDav, Comp};
+use crate::carddav::CardDav;
 use crate::config::{Config, Level, MailAccess};
 use crate::error::ToolError;
-use crate::jmap::{Jmap, Side};
+use crate::jmap::Jmap;
 use crate::upstream::AuthLatch;
 
-/// Shared state of all tool calls: configuration and the CalDAV and JMAP
-/// clients, each connected on first use and retried after a failed
-/// discovery. Both stop calling Stalwart while `latch` is tripped.
+/// Shared state of all tool calls: configuration and the CalDAV, CardDAV
+/// and JMAP clients, each connected on first use and retried after a failed
+/// discovery. All stop calling Stalwart while `latch` is tripped.
 pub struct Ctx {
     /// Writes and deletions per client and UTC day: successful ones and
     /// those running (`Ctx::counted`).
@@ -51,12 +52,10 @@ pub struct Ctx {
     /// test says which.
     pub(crate) names: Box<dyn Fn() -> String + Send + Sync>,
     dav: OnceCell<CalDav>,
-    /// The JMAP client for mail, and the one for contacts: an app password
-    /// may have the permissions for one and not for the other.
+    contacts: OnceCell<CardDav>,
+    /// The request slots of the two DAV clients.
+    dav_slots: Arc<tokio::sync::Semaphore>,
     jmap: OnceCell<Jmap>,
-    contacts: OnceCell<Jmap>,
-    /// The request slots the two share.
-    jmap_slots: Arc<tokio::sync::Semaphore>,
     latch: Arc<AuthLatch>,
     /// Held by `send_draft` from its checks to the end of the submission:
     /// one send at a time in this process.
@@ -221,7 +220,11 @@ impl Ctx {
 
     /// The time in Unix seconds, for how long a confirmation is good.
     pub(crate) fn unix_now(&self) -> i64 {
-        (self.clock)().timestamp()
+        self.now().timestamp()
+    }
+
+    pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        (self.clock)()
     }
 
     /// As `new`, with `clock` saying what time it is.
@@ -236,9 +239,9 @@ impl Ctx {
             deletes: Default::default(),
             writes: Default::default(),
             dav: OnceCell::new(),
-            jmap: OnceCell::new(),
             contacts: OnceCell::new(),
-            jmap_slots: Arc::new(tokio::sync::Semaphore::new(crate::jmap::MAX_IN_FLIGHT)),
+            dav_slots: crate::dav::slots(),
+            jmap: OnceCell::new(),
             latch: Arc::new(AuthLatch::default()),
             sending: Default::default(),
             confirm: mail_confirm::Signer::random(),
@@ -255,27 +258,27 @@ impl Ctx {
 
     pub async fn dav(&self) -> Result<&CalDav, ToolError> {
         self.dav
-            .get_or_try_init(|| CalDav::connect_with(&self.cfg.stalwart, self.latch.clone()))
+            .get_or_try_init(|| {
+                let (latch, slots) = (self.latch.clone(), self.dav_slots.clone());
+                CalDav::connect_with(&self.cfg.stalwart, latch, slots)
+            })
             .await
     }
 
-    /// The JMAP client for mail.
+    /// The CardDAV client.
+    pub(crate) async fn contacts(&self) -> Result<&CardDav, ToolError> {
+        self.contacts
+            .get_or_try_init(|| {
+                let (latch, slots) = (self.latch.clone(), self.dav_slots.clone());
+                CardDav::connect_with(&self.cfg.stalwart, latch, slots)
+            })
+            .await
+    }
+
     pub async fn jmap(&self) -> Result<&Jmap, ToolError> {
         self.jmap
-            .get_or_try_init(|| self.connect_jmap(Side::Mail))
+            .get_or_try_init(|| Jmap::connect_with(&self.cfg.stalwart, self.latch.clone()))
             .await
-    }
-
-    /// The JMAP client for contacts.
-    pub async fn contacts(&self) -> Result<&Jmap, ToolError> {
-        self.contacts
-            .get_or_try_init(|| self.connect_jmap(Side::Contacts))
-            .await
-    }
-
-    async fn connect_jmap(&self, side: Side) -> Result<Jmap, ToolError> {
-        let (latch, slots) = (self.latch.clone(), self.jmap_slots.clone());
-        Jmap::connect_for(side, &self.cfg.stalwart, latch, slots).await
     }
 }
 
@@ -469,9 +472,9 @@ impl Stored {
 /// Three upstream errors are raised before anything is changed and keep
 /// their count all the same, since one upstream error cannot be told from
 /// another here: an item Stalwart returns without an etag
-/// (`write::load_for_change`), an account without a sender identity
+/// (`load_for_change`), an account without a sender identity
 /// (`mail_write::create_draft`), and a new item whose random name is taken
-/// (`write::store_new`). None of them happens with Stalwart as it is.
+/// (`Dav::create`). None of them happens with Stalwart as it is.
 pub fn changed_nothing(e: &ToolError) -> bool {
     matches!(
         e,

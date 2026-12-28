@@ -91,7 +91,7 @@ struct UpdateTaskArgs {
 }
 
 /// An etag as Stalwart compares it: quoted and strong.
-fn normalised_etag(etag: &str) -> String {
+pub(super) fn normalised_etag(etag: &str) -> String {
     let bare = etag.trim().trim_start_matches("W/").trim_matches('"');
     format!("\"{bare}\"")
 }
@@ -333,7 +333,7 @@ async fn written(
     id: &str,
 ) -> Result<(serde_json::Map<String, Value>, String), ToolError> {
     let stored = super::item::load(ctx, caller, id).await?.item;
-    let content = super::item::content(&stored.ical, ctx.cfg.default_timezone, 0);
+    let content = super::item::content(&stored.text, ctx.cfg.default_timezone, 0);
     let mut out = serde_json::Map::new();
     // The warning first: it has to be read before the content.
     out.insert(
@@ -347,7 +347,7 @@ async fn written(
     if let Some(content) = content {
         out.extend(content.core());
     }
-    Ok((out, stored.ical))
+    Ok((out, stored.text))
 }
 
 /// The names among `fields` whose value differs between the item's text
@@ -393,39 +393,12 @@ async fn store_new(
     fields: &[&str],
 ) -> Result<Value, ToolError> {
     let dav = ctx.dav().await?;
-    let created = |id: String| async move {
-        tracing::info!(item = %id, "created");
-        let (mut out, stored) = written(ctx, caller, &id).await?;
-        let set = set(&stored, ctx.cfg.default_timezone, fields);
-        out.insert("set".into(), set.into());
-        Ok(Value::Object(out))
-    };
-    // Never over an item that is there (`If-None-Match: *`): a name that
-    // is taken (one chance in 2^71 per item stored) gets another, once.
-    for _ in 0..2 {
-        let href = format!("{}{}.ics", collection.href, (ctx.names)());
-        let id = ids::encode(dav.home(), &href)?;
-        match dav.put(&href, ics, Precondition::IfNoneMatch).await {
-            Ok(_) => return created(id).await,
-            Err(ToolError::Conflict) => {
-                // The name may be taken by this very create: Stalwart
-                // stored it, its answer was lost, and the request was sent
-                // again. The UID is random and made for this call, so an
-                // item that has it is the one just written, and a second
-                // name would make a second copy.
-                match dav.get(&href).await {
-                    Ok(there) if uid(&there.ical).is_some_and(|u| Some(u) == uid(ics)) => {
-                        return created(id).await;
-                    }
-                    Ok(_) | Err(ToolError::NotFound) => continue,
-                    Err(other) => return Err(other),
-                }
-            }
-            Err(other) => return Err(other),
-        }
-    }
-    tracing::warn!("two names for a new item were taken");
-    Err(ToolError::Upstream)
+    let id = dav.create(&collection.href, ics, &ctx.names, uid).await?;
+    tracing::info!(item = %id, "created");
+    let (mut out, stored) = written(ctx, caller, &id).await?;
+    let set = set(&stored, ctx.cfg.default_timezone, fields);
+    out.insert("set".into(), set.into());
+    Ok(Value::Object(out))
 }
 
 /// The UID of the event or task in `text`.
@@ -497,7 +470,7 @@ async fn load_for_change(
         return Err(ToolError::InvalidId);
     }
     let current = dav.get(&href).await?;
-    let stored = Stored::of(&current.ical);
+    let stored = Stored::of(&current.text);
     stored.check(caller, Level::Write)?;
     if let Some(kind) = kind
         && !stored.holds(kind)
@@ -532,7 +505,7 @@ async fn change(
     patch: impl FnOnce(&str) -> Result<String, ToolError>,
 ) -> Result<Value, ToolError> {
     let current = load_for_change(ctx, caller, Some(kind), id, etag).await?;
-    let new_text = patch(&current.ical)?;
+    let new_text = patch(&current.text)?;
     ctx.dav()
         .await?
         .put(
@@ -547,7 +520,7 @@ async fn change(
         Comp::Event => &EVENT_FIELDS,
         Comp::Task => &TASK_FIELDS,
     };
-    let changed = changed(&current.ical, &stored, ctx.cfg.default_timezone, fields);
+    let changed = changed(&current.text, &stored, ctx.cfg.default_timezone, fields);
     out.insert("changed".into(), changed.into());
     Ok(Value::Object(out))
 }
@@ -592,7 +565,7 @@ pub async fn update_task(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
 pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<Value, ToolError> {
     let a: DeleteArgs = parse(args)?;
     let current = load_for_change(ctx, caller, None, &a.id, &a.etag).await?;
-    let cal = ical::parse(&current.ical).ok_or(ToolError::Upstream)?;
+    let cal = ical::parse(&current.text).ok_or(ToolError::Upstream)?;
     if cal.components.iter().any(ical::has_attendees) {
         return Err(ToolError::refused(
             "has_attendees",
@@ -616,7 +589,7 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
     // A deletion is for good, and the one way to keep an item is to read
     // its text first (get_item with raw). An item too large for that
     // cannot be kept by the caller, so it is not deleted here.
-    if current.ical.len() > super::RESULT_BUDGET_BYTES {
+    if current.text.len() > super::RESULT_BUDGET_BYTES {
         return Err(ToolError::refused(
             "too_large_to_return",
             "this item is too large to read its text with get_item first, so it could not be \
@@ -632,7 +605,7 @@ pub async fn delete_item(ctx: &Ctx, caller: Caller<'_>, args: Value) -> Result<V
     // summary may be text another person wrote, so the warning comes
     // before it, as in every result that holds such text.
     let mut out = serde_json::Map::new();
-    let content = super::item::content(&current.ical, ctx.cfg.default_timezone, 0);
+    let content = super::item::content(&current.text, ctx.cfg.default_timezone, 0);
     let said = content.as_ref().map(|content| {
         content.pick(match content.kind {
             Comp::Event => &["summary", "start"],

@@ -3,7 +3,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use stalwart_mcp::caldav::{CalDav, Precondition};
+use stalwart_mcp::caldav::{CalDav, Precondition, slots};
 use stalwart_mcp::config::{Secret, StalwartConfig};
 use stalwart_mcp::error::ToolError;
 use support::server::{McpClient, TestServer, call, client, fails, ok, spawn};
@@ -15,7 +15,7 @@ async fn dav(s: &TestStalwart) -> CalDav {
         username: s.user.clone(),
         password: Secret::new(s.app_password.clone()),
     };
-    CalDav::connect_with(&cfg, std::sync::Arc::default())
+    CalDav::connect_with(&cfg, std::sync::Arc::default(), slots())
         .await
         .expect("connect")
 }
@@ -42,7 +42,7 @@ async fn put_on_a_taken_name_conflicts_and_overwrites_nothing() {
             .put(&href, &ics(uid, summary), Precondition::IfNoneMatch)
             .await;
         assert_eq!(again, Err(ToolError::Conflict), "{uid}");
-        let stored = d.get(&href).await.unwrap().ical;
+        let stored = d.get(&href).await.unwrap().text;
         assert!(stored.contains("SUMMARY:first"), "{uid}: {stored}");
     }
 }
@@ -70,7 +70,7 @@ async fn put_with_stale_etag_conflicts() {
         .await;
     assert_eq!(stale, Err(ToolError::Conflict));
     assert!(
-        d.get(&href).await.unwrap().ical.contains("SUMMARY:b"),
+        d.get(&href).await.unwrap().text.contains("SUMMARY:b"),
         "stale write did not land"
     );
 }

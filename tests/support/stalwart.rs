@@ -70,19 +70,22 @@ pub const MAIL_SEND_PERMISSIONS: &[&str] = &[
 ];
 
 /// Permissions for the contacts level `read`, and nothing else.
-pub const CONTACTS_READ_PERMISSIONS: &[&str] =
-    &["authenticate", "jmapContactCardGet", "jmapContactCardQuery"];
+pub const CONTACTS_READ_PERMISSIONS: &[&str] = &[
+    "authenticate",
+    "davCardPropFind",
+    "davCardGet",
+    "davCardQuery",
+];
 
 /// Permissions for the contacts level `write`: reading, creating, changing
 /// and deleting contacts.
 pub const CONTACTS_WRITE_PERMISSIONS: &[&str] = &[
     "authenticate",
-    "jmapContactCardGet",
-    "jmapContactCardQuery",
-    "jmapAddressBookGet",
-    "jmapContactCardCreate",
-    "jmapContactCardUpdate",
-    "jmapContactCardDestroy",
+    "davCardPropFind",
+    "davCardGet",
+    "davCardQuery",
+    "davCardPut",
+    "davCardDelete",
 ];
 
 /// A message stored with `import_email`.

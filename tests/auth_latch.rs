@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use stalwart_mcp::caldav::{AuthLatch, CalDav};
+use stalwart_mcp::caldav::{AuthLatch, CalDav, slots};
 use stalwart_mcp::config::{Secret, StalwartConfig};
 use stalwart_mcp::error::ToolError;
 use stalwart_mcp::jmap::Jmap;
@@ -100,7 +100,7 @@ async fn storm(s: &StandIn, latch: &Arc<AuthLatch>) -> usize {
             if i % 2 == 0 {
                 Jmap::connect_with(&cfg, latch).await.err()
             } else {
-                CalDav::connect_with(&cfg, latch).await.err()
+                CalDav::connect_with(&cfg, latch, slots()).await.err()
             }
         }));
     }
@@ -137,13 +137,13 @@ async fn after_the_pause_exactly_one_request_probes() {
 async fn a_probe_that_is_accepted_opens_the_latch() {
     let s = StandIn::start(401, 401).await;
     let latch = Arc::new(AuthLatch::with_pause(PAUSE));
-    let _ = CalDav::connect_with(&s.cfg, latch.clone()).await;
+    let _ = CalDav::connect_with(&s.cfg, latch.clone(), slots()).await;
     assert_eq!(s.hits(), 1);
     assert!(latch.tripped());
     // The password is put right; after the pause the probe is accepted.
     s.discovery.store(207, Ordering::SeqCst);
     tokio::time::sleep(PAUSE + Duration::from_millis(100)).await;
-    let dav = CalDav::connect_with(&s.cfg, latch.clone()).await;
+    let dav = CalDav::connect_with(&s.cfg, latch.clone(), slots()).await;
     assert!(dav.is_ok(), "{:?}", dav.err());
     assert!(!latch.tripped());
     // And everything goes through again, at once.
@@ -195,7 +195,11 @@ async fn a_probe_without_an_answer_about_the_password_is_repeated() {
 async fn waiting_requests_are_not_sent_after_a_rejection() {
     let s = StandIn::start(207, 401).await;
     let latch = Arc::new(AuthLatch::with_pause(PAUSE));
-    let dav = Arc::new(CalDav::connect_with(&s.cfg, latch.clone()).await.unwrap());
+    let dav = Arc::new(
+        CalDav::connect_with(&s.cfg, latch.clone(), slots())
+            .await
+            .unwrap(),
+    );
     let mut tasks = Vec::new();
     for i in 0..10 {
         let dav = dav.clone();

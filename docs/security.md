@@ -26,8 +26,8 @@ keys, so give it the rows for every level any of your keys has:
 | For | Permissions |
 | --- | --- |
 | calendars and tasks | `authenticate`, `davCalPropFind`, `davCalGet`, `davCalQuery`, `davCalPut`, `davCalDelete` |
-| contacts `read` | `authenticate`, `jmapContactCardGet`, `jmapContactCardQuery` |
-| contacts `write` | the `read` row, plus `jmapAddressBookGet`, `jmapContactCardCreate`, `jmapContactCardUpdate`, `jmapContactCardDestroy` |
+| contacts `read` | `authenticate`, `davCardPropFind`, `davCardGet`, `davCardQuery` |
+| contacts `write` | the `read` row, plus `davCardPut`, `davCardDelete` |
 | mail `read` | `authenticate`, `jmapMailboxGet`, `jmapEmailGet`, `jmapEmailQuery`, `jmapThreadGet` |
 | mail `write` | the `read` row, plus `jmapEmailCreate`, `jmapEmailUpdate`, `jmapEmailDestroy`, `jmapIdentityGet` |
 | mail `send` | the `read` and `write` rows, plus `emailSend`, `jmapEmailSubmissionCreate` |
@@ -92,10 +92,10 @@ passwords, expired ones included.
 
 - **No lost edits.** Updates and deletes need the `etag` from `get_contact`.
   If anyone changed the contact in the meantime, the call fails with
-  `conflict`.
-- **Nothing else changes.** What the tools don't show, such as a photo or an
-  app's own fields, stays. Stalwart writes the stored vCard anew, so its
-  formatting can change.
+  `conflict`; Stalwart checks it once more as it stores the change.
+- **Nothing else changes.** Only the lines of the fields you name are
+  rewritten, and the time of the last change. Everything else, such as a photo
+  or an app's own fields, stays as it is.
 - **Changes reach your devices.** A changed or deleted contact changes or goes
   on every phone that syncs it. Deletes are permanent.
 - **Contacts and mail in one key.** A key that reads mail and changes contacts

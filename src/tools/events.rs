@@ -329,7 +329,7 @@ fn occurrences_of(
 ) -> (Found, bool) {
     use calcard::icalendar::{ICalendarComponentType, ICalendarProperty};
     let mut found = Found::default();
-    let Some(cal) = ical::parse(&item.ical) else {
+    let Some(cal) = ical::parse(&item.text) else {
         tracing::warn!(href = %item.href, "unparseable calendar object skipped");
         return (found, false);
     };
@@ -446,7 +446,7 @@ mod tests {
         crate::caldav::RawItem {
             href: format!("/dav/cal/a/default/{name}.ics"),
             etag: "\"1\"".into(),
-            ical: ics,
+            text: ics,
         }
     }
 

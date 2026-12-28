@@ -9,9 +9,9 @@ to your calendars, tasks, contacts and mail on a self-hosted
 [Stalwart](https://stalw.art) server. It works with claude.ai custom
 connectors, Claude Code and other MCP clients.
 
-Calendars and tasks are reached over CalDAV, contacts and mail over JMAP. Each
-client gets its own API key with its own permissions, and the server enforces
-them.
+Calendars and tasks are reached over CalDAV, contacts over CardDAV and mail
+over JMAP. Each client gets its own API key with its own permissions, and the
+server enforces them.
 
 ## Features
 
@@ -22,8 +22,8 @@ them.
   and trash mail, and send drafts.
 - **Per-key permissions:** separate `none` / `read` / `write` levels for the
   calendar, for tasks and for contacts, and `none` / `read` / `write` / `send` for mail.
-- **Safe changes:** every update needs the item's etag, edits touch only what
-  they change, invitations are never modified, and a recurring series
+- **Safe changes:** every update needs the item's etag, edits touch only the
+  lines they change, invitations are never modified, and a recurring series
   is only changed when the agent says so.
 - **Guarded sending:** a recipient allowlist, a daily cap, a strict draft
   validator, and a confirmation form for the person where the client
@@ -159,8 +159,11 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 - One Stalwart account per server.
 - A single occurrence of a recurring event can't be edited on its own.
 - Events with attendees are read-only.
-- Contact groups, photos and address books can't be changed; new contacts go
-  to the default address book.
+- Contact groups, photos and address books can't be changed, nor can a
+  contact's middle name, prefix, suffix, nickname or links. New contacts go to
+  the default address book.
+- A search reads at most 2,000 contacts of an address book (Stalwart's
+  `maxResults`), and says so when there are more.
 - Mail is plain text: HTML is converted to text, and drafts have no
   attachments.
 - A draft can't be edited: delete it and write a new one.

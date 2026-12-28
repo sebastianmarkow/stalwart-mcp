@@ -52,13 +52,29 @@ async fn phone_writes(s: &TestStalwart, name: &str, lines: &[&str]) {
     assert!(matches!(status, 201 | 204), "{status}: {body}");
 }
 
-/// The vCard as a phone reads it, its folded lines joined.
+/// The vCard as a phone reads it (version 3.0), its folded lines joined.
+/// Stalwart 1.3 names the charset of a line that is not ASCII, 1.4 does not.
 async fn phone_reads(s: &TestStalwart, name: &str) -> String {
+    let headers = [("Accept", "text/vcard; version=3.0")];
     let (status, text, _) = s
-        .raw(Creds::Account, "GET", &card_path(name), None, &[])
+        .raw(Creds::Account, "GET", &card_path(name), None, &headers)
         .await;
     assert_eq!(status, 200);
-    text.replace("\r\n ", "")
+    text.replace("\r\n ", "").replace(";CHARSET=UTF-8", "")
+}
+
+/// The lines a phone reads that were not there before, and those that are
+/// gone.
+fn differences(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let not_in = |a: &str, b: &str| -> Vec<String> {
+        let there: Vec<&str> = b.split("\r\n").collect();
+        let lines = a.split("\r\n").filter(|l| !l.starts_with("REV:"));
+        lines
+            .filter(|l| !there.contains(l))
+            .map(str::to_string)
+            .collect()
+    };
+    (not_in(after, before), not_in(before, after))
 }
 
 /// The one contact a search for `text` finds, in full.
@@ -132,8 +148,9 @@ async fn a_contact_needs_something_to_be_called() {
     );
 }
 
-/// A phone's contact, changed in one place: everything else it holds is
-/// still there, what the tools do not show among it.
+/// A phone's contact, changed in several places: the phone reads every
+/// other line as before, what the tools do not show and labels of the
+/// user's own among them.
 #[tokio::test]
 async fn a_change_keeps_everything_else() {
     let (s, _server, c) = connect().await;
@@ -143,70 +160,129 @@ async fn a_change_keeps_everything_else() {
         "keeps",
         &[
             "N:Kestrelmann;Jörg;Karl;Dr.;",
-            "FN:Dr. Jörg Karl Kestrelmann",
+            "FN:Kestrelmann\\, Jörg (Baths)",
             "NICKNAME:Jogi",
-            "ORG:Baths AG;Sales",
+            "item5.ORG:Baths AG;Sales",
+            "item5.X-ABLabel:Since May",
+            "item6.TITLE:Keeper",
+            "item6.X-ABLabel:Deputy",
+            "ROLE:Swimmer",
             "EMAIL;type=INTERNET;type=HOME;type=pref:joerg@example.org",
             "item1.EMAIL;type=INTERNET:jk@baths.example",
             "item1.X-ABLabel:Ferry",
             "TEL;type=CELL;type=VOICE;type=pref:0170 7770001",
-            "TEL;type=PAGER:12345",
+            "item2.TEL:12345",
+            "item2.X-ABLabel:Boat",
             "item3.ADR;type=HOME:;;Main Street 5;Berlin;;10115;Germany",
             "item3.X-ABADR:de",
-            "BDAY;value=date:1951-04-01",
+            "BDAY;X-APPLE-OMIT-YEAR=1604;value=date:1604-04-01",
             "item4.X-ABDATE:2001-05-06",
             "item4.X-ABLabel:_$!<Anniversary>!$_",
             "NOTE:Likes ducks",
             "X-SOCIALPROFILE;type=twitter:https://x.example/jogi",
             "X-PRIVATE-THING:keep me",
+            "GENDER:M",
+            "REV:2026-01-02T03:04:05Z",
             &format!("PHOTO;ENCODING=b;TYPE=PNG:{photo}"),
         ],
     )
     .await;
+    let before_card = phone_reads(s, "keeps").await;
     let before = found(&c, "kestrelmann").await;
-    assert_eq!(before["other_fields"], json!(["media"]));
-    assert_eq!(before["email_addresses"][1]["label"], "Ferry");
-    let after = ok(
-        &c,
-        "update_contact",
-        change(
-            &before,
-            json!({
-                "surname": "Kestrel",
-                "phones": [{"number": "0170 7770001"}, {"number": "12345"}, {"number": "030 777", "label": "work"}]
-            }),
-        ),
-    )
-    .await;
+    assert_eq!(before["birthday"], "--04-01");
+    assert_eq!(
+        before["other_fields"],
+        json!([
+            "role",
+            "x-abdate",
+            "x-socialprofile",
+            "x-private-thing",
+            "gender",
+            "photo"
+        ])
+    );
+    let fields = json!({
+        "surname": "Kestrel",
+        "phones": [
+            {"number": "0170 7770001"}, {"number": "12345", "label": "work"},
+            {"number": "030 777", "label": "Hut"}
+        ]
+    });
+    let after = ok(&c, "update_contact", change(&before, fields)).await;
     assert_ne!(after["etag"], before["etag"]);
     let mut expected = before.clone();
-    expected["name"] = json!("Dr. Jörg Karl Kestrel");
+    expected["name"] = json!("Kestrel, Jörg (Baths)");
     expected["surname"] = json!("Kestrel");
     expected["etag"] = after["etag"].clone();
     expected["phones"] = json!([
         {"number": "0170 7770001", "label": "mobile"},
-        {"number": "12345"},
-        {"number": "030 777", "label": "work"}
+        {"number": "12345", "label": "work"},
+        {"number": "030 777", "label": "Hut"}
     ]);
     assert_eq!(after, expected);
 
-    let card = phone_reads(s, "keeps").await;
-    for kept in [
-        "Ferry",
-        "X-ABADR:de",
-        "2001-05-06",
-        "Anniversary",
-        "https://x.example/jogi",
-        "X-PRIVATE-THING:keep me",
-        photo,
-        "PAGER",
-        "Jogi",
-        "Sales",
-        "UID:keeps",
+    let after_card = phone_reads(s, "keeps").await;
+    assert!(after_card.contains(photo), "{after_card}");
+    let (new, gone) = differences(&before_card, &after_card);
+    assert_eq!(
+        new,
+        [
+            "N:Kestrel;Jörg;Karl;Dr.;",
+            "FN:Kestrel\\, Jörg (Baths)",
+            "item2.TEL;TYPE=WORK:12345",
+            "item7.X-ABLabel:Hut",
+            "item7.TEL:030 777",
+        ]
+    );
+    assert_eq!(
+        gone,
+        [
+            "N:Kestrelmann;Jörg;Karl;Dr.;",
+            "FN:Kestrelmann\\, Jörg (Baths)",
+            "item2.TEL:12345",
+            "item2.X-ABLabel:Boat",
+        ]
+    );
+    assert!(!after_card.contains("REV:20260102"), "{after_card}");
+
+    // Everything given back as it was read is no change: no request changes
+    // the contact, and its etag stays good.
+    let mut same = after.clone();
+    let fields = same.as_object_mut().unwrap();
+    for shown_only in [
+        "content_warning",
+        "name",
+        "prefix",
+        "middle_name",
+        "nicknames",
+        "other_fields",
     ] {
-        assert!(card.contains(kept), "{kept} is gone:\n{card}");
+        fields.remove(shown_only);
     }
-    assert!(!card.contains("Kestrelmann"), "{card}");
+    assert_eq!(ok(&c, "update_contact", same).await, after);
+}
+
+/// A group is a contact to a phone's address book and not to the tools.
+#[tokio::test]
+async fn a_group_is_shown_and_not_changed() {
+    let (s, _server, c) = connect().await;
+    let lines = [
+        "N:Waders;;;;",
+        "FN:Waders",
+        "X-ADDRESSBOOKSERVER-KIND:group",
+        "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:keeps",
+    ];
+    phone_writes(s, "waders", &lines).await;
+    let group = found(&c, "waders").await;
+    assert_eq!(group["kind"], "group");
+    for (tool, fields) in [
+        ("update_contact", json!({"note": "x"})),
+        ("delete_contact", json!({})),
+    ] {
+        let out = fails(&c, tool, change(&group, fields)).await;
+        assert_eq!(out["reason"], "contact_group", "{out}");
+    }
+    assert_eq!(found(&c, "waders").await, group);
 }
 
 /// Fields and lists that are emptied are gone for a phone as well.
@@ -384,7 +460,7 @@ async fn a_change_never_undoes_one_from_a_phone() {
             async {
                 // Later in every round: before, between and after the tool's
                 // own requests.
-                tokio::time::sleep(std::time::Duration::from_micros(round * 250)).await;
+                tokio::time::sleep(std::time::Duration::from_micros(round * 80)).await;
                 s.raw(Creds::Account, "PUT", &path, Some(&text), &headers)
                     .await
             },
@@ -462,7 +538,7 @@ async fn every_contact_is_searched() {
     assert_eq!(first["total"], 600);
     assert_eq!(first["truncated"], true);
     assert_eq!(names(&first), ["Flock 400", "Flock 401"]);
-    assert!(first.get("not_searched").is_none(), "{first}");
+    assert!(first.get("incomplete").is_none(), "{first}");
     let last = ok(&c, "search_contacts", page(599, 2)).await;
     assert_eq!(last["truncated"], false);
     assert_eq!(names(&last), ["Flock 999"]);
@@ -534,23 +610,28 @@ async fn the_app_password_limits_what_the_tools_can_do() {
     ] {
         let out = fails(&c, tool, args).await;
         assert_eq!(out["error"], "upstream_error", "{tool}: {out}");
-        assert!(
-            out["message"].as_str().unwrap().contains("permission"),
-            "{out}"
-        );
+        assert_eq!(out["message"], "Stalwart refused this change");
     }
     assert_eq!(found(&c, "fence").await, made, "and reading goes on");
     let mail = client(&server, &server.mail_only_key).await;
     let out = fails(&mail, "list_mailboxes", json!({})).await;
     assert_eq!(out["error"], "upstream_error");
 
+    // Without the permission for contacts the tools say so, call after
+    // call, and everything else goes on: that is no rejected login.
     let mail_only = s.create_app_password(MAIL_READ_PERMISSIONS).await;
     let server = spawn(s.http_base.as_str(), &s.user, &mail_only, "").await;
     let c = client(&server, &server.contacts_key).await;
-    let out = fails(&c, "search_contacts", json!({})).await;
-    assert_eq!(out["error"], "upstream_error");
     let mail = client(&server, &server.mail_only_key).await;
-    ok(&mail, "list_mailboxes", json!({})).await;
+    for _ in 0..3 {
+        let out = fails(&c, "search_contacts", json!({})).await;
+        assert_eq!(out["error"], "upstream_error");
+        assert!(
+            out["message"].as_str().unwrap().contains("permission"),
+            "{out}"
+        );
+        ok(&mail, "list_mailboxes", json!({})).await;
+    }
 }
 
 /// Nothing of a contact is logged: no argument and nothing that was read.
@@ -586,89 +667,161 @@ async fn contacts_never_reach_the_log() {
     assert!(!logs.contains("-marker"), "a value is in the log");
 }
 
-/// A stand-in for Stalwart with one contact, whose first `refusals`
-/// changes fail with `refusal`: (the answer to the set, how many sets it
-/// was asked for).
-async fn stand_in(refusals: usize, refusal: Value) -> (String, Arc<AtomicUsize>) {
-    let sets = Arc::new(AtomicUsize::new(0));
-    let counter = sets.clone();
-    let app = axum::Router::new().fallback(move |body: String| {
-        let (counter, refusal) = (counter.clone(), refusal.clone());
+/// A stand-in for Stalwart whose one address book answers a search with
+/// `search`, and every other request to it with `status` and `body`. Also
+/// counts the requests it gets.
+async fn stand_in(
+    search: &'static str,
+    status: u16,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>) {
+    use axum::http::{Method, StatusCode, Uri};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+        counter.fetch_add(1, Ordering::SeqCst);
         async move {
-            let Ok(request) = serde_json::from_str::<Value>(&body) else {
-                let session = json!({
-                    "primaryAccounts": {"urn:ietf:params:jmap:contacts": "c"},
-                    "apiUrl": "/jmap/"
-                });
-                return session.to_string();
-            };
-            let call = &request["methodCalls"][0];
-            let answer = match call[0].as_str().unwrap() {
-                "ContactCard/get" => json!(["ContactCard/get", {
-                    "state": "s", "list": [{"id": "b", "name": {"full": "Stand In"}}]
-                }, "0"]),
-                "ContactCard/set" => {
-                    assert_eq!(call[1]["ifInState"], "s", "every change is conditional");
-                    if counter.fetch_add(1, Ordering::SeqCst) < refusals {
-                        refusal
-                    } else {
-                        json!(["ContactCard/set", {"destroyed": ["b"], "updated": {"b": null}}, "0"])
-                    }
-                }
-                other => panic!("{other}"),
-            };
-            json!({"methodResponses": [answer]}).to_string()
+        let found = |path: &str, prop: &str| {
+            format!(
+                r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>{path}</D:href><D:propstat><D:prop>{prop}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+            )
+        };
+        let answer = match (method.as_str(), uri.path()) {
+            ("PROPFIND", "/.well-known/carddav") => {
+                found("/", "<D:current-user-principal><D:href>/p/</D:href></D:current-user-principal>")
+            }
+            ("PROPFIND", "/p/") => {
+                found("/p/", "<C:addressbook-home-set><D:href>/h/</D:href></C:addressbook-home-set>")
+            }
+            ("PROPFIND", "/h/") => {
+                found("/h/default/", "<D:resourcetype><C:addressbook/></D:resourcetype>")
+            }
+            ("REPORT", "/h/default/") => search.to_string(),
+            _ => return (StatusCode::from_u16(status).unwrap(), body.to_string()),
+        };
+        (StatusCode::MULTI_STATUS, answer)
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (url, sets)
+    (url, requests)
 }
 
-/// A change refused because of another one at the same moment is tried
-/// again after another look at the contact, and not for ever.
+/// The contact changes between the tool's own read and its request to
+/// change or delete it: Stalwart is told the etag and refuses.
 #[tokio::test]
-async fn a_change_is_tried_again_when_another_was_faster() {
-    let mismatch = json!(["error", {"type": "stateMismatch"}, "0"]);
-    let modified = |key: &str| json!(["ContactCard/set", {key: {"b": {"type": "forbidden"}}}, "0"]);
-    for (refusals, refusal, tool, error, sets) in [
-        (2, mismatch.clone(), "delete_contact", None, 3),
-        (2, mismatch.clone(), "update_contact", None, 3),
-        (1, modified("notUpdated"), "update_contact", None, 2),
-        (1, modified("notDestroyed"), "delete_contact", None, 2),
-        (99, mismatch, "delete_contact", Some("conflict"), 8),
-        (
-            99,
-            modified("notUpdated"),
-            "update_contact",
-            Some("upstream_error"),
-            8,
-        ),
-        // An answer that names neither success nor an error is no success.
-        (
-            1,
-            json!(["ContactCard/set", {}, "0"]),
-            "delete_contact",
-            Some("upstream_error"),
-            1,
-        ),
+async fn stalwart_is_asked_for_the_etag_with_the_change_itself() {
+    use axum::http::{HeaderMap, Method, StatusCode};
+    let (discovery, _) = stand_in("", 500, "").await;
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: axum::http::Uri, headers: HeaderMap| {
+            let url = format!("{discovery}{}", uri.path());
+            async move {
+                let etag = [("etag", "\"1\"")];
+                match method.as_str() {
+                    "PROPFIND" => {
+                        let answer = reqwest::Client::new().request(method, url).send().await;
+                        let answer = answer.unwrap().text().await.unwrap();
+                        (StatusCode::MULTI_STATUS, etag, answer)
+                    }
+                    "GET" => {
+                        let card = "BEGIN:VCARD\r\nFN:Ann\r\nEND:VCARD\r\n";
+                        (StatusCode::OK, etag, card.to_string())
+                    }
+                    _ if headers.get("if-match").is_some_and(|v| v == "\"1\"") => {
+                        (StatusCode::PRECONDITION_FAILED, etag, String::new())
+                    }
+                    _ => (StatusCode::NO_CONTENT, etag, String::new()),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.contacts_key).await;
+    let read = ok(&c, "get_contact", json!({"id": "default/a"})).await;
+    for (tool, fields) in [
+        ("update_contact", json!({"note": "x"})),
+        ("delete_contact", json!({})),
     ] {
-        let (url, asked) = stand_in(refusals, refusal.clone()).await;
+        let out = fails(&c, tool, change(&read, fields)).await;
+        assert_eq!(out["error"], "conflict", "{tool}: {out}");
+    }
+}
+
+/// An address book is no contact, and neither is anything outside the
+/// contacts of the account.
+#[tokio::test]
+async fn only_a_contact_has_an_id() {
+    let (_s, _server, c) = connect().await;
+    for id in ["default", "default/", "", "../cal/default/x", "default/x/y"] {
+        for (tool, args) in [
+            ("get_contact", json!({"id": id})),
+            (
+                "update_contact",
+                json!({"id": id, "etag": "1", "note": "x"}),
+            ),
+            ("delete_contact", json!({"id": id, "etag": "1"})),
+        ] {
+            let out = fails(&c, tool, args).await;
+            assert_eq!(out["error"], "invalid_argument", "{tool} {id:?}: {out}");
+        }
+    }
+}
+
+/// Where Stalwart returns only part of the contacts, or one under a name
+/// that makes no id, a search returns the others and says so. That is not
+/// what asks for another page.
+#[tokio::test]
+async fn a_search_that_is_not_complete_says_so() {
+    const CUT: &str = r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/h/default/a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag><C:address-data>BEGIN:VCARD
+FN:Ann
+END:VCARD
+</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/h/default/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response></D:multistatus>"#;
+    const ODD: &str = r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/h/default/a.vcf</D:href><D:propstat><D:prop><C:address-data>BEGIN:VCARD
+FN:Ann
+END:VCARD
+</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/h/default/a%2Fb.vcf</D:href><D:propstat><D:prop><C:address-data>BEGIN:VCARD
+FN:Bob
+END:VCARD
+</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+    for answer in [CUT, ODD] {
+        let (url, _) = stand_in(answer, 500, "").await;
         let server = spawn(&url, "alice@example.com", "unused", "").await;
         let c = client(&server, &server.contacts_key).await;
-        let read = ok(&c, "get_contact", json!({"id": "b"})).await;
-        let fields = if tool == "update_contact" {
-            json!({"note": "x"})
-        } else {
-            json!({})
-        };
-        let (failed, out) = support::server::call(&c, tool, change(&read, fields)).await;
+        let out = ok(&c, "search_contacts", json!({"text": "bob"})).await;
         assert_eq!(
-            failed.then(|| out["error"].as_str().unwrap()),
-            error,
-            "{refusal}: {out}"
+            (&out["incomplete"], &out["truncated"], &out["total"]),
+            (&json!(true), &json!(false), &json!(0))
         );
-        assert_eq!(asked.load(Ordering::SeqCst), sets, "{refusal}");
+        let out = ok(&c, "search_contacts", json!({})).await;
+        assert_eq!(out["contacts"], json!([{"id": "default/a", "name": "Ann"}]));
+    }
+}
+
+/// A 403 that says something is a rejected login, which counts toward
+/// Stalwart's ban: after it nothing is sent, by the mail tools either. One
+/// without a word is a missing permission, and stops nothing.
+#[tokio::test]
+async fn a_rejected_login_stops_every_tool() {
+    let problem = r#"{"type":"about:blank","status":403,"title":"Forbidden"}"#;
+    for (body, rejected) in [(problem, true), ("", false)] {
+        let (url, requests) = stand_in("", 403, body).await;
+        let server = spawn(&url, "alice@example.com", "unused", "").await;
+        let c = client(&server, &server.contacts_key).await;
+        let out = fails(&c, "get_contact", json!({"id": "default/a"})).await;
+        assert!(
+            out["message"].as_str().unwrap().contains("app password"),
+            "{out}"
+        );
+        let before = requests.load(Ordering::SeqCst);
+        let mail = client(&server, &server.mail_only_key).await;
+        fails(&c, "get_contact", json!({"id": "default/a"})).await;
+        fails(&mail, "list_mailboxes", json!({})).await;
+        let sent = requests.load(Ordering::SeqCst) - before;
+        assert_eq!(sent == 0, rejected, "{body:?}: {sent} more requests");
     }
 }

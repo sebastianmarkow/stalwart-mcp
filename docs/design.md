@@ -37,18 +37,19 @@ TLS reverse proxy
    │  HTTP
 stalwart-mcp   key check, Host/Origin check, per-key levels and limits
    │  HTTPS, Basic auth with an app password
-Stalwart       CalDAV (calendars, tasks)   JMAP (contacts, mail)
+Stalwart       CalDAV (calendars, tasks)   CardDAV (contacts)   JMAP (mail)
 ```
 
 One Rust binary built on [rmcp](https://github.com/modelcontextprotocol/rust-sdk)
 (stateless Streamable HTTP, MCP 2026-07-28 and older), axum and reqwest.
 Tasks are only reachable over CalDAV in Stalwart, so calendars and tasks use
-CalDAV, contacts and mail use JMAP. Both clients are built on one transport, each with a
-limit of its own on the requests it has in flight: 2 for CalDAV and 1 for
-JMAP, so at most 3 together (Stalwart allows 4 per account, shared with the
-user's other devices). The transport also retries when Stalwart is busy, caps
-responses at 32 MiB, follows redirects only to Stalwart's own origin, and
-holds the login pause, which the two clients share.
+CalDAV, contacts use CardDAV (see [Contacts](#contacts)) and mail uses JMAP. All
+clients are built on one transport, with limits on the requests in flight: 2
+for CalDAV and CardDAV together and 1 for JMAP, so at most 3 (Stalwart allows
+4 per account, shared with the user's other devices). The transport also
+retries when Stalwart is busy, caps responses at 32 MiB, follows redirects
+only to Stalwart's own origin, and holds the login pause, which the clients
+share.
 
 ## Access
 
@@ -98,25 +99,33 @@ holds the login pause, which the two clients share.
 
 ## Contacts
 
-- **JMAP, not CardDAV.** Stalwart then does the vCard work, and a change is a
-  patch of what changes. The contacts client has a session of its own, since
-  an app password may have the permissions for contacts and not for mail, and
-  shares the one JMAP request slot with the mail client.
-- **Nothing is kept between calls.** JMAP has no etag for a single object,
-  only a state for all contacts of the account. The etag is therefore a
-  digest of the contact as Stalwart returns it: any server can check it, and
-  a change to another contact is no conflict.
-- **A change** reads the contact again, compares the etag, and sends its patch
-  on the condition that no contact changed since (`ifInState`). If one did,
-  it starts over, at most 8 times. A patch names single entries, not lists,
-  so a number added on a phone at that moment stays.
-- **Search runs here.** Stalwart's own finds a contact about a second after it
-  was written and matches whole words. An agent that looks before it creates
-  would make duplicates. The server reads the contacts for each search (at
-  most 5,000; `not_searched` counts the rest) and matches parts of words, and
-  phone numbers in any notation.
+- **CardDAV, not JMAP.** A first version used JMAP. For every change Stalwart
+  then turns the whole vCard into a JSContact card and back, and version 1.3
+  loses data on the way: a new note could delete a labelled organisation, a
+  new label the phone number it was for, and the call reported success. JMAP
+  also has no etag for one contact, and its condition on a state let 2 to 3 of
+  100 simultaneous changes from a phone get lost. Over CardDAV a contact is
+  what an event is: a text with an etag, stored as it is sent.
+- **Edits are line by line**, as for events. A change replaces, adds or
+  removes the lines of the fields it names. Before anything is sent, the
+  server checks that every other line is there byte for byte and that a
+  parser reads them all; otherwise the write is refused.
+- **Nothing is kept between calls.** The id is the path and the etag is
+  Stalwart's. A change is sent with `If-Match`, a new contact with
+  `If-None-Match: *`.
+- **What was read can be given back.** A value is compared with what
+  `get_contact` shows before any rule for new text applies, so an entry
+  another app wrote oddly never blocks a change. What is not shown in full (a
+  long note, more than 20 entries) is not replaced.
+- **The name written out follows its parts.** `Lovelace, Ada` becomes
+  `Byron, Ada` with a new surname. A name that does not hold the old part
+  stays as it is.
+- **Search runs here.** Stalwart's own misses most of what it should find. The
+  server reads the contacts for each search, without photos, and matches
+  parts of words, and phone numbers in any notation. `incomplete` says when
+  it did not reach all of them.
 - **What is not shown is named.** `other_fields` lists what a contact also
-  holds, such as a photo, and a change leaves it alone.
+  holds, such as a photo.
 
 ## Mail
 

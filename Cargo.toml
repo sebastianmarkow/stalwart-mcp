@@ -33,6 +33,7 @@ tokio-util = "0.7"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1.26"
 url = { version = "2.5.9", features = ["serde"] }
 
 # 0.1.22 answers 400 when the start of HTTP/2 arrives in pieces

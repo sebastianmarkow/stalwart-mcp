@@ -1,6 +1,7 @@
 //! Ids for collections and items: the DAV href relative to the account's
 //! calendar home, in plain text. A collection is `<collection>`, an item
 //! `<collection>/<name>` without the `.ics` nearly every name ends in.
+//! Contacts are the same below the account's contacts home, with `.vcf`.
 //! Decoding refuses anything that would leave the home.
 //!
 //! The mapping is one to one. A name is written short (`abc` for
@@ -23,12 +24,22 @@ pub const MAX_ID_BYTES: usize = 1024;
 /// The ending left out of a short name.
 const ENDING: &str = ".ics";
 
-/// Encodes a server-provided `href` under `home`.
+/// Encodes a server-provided `href` under the calendar home `home`.
 pub fn encode(home: &str, href: &str) -> Result<String, ToolError> {
+    encode_as(home, href, ENDING)
+}
+
+/// Decodes a client-provided id to an href under the calendar home `home`.
+pub fn decode(home: &str, id: &str) -> Result<String, ToolError> {
+    decode_as(home, id, ENDING)
+}
+
+/// As `encode`, for a home whose names end in `ending`.
+pub(crate) fn encode_as(home: &str, href: &str, ending: &str) -> Result<String, ToolError> {
     let rel = href.strip_prefix(home).ok_or(ToolError::InvalidId)?;
     check_relative(rel)?;
     let (collection, name) = rel.split_once('/').ok_or(ToolError::InvalidId)?;
-    let id = match name.strip_suffix(ENDING) {
+    let id = match name.strip_suffix(ending) {
         _ if name.is_empty() => collection.to_string(),
         Some(short) if valid_segment(short) && !short.starts_with(ESCAPE) => {
             format!("{collection}/{short}")
@@ -42,10 +53,10 @@ pub fn encode(home: &str, href: &str) -> Result<String, ToolError> {
     Ok(id)
 }
 
-/// Decodes a client-provided id to an href under `home`. An id is taken
-/// only in the one form `encode` writes for its href, and only up to
+/// As `decode`, for a home whose names end in `ending`. An id is taken only
+/// in the one form `encode_as` writes for its href, and only up to
 /// `MAX_ID_BYTES`.
-pub fn decode(home: &str, id: &str) -> Result<String, ToolError> {
+pub(crate) fn decode_as(home: &str, id: &str, ending: &str) -> Result<String, ToolError> {
     if id.len() > MAX_ID_BYTES {
         return Err(ToolError::InvalidId);
     }
@@ -53,12 +64,12 @@ pub fn decode(home: &str, id: &str) -> Result<String, ToolError> {
         None => format!("{id}/"),
         Some((collection, name)) => match name.strip_prefix(ESCAPE) {
             Some(whole) => format!("{collection}/{whole}"),
-            None => format!("{collection}/{name}{ENDING}"),
+            None => format!("{collection}/{name}{ending}"),
         },
     };
     check_relative(&rel)?;
     let href = format!("{home}{rel}");
-    if encode(home, &href)? != id {
+    if encode_as(home, &href, ending)? != id {
         return Err(ToolError::InvalidId);
     }
     Ok(href)

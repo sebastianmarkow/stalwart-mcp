@@ -89,7 +89,7 @@ pub(crate) async fn load(ctx: &Ctx, caller: Caller<'_>, id: &str) -> Result<Load
     };
     let collection_id = ids::encode(dav.home(), &format!("{collection_href}/"))?;
     let item = dav.get(&href).await?;
-    Stored::of(&item.ical).check(caller, crate::config::Level::Read)?;
+    Stored::of(&item.text).check(caller, crate::config::Level::Read)?;
     Ok(Loaded {
         item,
         collection_id,
@@ -262,10 +262,10 @@ pub async fn item_json(
         item,
         collection_id,
     } = load(ctx, caller, id).await?;
-    if ical::parse(&item.ical).is_none() {
+    if ical::parse(&item.text).is_none() {
         return Err(ToolError::Upstream);
     }
-    let content = content(&item.ical, ctx.cfg.default_timezone, ITEM_DESCRIPTION_CHARS)
+    let content = content(&item.text, ctx.cfg.default_timezone, ITEM_DESCRIPTION_CHARS)
         .ok_or(ToolError::NotFound)?;
     // The warning first: it has to be read before the content.
     let mut out = fields(json!({
@@ -280,7 +280,7 @@ pub async fn item_json(
     let mut truncated = content.description_cut;
     out.extend(content.fields);
     if raw {
-        let raw = raw_field(&item.ical);
+        let raw = raw_field(&item.text);
         out.insert("raw".into(), json!(raw));
         truncated |= raw.is_none();
     }
