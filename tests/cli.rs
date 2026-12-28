@@ -342,8 +342,9 @@ fn log_format_defaults_to_text() {
 }
 
 /// The release is written down where a reader looks: the newest entry of
-/// the changelog is this version and starts with the breaking changes and
-/// how to upgrade, and the commands in the documentation name its image.
+/// the changelog is this version and starts with the breaking changes, if it
+/// has any, and how to upgrade, and the commands in the documentation name
+/// its image.
 #[test]
 fn the_documentation_is_of_this_version() {
     let version = env!("CARGO_PKG_VERSION");
@@ -359,18 +360,18 @@ fn the_documentation_is_of_this_version() {
         .lines()
         .filter_map(|l| l.strip_prefix("### "))
         .collect();
-    assert_eq!(sections[0], "Breaking changes", "{sections:?}");
-    assert!(sections[1].starts_with("Upgrading from "), "{sections:?}");
+    let breaks = newest.contains("### Breaking changes");
+    assert_eq!(sections[0] == "Breaking changes", breaks, "{sections:?}");
+    let upgrading = sections[usize::from(breaks)];
+    assert!(upgrading.starts_with("Upgrading from "), "{sections:?}");
     // Each breaking change says what to do about it.
-    let breaking = newest
-        .split("### Breaking changes")
-        .nth(1)
-        .and_then(|rest| rest.split("\n### ").next())
-        .unwrap();
-    let changes: Vec<&str> = breaking.split("\n- **").skip(1).collect();
-    assert!(!changes.is_empty());
-    for change in changes {
-        assert!(change.contains("Migration:"), "no migration line: {change}");
+    if let Some(rest) = newest.split("### Breaking changes").nth(1) {
+        let breaking = rest.split("\n### ").next().unwrap();
+        let changes: Vec<&str> = breaking.split("\n- **").skip(1).collect();
+        assert!(!changes.is_empty());
+        for change in changes {
+            assert!(change.contains("Migration:"), "no migration line: {change}");
+        }
     }
     assert!(changelog.contains(&format!("\n[{version}]: https://")));
     let minor = version.rsplit_once('.').unwrap().0;
