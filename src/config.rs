@@ -48,8 +48,8 @@ pub struct StalwartConfig {
 }
 
 /// What a client's key may do with one side, the calendar (events), the
-/// tasks or the contacts: nothing, read, or read and write. Ordered: a higher level
-/// includes the lower ones.
+/// tasks or the contacts: nothing, read, or read and write. Ordered: a
+/// higher level includes the lower ones.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, clap::ValueEnum,
 )]

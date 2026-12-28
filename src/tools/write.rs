@@ -9,7 +9,7 @@ use crate::error::ToolError;
 use crate::ical_write::{self, EventInput, TaskInput, TaskStatus};
 use crate::{ical, ids};
 
-const CREATE: Hints = Hints {
+pub(super) const CREATE: Hints = Hints {
     read_only: false,
     destructive: false,
     idempotent: false,
@@ -17,7 +17,7 @@ const CREATE: Hints = Hints {
 };
 /// Updates and deletes are conditional on the etag, so repeating one is
 /// harmless.
-const CHANGE: Hints = Hints {
+pub(super) const CHANGE: Hints = Hints {
     read_only: false,
     destructive: true,
     idempotent: true,
@@ -94,6 +94,30 @@ struct UpdateTaskArgs {
 pub(super) fn normalised_etag(etag: &str) -> String {
     let bare = etag.trim().trim_start_matches("W/").trim_matches('"');
     format!("\"{bare}\"")
+}
+
+/// A change needs the etag of a read: checked before anything is loaded.
+pub(super) fn check_given(etag: &str) -> Result<(), ToolError> {
+    if etag.trim().is_empty() {
+        return Err(ToolError::invalid(
+            "etag is required: pass the etag from your read",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether what is stored is still what the caller read as `etag`. The
+/// change itself asks Stalwart the same once more (`If-Match`).
+pub(super) fn check_etag(current: &RawItem, etag: &str) -> Result<(), ToolError> {
+    // Without an etag from Stalwart nothing can be changed safely.
+    if current.etag.trim().is_empty() {
+        tracing::warn!("Stalwart returned no etag for an item");
+        return Err(ToolError::Upstream);
+    }
+    if normalised_etag(&current.etag) != normalised_etag(etag) {
+        return Err(ToolError::Conflict);
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -458,11 +482,7 @@ async fn load_for_change(
     id: &str,
     etag: &str,
 ) -> Result<RawItem, ToolError> {
-    if etag.trim().is_empty() {
-        return Err(ToolError::invalid(
-            "etag is required: pass the etag from your read",
-        ));
-    }
+    check_given(etag)?;
     let dav = ctx.dav().await?;
     let href = ids::decode(dav.home(), id)?;
     // A collection: changing it would change a whole calendar.
@@ -481,14 +501,7 @@ async fn load_for_change(
             Comp::Task => "this id is an event; use update_event",
         }));
     }
-    // Without an etag from Stalwart the item cannot be changed safely.
-    if current.etag.trim().is_empty() {
-        tracing::warn!("Stalwart returned no etag for an item");
-        return Err(ToolError::Upstream);
-    }
-    if normalised_etag(&current.etag) != normalised_etag(etag) {
-        return Err(ToolError::Conflict);
-    }
+    check_etag(&current, etag)?;
     Ok(current)
 }
 

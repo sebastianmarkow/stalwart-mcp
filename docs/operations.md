@@ -49,9 +49,9 @@ content of the call:
 INFO stalwart_mcp::mcp: tool call client="claude-ai" tool="search_emails" outcome="ok" duration_ms=212 result_bytes=18304 truncated=false items=25 params="from,text"
 ```
 
-Audit lines for writes and sends carry ids (item, contact, draft, submission), which
-tie a send to its draft. An event's or task's id is its collection and the
-name it is stored under. Some warnings carry an event's UID or href. No
+Audit lines for writes and sends carry ids (item, contact, draft, submission),
+which tie a send to its draft. An event's or task's id is its collection and
+the name it is stored under. Some warnings carry an event's UID or href. No
 log line contains names, addresses, subjects, bodies, summaries, keys or
 passwords.
 

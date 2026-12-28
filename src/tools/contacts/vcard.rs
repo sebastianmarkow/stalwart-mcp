@@ -94,6 +94,11 @@ fn split(text: &str, sep: char, quotes: bool) -> Vec<&str> {
     out
 }
 
+/// The values of a list, as text.
+pub(super) fn values(list: &str) -> impl Iterator<Item = String> {
+    split(list, ',', false).into_iter().map(unescape)
+}
+
 /// A value with its escapes undone.
 pub(super) fn unescape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -170,11 +175,6 @@ impl Prop {
     /// The parts of a structured value, as they are written.
     pub(super) fn parts(&self) -> Vec<&str> {
         split(&self.value, ';', false)
-    }
-
-    /// The values of a list, as text.
-    pub(super) fn list(&self) -> impl Iterator<Item = String> {
-        split(&self.value, ',', false).into_iter().map(unescape)
     }
 
     /// The first value of a parameter.
@@ -259,6 +259,14 @@ impl Card {
         self.all(name).next()
     }
 
+    /// The first line of this name to edit and `put` back, or a new one.
+    pub(super) fn own(&self, name: &str) -> (Option<usize>, Prop) {
+        match self.first(name) {
+            Some((at, prop)) => (Some(at), prop.clone()),
+            None => (None, Prop::new(name, String::new())),
+        }
+    }
+
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         self.props().map(|(_, p)| p.name.as_str())
     }
@@ -273,10 +281,13 @@ impl Card {
         entry.prop = prop;
     }
 
-    /// Replaces the line at `at`, or adds one.
+    /// Replaces the line at `at`, or adds one. One without a value is
+    /// removed, or not added.
     pub(super) fn put(&mut self, at: Option<usize>, prop: Prop) {
         match at {
+            Some(at) if prop.value.is_empty() => self.remove(at),
             Some(at) => self.set(at, prop),
+            None if prop.value.is_empty() => {}
             None => self.added.push(prop),
         }
     }

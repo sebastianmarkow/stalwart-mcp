@@ -21,7 +21,8 @@ server enforces them.
 - **Mail:** search, read messages and threads, write drafts, mark, flag, move
   and trash mail, and send drafts.
 - **Per-key permissions:** separate `none` / `read` / `write` levels for the
-  calendar, for tasks and for contacts, and `none` / `read` / `write` / `send` for mail.
+  calendar, for tasks and for contacts, and `none` / `read` / `write` / `send`
+  for mail.
 - **Safe changes:** every update needs the item's etag, edits touch only the
   lines they change, invitations are never modified, and a recurring series
   is only changed when the agent says so.

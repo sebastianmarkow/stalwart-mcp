@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
-use super::vcard::{Card, Prop, unescape};
+use super::vcard::{Card, Prop, unescape, values};
 use crate::content_lines::escape;
 use crate::error::ToolError;
 use crate::text::{cut, has_invisible, is_address, strip_invisible};
@@ -78,19 +78,23 @@ const LABEL_TYPES: [&str; 5] = ["HOME", "WORK", "CELL", "FAX", "IPHONE"];
 const APPLE_NO_YEAR: &str = "1604";
 const APPLE_OMIT_YEAR: &str = "X-APPLE-OMIT-YEAR";
 
-/// What a contact is to become. A field left out stays as it is; an empty
-/// one is removed.
-#[derive(Default)]
+// What a contact is to become, and the arguments of create_contact. A field
+// left out stays as it is; an empty one is removed. (No doc comment: it
+// would be sent to the client as the tool's schema.)
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Fields {
     pub(super) given_name: Option<String>,
     pub(super) surname: Option<String>,
     pub(super) organization: Option<String>,
     pub(super) department: Option<String>,
     pub(super) job_title: Option<String>,
-    pub(super) emails: Option<Vec<Email>>,
+    pub(super) email_addresses: Option<Vec<Email>>,
     pub(super) phones: Option<Vec<Phone>>,
     pub(super) addresses: Option<Vec<Address>>,
+    /// YYYY-MM-DD, or --MM-DD without the year.
     pub(super) birthday: Option<String>,
+    /// Plain text, at most 7,000 characters.
     pub(super) note: Option<String>,
 }
 
@@ -142,9 +146,8 @@ fn text(card: &Card, name: &str) -> String {
 /// A part of a name or an address as text. Its values, where it has
 /// several, are separated by `by`.
 fn part(prop: &Prop, at: usize, by: &str) -> String {
-    let parts = prop.parts();
-    let values = Prop::new("", parts.get(at).copied().unwrap_or_default().to_string());
-    values.list().collect::<Vec<_>>().join(by)
+    let part = prop.parts().get(at).copied().unwrap_or_default();
+    values(part).collect::<Vec<_>>().join(by)
 }
 
 /// The five parts of the name.
@@ -177,7 +180,9 @@ const UNITS: &str = "; ";
 
 /// What the contact is called: its name, or what stands in for one.
 fn display_name(card: &Card) -> String {
-    let nickname = card.first("NICKNAME").and_then(|(_, n)| n.list().next());
+    let nickname = card
+        .first("NICKNAME")
+        .and_then(|(_, n)| values(&n.value).next());
     let candidates = [
         text(card, "FN"),
         written_out(&name_parts(card)),
@@ -256,28 +261,24 @@ const ADDRESSES: List = List {
     },
 };
 
-/// The entries of a list: where each is in the card, and how it is shown.
-/// One that shows nothing is none: it is not named, and stays.
-fn listed(card: &Card, list: &List) -> Vec<(usize, Value)> {
+/// The entries of a list: where each is in the card, its line, and how it is
+/// shown. One that shows nothing is none: it is not named, and stays.
+fn listed<'a>(card: &'a Card, list: &List) -> impl Iterator<Item = (usize, &'a Prop, Value)> {
     let all = card.all(list.property);
-    let all = all.map(|(at, p)| (at, (list.show)(p)));
+    let all = all.map(|(at, p)| (at, p, (list.show)(p)));
     let empty = |v: &Value| v.as_object().is_some_and(|o| o.values().all(|f| f == ""));
-    all.filter(|(_, v)| !empty(v)).collect()
+    all.filter(move |(_, _, v)| !empty(v))
 }
 
 /// A list as get_contact shows it.
 fn show_list(card: &Card, list: &List) -> Vec<Value> {
-    let entries = card.all(list.property).collect::<Vec<_>>();
-    let label_of = |at: usize| {
-        let found = entries.iter().find(|(there, _)| *there == at);
-        found.map(|(_, p)| label(card, p)).unwrap_or_default()
-    };
-    let all = listed(card, list).into_iter().take(LIST_MAX);
-    all.map(|(at, mut entry)| {
-        entry["label"] = json!(label_of(at));
-        entry
-    })
-    .collect()
+    let entries = listed(card, list).take(LIST_MAX);
+    entries
+        .map(|(_, prop, mut entry)| {
+            entry["label"] = json!(label(card, prop));
+            entry
+        })
+        .collect()
 }
 
 /// A birthday as `YYYY-MM-DD`, or `--MM-DD` without a year; as much of it
@@ -335,13 +336,9 @@ fn other_fields(card: &Card) -> Vec<String> {
 }
 
 fn kind(card: &Card) -> String {
-    let kind = text(card, "KIND");
-    let kind = if kind.is_empty() {
-        text(card, "X-ADDRESSBOOKSERVER-KIND")
-    } else {
-        kind
-    };
-    shown(&kind.to_lowercase())
+    let mut kinds = KINDS.iter().map(|name| text(card, name));
+    let kind = kinds.find(|kind| !kind.is_empty());
+    shown(&kind.unwrap_or_default().to_lowercase())
 }
 
 /// Whether the card is a group: a list of contacts, and none itself.
@@ -355,7 +352,7 @@ pub(super) fn contact(vcard: &str) -> Value {
     let (organization, department) = organization(&card);
     let name = name_parts(&card);
     let note = note(&card);
-    let nicknames = card.all("NICKNAME").flat_map(|(_, n)| n.list());
+    let nicknames = card.all("NICKNAME").flat_map(|(_, n)| values(&n.value));
     let nicknames: Vec<String> = nicknames.take(LIST_MAX).map(|n| shown(&n)).collect();
     let links = card.all("URL").take(LIST_MAX);
     let mut out = json!({
@@ -398,24 +395,12 @@ pub(super) fn uid(vcard: &str) -> Option<String> {
 const ENTRY_LIST_MAX: usize = 5;
 
 /// The lines a search looks in.
-const SEARCHED: [&str; 9] = [
+pub(super) const SEARCHED: [&str; 9] = [
     "FN", "N", "NICKNAME", "ORG", "TITLE", "EMAIL", "TEL", "ADR", "NOTE",
 ];
 
-/// The lines a search reads.
-pub(super) const READ: [&str; 11] = [
-    "FN",
-    "N",
-    "NICKNAME",
-    "ORG",
-    "TITLE",
-    "EMAIL",
-    "TEL",
-    "ADR",
-    "NOTE",
-    "KIND",
-    "X-ADDRESSBOOKSERVER-KIND",
-];
+/// The lines that say whether a contact is a group.
+pub(super) const KINDS: [&str; 2] = ["KIND", "X-ADDRESSBOOKSERVER-KIND"];
 
 /// `text` as a search compares it: a letter with an accent is the same
 /// however it is stored, and so is any kind of space.
@@ -439,8 +424,8 @@ impl Found {
         let searched = SEARCHED.iter().flat_map(|name| card.all(name));
         let searched: Vec<String> = searched.map(|(_, p)| p.text()).collect();
         let list = |list: &List, field: &str| -> Vec<Value> {
-            let all = listed(&card, list).into_iter().take(ENTRY_LIST_MAX);
-            all.map(|(_, entry)| entry[field].clone()).collect()
+            let all = listed(&card, list).take(ENTRY_LIST_MAX);
+            all.map(|(_, _, entry)| entry[field].clone()).collect()
         };
         let name = display_name(&card);
         let kind = kind(&card);
@@ -515,15 +500,6 @@ fn check_lines(field: &str, text: &str, max: usize) -> Result<(), ToolError> {
         return Err(ToolError::invalid(format!(
             "{field} has at most {max} characters, no control characters but line feeds and \
              tabs, and no invisible characters"
-        )));
-    }
-    Ok(())
-}
-
-fn check_count(field: &str, count: usize) -> Result<(), ToolError> {
-    if count > LIST_MAX {
-        return Err(ToolError::invalid(format!(
-            "{field} holds at most {LIST_MAX} entries"
         )));
     }
     Ok(())
@@ -639,13 +615,15 @@ fn set_label(
 /// Makes a list the one given. An entry that is there already stays, with
 /// everything the tools do not show of it.
 fn edit_list(card: &mut Card, list: &List, given: Vec<Given>) -> Result<(), ToolError> {
-    check_count(list.field, given.len())?;
-    let mut stored = Vec::new();
-    for (at, shown) in listed(card, list) {
-        if let Some((_, prop)) = card.all(list.property).find(|(there, _)| *there == at) {
-            stored.push((at, shown, label(card, prop), prop.clone()));
-        }
+    if given.len() > LIST_MAX {
+        return Err(ToolError::invalid(format!(
+            "{} holds at most {LIST_MAX} entries",
+            list.field
+        )));
     }
+    let mut stored: Vec<_> = listed(card, list)
+        .map(|(at, prop, shown)| (at, shown, label(card, prop), prop.clone()))
+        .collect();
     if stored.len() > LIST_MAX {
         return Err(ToolError::refused(
             "too_many_entries",
@@ -748,9 +726,8 @@ fn edit_name(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
     }
     let organization = organization.unwrap_or(&old_organization);
 
-    let full = card.first("FN").map(|(at, p)| (at, p.clone()));
-    let old_full = full.as_ref().map(|(_, p)| p.text().trim().to_string());
-    let old_full = old_full.unwrap_or_default();
+    let (full_at, mut full) = card.own("FN");
+    let old_full = full.text().trim().to_string();
     let had_parts = !written_out(&old).is_empty();
     let first_of = |a: &str, b: &str| {
         if a.is_empty() {
@@ -784,11 +761,7 @@ fn edit_name(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
     }
 
     if renamed {
-        let stored = card.first("N").map(|(at, p)| (at, p.clone()));
-        let (at, mut prop) = stored.map_or_else(
-            || (None, Prop::new("N", String::new())),
-            |(at, p)| (Some(at), p),
-        );
+        let (at, mut prop) = card.own("N");
         let mut parts: Vec<String> = prop.parts().into_iter().map(str::to_string).collect();
         parts.resize(parts.len().max(5), String::new());
         for part in [GIVEN, SURNAME].into_iter().filter(|p| old[*p] != new[*p]) {
@@ -801,12 +774,8 @@ fn edit_name(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
         card.put(at, prop);
     }
     if new_full != old_full {
-        let (at, mut prop) = full.map_or_else(
-            || (None, Prop::new("FN", String::new())),
-            |(at, p)| (Some(at), p),
-        );
-        prop.value = escape(&new_full);
-        card.put(at, prop);
+        full.value = escape(&new_full);
+        card.put(full_at, full);
     }
     Ok(())
 }
@@ -818,11 +787,7 @@ fn edit_organization(card: &mut Card, fields: &Fields) {
     if new_name.is_none() && new_department.is_none() {
         return;
     }
-    let stored = card.first("ORG").map(|(at, p)| (at, p.clone()));
-    let (at, mut prop) = stored.map_or_else(
-        || (None, Prop::new("ORG", String::new())),
-        |(at, p)| (Some(at), p),
-    );
+    let (at, mut prop) = card.own("ORG");
     let mut parts: Vec<String> = prop.parts().into_iter().map(str::to_string).collect();
     if let Some(name) = new_name {
         parts[0] = escape(name);
@@ -837,30 +802,19 @@ fn edit_organization(card: &mut Card, fields: &Fields) {
             parts.push(escape(new));
         }
     }
-    prop.value = parts.join(";");
-    edit(card, at, prop, parts.iter().all(|p| p.trim().is_empty()));
-}
-
-/// Puts a line in its place, or removes the one there when it is empty.
-fn edit(card: &mut Card, at: Option<usize>, prop: Prop, empty: bool) {
-    match at {
-        Some(at) if empty => card.remove(at),
-        None if empty => {}
-        at => card.put(at, prop),
+    if parts.iter().all(|p| p.trim().is_empty()) {
+        parts.clear();
     }
+    prop.value = parts.join(";");
+    card.put(at, prop);
 }
 
 fn edit_job_title(card: &mut Card, fields: &Fields) {
-    let Some(title) = wanted(&fields.job_title, &text(card, "TITLE")) else {
-        return;
-    };
-    let stored = card.first("TITLE").map(|(at, p)| (at, p.clone()));
-    let (at, mut prop) = stored.map_or_else(
-        || (None, Prop::new("TITLE", String::new())),
-        |(at, p)| (Some(at), p),
-    );
-    prop.value = escape(title);
-    edit(card, at, prop, title.is_empty());
+    let (at, mut prop) = card.own("TITLE");
+    if let Some(title) = wanted(&fields.job_title, &prop.text()) {
+        prop.value = escape(title);
+        card.put(at, prop);
+    }
 }
 
 /// Reads `YYYY-MM-DD`, or `--MM-DD` for a birthday without a year, as it is
@@ -883,15 +837,11 @@ fn parse_birthday(text: &str) -> Result<(String, bool), ToolError> {
 }
 
 fn edit_birthday(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
-    let stored = card.first("BDAY").map(|(at, p)| (at, p.clone()));
-    let now = stored.as_ref().map(|(_, p)| show_birthday(&p.text()));
-    let Some(birthday) = wanted(&fields.birthday, &now.unwrap_or_default()) else {
+    let (at, mut prop) = card.own("BDAY");
+    let Some(birthday) = wanted(&fields.birthday, &show_birthday(&prop.text())) else {
         return Ok(());
     };
-    let (at, mut prop) = stored.map_or_else(
-        || (None, Prop::new("BDAY", String::new())),
-        |(at, p)| (Some(at), p),
-    );
+    prop.value.clear();
     if !birthday.is_empty() {
         let (date, has_year) = parse_birthday(birthday)?;
         for param in ["VALUE", "CALSCALE", APPLE_OMIT_YEAR] {
@@ -903,7 +853,7 @@ fn edit_birthday(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
         prop.add_param("VALUE", "DATE");
         prop.value = date;
     }
-    edit(card, at, prop, birthday.is_empty());
+    card.put(at, prop);
     Ok(())
 }
 
@@ -925,16 +875,11 @@ fn edit_note(card: &mut Card, fields: &Fields) -> Result<(), ToolError> {
         ));
     }
     check_lines("note", text, NOTE_CHARS)?;
-    let mut stored: Vec<(usize, Prop)> = card.all("NOTE").map(|(at, p)| (at, p.clone())).collect();
-    stored
-        .drain(1.min(stored.len())..)
-        .for_each(|(at, _)| card.remove(at));
-    let (at, mut prop) = stored.pop().map_or_else(
-        || (None, Prop::new("NOTE", String::new())),
-        |(at, p)| (Some(at), p),
-    );
+    let (at, mut prop) = card.own("NOTE");
+    let others: Vec<usize> = card.all("NOTE").skip(1).map(|(at, _)| at).collect();
+    others.into_iter().for_each(|at| card.remove(at));
     prop.value = escape(text);
-    edit(card, at, prop, text.is_empty());
+    card.put(at, prop);
     Ok(())
 }
 
@@ -960,7 +905,7 @@ pub(super) fn changed(
     edit_name(&mut card, fields)?;
     edit_organization(&mut card, fields);
     edit_job_title(&mut card, fields);
-    if let Some(emails) = &fields.emails {
+    if let Some(emails) = &fields.email_addresses {
         edit_list(&mut card, &EMAILS, emails.iter().map(given_email).collect())?;
     }
     if let Some(phones) = &fields.phones {
@@ -978,7 +923,7 @@ pub(super) fn changed(
     if !card.changed() {
         return Ok(None);
     }
-    if let Some((at, mut rev)) = card.first("REV").map(|(at, p)| (at, p.clone())) {
+    if let (Some(at), mut rev) = card.own("REV") {
         rev.value = now.format("%Y%m%dT%H%M%SZ").to_string();
         card.set(at, rev);
     }
@@ -1015,32 +960,18 @@ mod tests {
         )
     }
 
-    fn email(address: &str, label: Option<&str>) -> Email {
-        Email {
-            address: address.into(),
-            label: label.map(Into::into),
-        }
+    fn fields(of: Value) -> Fields {
+        serde_json::from_value(of).unwrap()
     }
 
-    fn phone(number: &str, label: Option<&str>) -> Phone {
-        Phone {
-            number: number.into(),
-            label: label.map(Into::into),
-        }
-    }
-
-    fn some(text: &str) -> Option<String> {
-        Some(text.into())
-    }
-
-    fn edited(vcard: &str, fields: Fields) -> String {
-        let new = changed(vcard, &fields, now()).unwrap();
+    fn edited(vcard: &str, to: Value) -> String {
+        let new = changed(vcard, &fields(to), now()).unwrap();
         new.unwrap_or_else(|| vcard.to_string())
     }
 
     /// The lines an edit takes away and the ones it adds, but for `REV`.
-    fn diff(vcard: &str, fields: Fields) -> (Vec<String>, Vec<String>) {
-        let after = edited(vcard, fields);
+    fn diff(vcard: &str, to: Value) -> (Vec<String>, Vec<String>) {
+        let after = edited(vcard, to);
         let lines = |text: &str| -> Vec<String> {
             let text = text.replace("\r\n ", "");
             let lines = text.split("\r\n").filter(|l| !l.starts_with("REV"));
@@ -1058,8 +989,8 @@ mod tests {
     }
 
     #[track_caller]
-    fn changes(vcard: &str, fields: Fields, gone: &[&str], new: &[&str]) {
-        let (g, n) = diff(vcard, fields);
+    fn changes(vcard: &str, to: Value, gone: &[&str], new: &[&str]) {
+        let (g, n) = diff(vcard, to);
         assert_eq!((g, n), (strings(gone), strings(new)));
     }
 
@@ -1068,40 +999,37 @@ mod tests {
     }
 
     #[track_caller]
-    fn invalid(vcard: &str, fields: Fields) -> String {
-        match changed(vcard, &fields, now()) {
+    fn invalid(vcard: &str, to: Value) -> String {
+        match changed(vcard, &fields(to), now()) {
             Err(ToolError::InvalidArgument(m)) => m,
             other => panic!("{other:?}"),
         }
     }
 
     #[track_caller]
-    fn refused(vcard: &str, fields: Fields, expected: &str) {
-        match changed(vcard, &fields, now()) {
+    fn refused(vcard: &str, to: Value, expected: &str) {
+        match changed(vcard, &fields(to), now()) {
             Err(ToolError::Refused { reason, .. }) => assert_eq!(reason, expected),
             other => panic!("{other:?}"),
         }
     }
 
-    /// Everything `contact` shows, given back.
-    fn as_read(vcard: &str) -> Fields {
-        let shown = contact(vcard);
-        let text = |field: &str| shown[field].as_str().map(str::to_string);
-        let mut lists = shown.clone();
-        crate::tools::absent_means_unset(&mut lists);
-        let list = |field: &str| lists.get(field).cloned().unwrap_or(json!([]));
-        Fields {
-            given_name: text("given_name"),
-            surname: text("surname"),
-            organization: text("organization"),
-            department: text("department"),
-            job_title: text("job_title"),
-            emails: serde_json::from_value(list("email_addresses")).unwrap(),
-            phones: serde_json::from_value(list("phones")).unwrap(),
-            addresses: serde_json::from_value(list("addresses")).unwrap(),
-            birthday: text("birthday"),
-            note: text("note"),
+    /// Everything a client reads of a contact, given back, and what it reads
+    /// nothing of as empty.
+    fn as_read(vcard: &str) -> Value {
+        let mut shown = contact(vcard);
+        crate::tools::absent_means_unset(&mut shown);
+        let mut fields = json!({
+            "given_name": "", "surname": "", "organization": "", "department": "",
+            "job_title": "", "email_addresses": [], "phones": [], "addresses": [],
+            "birthday": "", "note": ""
+        });
+        for (name, value) in fields.as_object_mut().unwrap() {
+            if let Some(shown) = shown.get(name) {
+                *value = shown.clone();
+            }
         }
+        fields
     }
 
     #[test]
@@ -1219,98 +1147,46 @@ mod tests {
             "a\u{2028}b",
             &long,
         ] {
-            for fields in [
-                Fields {
-                    given_name: some(bad),
-                    ..Default::default()
-                },
-                Fields {
-                    surname: some(bad),
-                    ..Default::default()
-                },
-                Fields {
-                    organization: some(bad),
-                    ..Default::default()
-                },
-                Fields {
-                    department: some(bad),
-                    ..Default::default()
-                },
-                Fields {
-                    job_title: some(bad),
-                    ..Default::default()
-                },
-                Fields {
-                    emails: Some(vec![email("a@example.com", Some(bad))]),
-                    ..Default::default()
-                },
-                Fields {
-                    // Also as the label of an entry that is there.
-                    emails: Some(vec![email("ada@example.org", Some(bad))]),
-                    ..Default::default()
-                },
-                Fields {
-                    phones: Some(vec![phone("1", Some(bad))]),
-                    ..Default::default()
-                },
-                Fields {
-                    phones: Some(vec![phone(&format!("1{bad}"), None)]),
-                    ..Default::default()
-                },
+            for to in [
+                json!({"given_name": bad}),
+                json!({"surname": bad}),
+                json!({"organization": bad}),
+                json!({"department": bad}),
+                json!({"job_title": bad}),
+                json!({"email_addresses": [{"address": "a@example.com", "label": bad}]}),
+                // Also as the label of an entry that is there.
+                json!({"email_addresses": [{"address": "ada@example.org", "label": bad}]}),
+                json!({"phones": [{"number": "1", "label": bad}]}),
+                json!({"phones": [{"number": format!("1{bad}")}]}),
             ] {
-                invalid(STORED, fields);
+                invalid(STORED, to);
             }
         }
         for bad in ["a\rb", "a\u{200B}", &"x".repeat(NOTE_CHARS + 1)] {
-            invalid(
-                STORED,
-                Fields {
-                    note: some(bad),
-                    ..Default::default()
-                },
-            );
+            invalid(STORED, json!({"note": bad}));
         }
     }
 
     /// The error names the rule and never what was given.
     #[test]
     fn unusable_values_are_refused_without_repeating_them() {
-        let birthday = |text: &str| Fields {
-            birthday: some(text),
-            ..Default::default()
-        };
-        let emails = |emails| Fields {
-            emails: Some(emails),
-            ..Default::default()
-        };
-        for fields in [
-            emails(vec![email("kestrel", None)]),
-            emails(vec![email("kestrel @x", None)]),
-            emails((0..21).map(|i| email(&format!("k{i}@x"), None)).collect()),
-            Fields {
-                phones: Some(vec![phone("kestrel", None)]),
-                ..Default::default()
-            },
-            Fields {
-                addresses: Some(vec![Address {
-                    street: some(" "),
-                    postcode: None,
-                    city: None,
-                    region: None,
-                    country: None,
-                    label: some("kestrel"),
-                }]),
-                ..Default::default()
-            },
-            birthday("kestrel"),
-            birthday("1980-02-30"),
-            birthday("1980-2-3"),
-            birthday("-999-01-01"),
-            birthday("+980-01-01"),
+        let email = |address: &str| json!({"address": address});
+        let many: Vec<Value> = (0..21).map(|i| email(&format!("k{i}@x"))).collect();
+        for to in [
+            json!({"email_addresses": [email("kestrel")]}),
+            json!({"email_addresses": [email("kestrel @x")]}),
+            json!({"email_addresses": many}),
+            json!({"phones": [{"number": "kestrel"}]}),
+            json!({"addresses": [{"street": " ", "label": "kestrel"}]}),
+            json!({"birthday": "kestrel"}),
+            json!({"birthday": "1980-02-30"}),
+            json!({"birthday": "1980-2-3"}),
+            json!({"birthday": "-999-01-01"}),
+            json!({"birthday": "+980-01-01"}),
             // Would read back as a day without a year.
-            birthday("1604-01-01"),
+            json!({"birthday": "1604-01-01"}),
         ] {
-            let message = invalid(STORED, fields);
+            let message = invalid(STORED, to);
             assert!(!message.contains("kestrel"), "{message}");
         }
     }
@@ -1335,7 +1211,7 @@ mod tests {
             &format!("NOTE:{}", "y".repeat(NOTE_CHARS + 5)),
         ]);
         for stored in [STORED, &odd, &card(&["TEL:5"])] {
-            let none = changed(stored, &as_read(stored), now());
+            let none = changed(stored, &fields(as_read(stored)), now());
             assert_eq!(none, Ok(None), "{}", contact(stored));
             assert_eq!(changed(stored, &Fields::default(), now()), Ok(None));
         }
@@ -1345,74 +1221,60 @@ mod tests {
     /// labels, the photo and what the tools do not know among them.
     #[test]
     fn a_field_changes_its_own_line() {
-        let set = |f: fn(&mut Fields)| {
-            let mut fields = Fields::default();
-            f(&mut fields);
-            fields
-        };
-        for (fields, gone, new) in [
+        for (to, gone, new) in [
             (
-                set(|f| f.note = some("Short; and, sweet")),
+                json!({"note": "Short; and, sweet"}),
                 &["NOTE:Likes looms\\nand numbers\\, both"][..],
                 &[r"NOTE:Short\; and\, sweet"][..],
             ),
             (
-                set(|f| f.organization = some("Looms Ltd")),
+                json!({"organization": "Looms Ltd"}),
                 &["item1.ORG:Engines Ltd;Analysis"],
                 &["item1.ORG:Looms Ltd;Analysis"],
             ),
             (
-                set(|f| f.department = some("")),
+                json!({"department": ""}),
                 &["item1.ORG:Engines Ltd;Analysis"],
                 &["item1.ORG:Engines Ltd"],
             ),
             (
-                set(|f| {
-                    f.organization = some("");
-                    f.department = some("");
-                }),
+                json!({"organization": "", "department": ""}),
                 &["item1.ORG:Engines Ltd;Analysis", "item1.X-ABLabel:Old job"],
                 &[],
             ),
             // A role is no job title.
             (
-                set(|f| f.job_title = some("Countess")),
+                json!({"job_title": "Countess"}),
                 &["TITLE:Programmer"],
                 &["TITLE:Countess"],
             ),
-            (set(|f| f.job_title = some("")), &["TITLE:Programmer"], &[]),
+            (json!({"job_title": ""}), &["TITLE:Programmer"], &[]),
             (
-                set(|f| f.birthday = some("--12-10")),
+                json!({"birthday": "--12-10"}),
                 &["BDAY;VALUE=DATE:18151210"],
                 &["BDAY;X-APPLE-OMIT-YEAR=1604;VALUE=DATE:16041210"],
             ),
-            (
-                set(|f| f.birthday = some("")),
-                &["BDAY;VALUE=DATE:18151210"],
-                &[],
-            ),
+            (json!({"birthday": ""}), &["BDAY;VALUE=DATE:18151210"], &[]),
         ] {
-            changes(STORED, fields, gone, new);
+            changes(STORED, to, gone, new);
         }
-        assert!(edited(STORED, set(|f| f.note = some("x"))).contains("REV:20261228T170000Z\r\n"));
+        assert!(edited(STORED, json!({"note": "x"})).contains("REV:20261228T170000Z\r\n"));
         // A birthday that gets its year, and one that was text.
         for stored in [
             "BDAY;X-APPLE-OMIT-YEAR=1604;VALUE=DATE:16040203",
             "BDAY;VALUE=TEXT:once",
         ] {
-            let year = set(|f| f.birthday = some("1980-02-03"));
             changes(
                 &card(&["FN:A", stored]),
-                year,
+                json!({"birthday": "1980-02-03"}),
                 &[stored],
                 &["BDAY;VALUE=DATE:19800203"],
             );
         }
         // Units shown as one text stay several.
-        let units = set(|f| f.department = some("B; D"));
         changes(
             &card(&["FN:A", "ORG:O;B;C"]),
-            units,
+            json!({"department": "B; D"}),
             &["ORG:O;B;C"],
             &["ORG:O;B;D"],
         );
@@ -1422,21 +1284,19 @@ mod tests {
     /// stays keeps what the tools do not show.
     #[test]
     fn a_list_changes_by_its_entries() {
-        let fields = Fields {
-            emails: Some(vec![
-                email("new@example.org", Some("work")),
-                email("ada@example.org", None),
-            ]),
-            phones: Some(vec![
-                phone("0170 1234567", Some("work mobile")),
-                phone("+49 30 555", Some("Yacht")),
-                phone("+1 2", Some("Hut, old")),
-            ]),
-            ..Default::default()
-        };
         changes(
             STORED,
-            fields,
+            json!({
+                "email_addresses": [
+                    {"address": "new@example.org", "label": "work"},
+                    {"address": "ada@example.org"}
+                ],
+                "phones": [
+                    {"number": "0170 1234567", "label": "work mobile"},
+                    {"number": "+49 30 555", "label": "Yacht"},
+                    {"number": "+1 2", "label": "Hut, old"}
+                ]
+            }),
             &[
                 "item2.EMAIL;TYPE=INTERNET:ada@engines.example",
                 "item2.X-ABLabel:_$!<Other>!$_",
@@ -1451,25 +1311,17 @@ mod tests {
                 "item6.TEL:+1 2",
             ],
         );
-        let addresses = |addresses| Fields {
-            addresses: Some(addresses),
-            ..Default::default()
-        };
         let gone = [
             "item4.ADR;TYPE=HOME:;;Elm Street 5\\nBack door;London;;N1;UK",
             "item4.X-ABADR:gb",
         ];
-        changes(STORED, addresses(vec![]), &gone, &[]);
-        let new = Address {
-            street: some("Elm Street 6\nBack; door"),
-            postcode: some("N1"),
-            city: some("London"),
-            region: None,
-            country: some("UK"),
-            label: some("home"),
-        };
+        changes(STORED, json!({"addresses": []}), &gone, &[]);
+        let new = json!({"addresses": [{
+            "street": "Elm Street 6\nBack; door", "postcode": "N1", "city": "London",
+            "country": "UK", "label": "home"
+        }]});
         let line = r"ADR;TYPE=HOME:;;Elm Street 6\nBack\; door;London;;N1;UK";
-        changes(STORED, addresses(vec![new]), &gone, &[line]);
+        changes(STORED, new, &gone, &[line]);
     }
 
     /// A number with a label of the user's own that gets another one stays
@@ -1485,15 +1337,10 @@ mod tests {
             ("", &["item3.X-ABLabel:Boat"], &[]),
             ("Hut", &["item3.X-ABLabel:Boat"], &["item3.X-ABLabel:Hut"]),
         ] {
-            let phones = vec![
-                phone("0170 1234567", None),
-                phone("+49 30 555", Some(label)),
-            ];
-            let fields = Fields {
-                phones: Some(phones),
-                ..Default::default()
-            };
-            changes(STORED, fields, gone, new);
+            let phones = json!([
+                {"number": "0170 1234567"}, {"number": "+49 30 555", "label": label}
+            ]);
+            changes(STORED, json!({"phones": phones}), gone, new);
         }
     }
 
@@ -1501,19 +1348,18 @@ mod tests {
     #[test]
     fn entries_that_are_the_same_in_all_are_matched_first() {
         let stored = card(&["FN:A", "TEL;TYPE=WORK:1", "TEL;TYPE=HOME:1"]);
-        let phones = |phones| Fields {
-            phones: Some(phones),
-            ..Default::default()
-        };
-        for list in [
-            vec![phone("1", Some("home")), phone("1", Some("work"))],
-            vec![phone("1", None), phone("1", Some("work"))],
-            vec![phone("1", None), phone("1", None)],
+        for (first, second) in [
+            (json!("home"), json!("work")),
+            (json!(null), json!("work")),
+            (json!(null), json!(null)),
         ] {
-            changes(&stored, phones(list), &[], &[]);
+            let phones = json!([
+                {"number": "1", "label": first}, {"number": "1", "label": second}
+            ]);
+            changes(&stored, json!({"phones": phones}), &[], &[]);
         }
-        let one = vec![phone("1", Some("home"))];
-        changes(&stored, phones(one), &["TEL;TYPE=WORK:1"], &[]);
+        let one = json!({"phones": [{"number": "1", "label": "home"}]});
+        changes(&stored, one, &["TEL;TYPE=WORK:1"], &[]);
     }
 
     /// A list or a note that is not shown in full is not replaced by what
@@ -1524,28 +1370,25 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let stored = card(&many);
         assert_eq!(contact(&stored)["other_fields"], json!(["email"]));
-        let none = Fields {
-            emails: Some(vec![]),
-            ..Default::default()
-        };
-        refused(&stored, none, "too_many_entries");
+        refused(&stored, json!({"email_addresses": []}), "too_many_entries");
 
         let line = format!("NOTE:{}", "y".repeat(NOTE_CHARS + 1));
         let stored = card(&["FN:A", &line]);
         let shown = contact(&stored);
         assert_eq!(shown["note_truncated"], true);
-        let note = |text: &str| Fields {
-            note: some(text),
-            ..Default::default()
-        };
         let more = format!("{} and more", shown["note"].as_str().unwrap());
-        refused(&stored, note(&more), "note_too_long");
-        refused(&stored, note("other"), "note_too_long");
-        changes(&stored, note(""), &[&line], &[]);
+        refused(&stored, json!({"note": more}), "note_too_long");
+        refused(&stored, json!({"note": "other"}), "note_too_long");
+        changes(&stored, json!({"note": ""}), &[&line], &[]);
         // Several notes are shown as one, and replaced as one.
         let stored = card(&["FN:A", "NOTE:a", "NOTE:b"]);
         assert_eq!(contact(&stored)["note"], "a\n\nb");
-        changes(&stored, note("c"), &["NOTE:a", "NOTE:b"], &["NOTE:c"]);
+        changes(
+            &stored,
+            json!({"note": "c"}),
+            &["NOTE:a", "NOTE:b"],
+            &["NOTE:c"],
+        );
     }
 
     #[test]
@@ -1578,14 +1421,9 @@ mod tests {
     /// not set stay in it.
     #[test]
     fn a_name_written_out_follows_its_parts() {
-        let name = |given: Option<&str>, surname: Option<&str>| Fields {
-            given_name: given.map(Into::into),
-            surname: surname.map(Into::into),
-            ..Default::default()
-        };
         changes(
             STORED,
-            name(None, Some("Byron")),
+            json!({"surname": "Byron"}),
             &["N:Lovelace;Ada;King;Dr.;MP", "FN:Dr. Ada King Lovelace MP"],
             &["N:Byron;Ada;King;Dr.;MP", "FN:Dr. Ada King Byron MP"],
         );
@@ -1623,7 +1461,8 @@ mod tests {
             (";Li;;;", "Li", None, Some("Wu"), "Li Wu"),
         ] {
             let stored = card(&[&format!("N:{n}"), &format!("FN:{full}")]);
-            let after = contact(&edited(&stored, name(given, surname)));
+            let to = json!({"given_name": given, "surname": surname});
+            let after = contact(&edited(&stored, to));
             assert_eq!(after["name"], new, "{full} {given:?} {surname:?}");
             if let Some(surname) = surname {
                 assert_eq!(after["surname"], surname);
@@ -1635,7 +1474,7 @@ mod tests {
             "FN:Wu Li",
         ]);
         let new = &["N;LANGUAGE=zh:Wu;Mei;;;;x;y", "FN:Wu Mei"];
-        assert_eq!(diff(&stored, name(Some("Mei"), None)).1, new);
+        assert_eq!(diff(&stored, json!({"given_name": "Mei"})).1, new);
     }
 
     #[test]
@@ -1644,24 +1483,12 @@ mod tests {
             card(&["FN:Ada Lovelace"]),
             card(&["N:;;;;", "FN:Ada Lovelace"]),
         ] {
-            let surname = || Fields {
-                surname: some("Byron"),
-                ..Default::default()
-            };
-            invalid(&stored, surname());
-            let both = Fields {
-                given_name: some("Ada"),
-                ..surname()
-            };
-            let after = edited(&stored, both);
+            invalid(&stored, json!({"surname": "Byron"}));
+            let after = edited(&stored, json!({"given_name": "Ada", "surname": "Byron"}));
             assert!(after.contains("\r\nN:Byron;Ada;;;\r\n"), "{after}");
             assert!(after.contains("\r\nFN:Ada Byron\r\n"), "{after}");
             // Other fields do not ask for it.
-            let other = Fields {
-                note: some("x"),
-                organization: some("O"),
-                ..Default::default()
-            };
+            let other = json!({"note": "x", "organization": "O"});
             changes(&stored, other, &[], &["ORG:O", "NOTE:x"]);
         }
     }
@@ -1670,11 +1497,8 @@ mod tests {
     /// also when that changes.
     #[test]
     fn an_organisation_is_a_name() {
-        let of = |name: &str| Fields {
-            organization: some(name),
-            ..Default::default()
-        };
-        let shop = new(&of("Engines Ltd"), "u", now()).unwrap();
+        let of = |name: &str| json!({"organization": name});
+        let shop = new(&fields(of("Engines Ltd")), "u", now()).unwrap();
         assert!(
             shop.contains("\r\nFN:Engines Ltd\r\nORG:Engines Ltd\r\n"),
             "{shop}"
@@ -1687,11 +1511,12 @@ mod tests {
             &["FN:Looms Ltd", "ORG:Looms Ltd"],
         );
         invalid(&shop, of(""));
-        let named = Fields {
-            surname: some("Wu"),
-            ..Default::default()
-        };
-        changes(&shop, named, &["FN:Engines Ltd"], &["FN:Wu", "N:Wu;;;;"]);
+        changes(
+            &shop,
+            json!({"surname": "Wu"}),
+            &["FN:Engines Ltd"],
+            &["FN:Wu", "N:Wu;;;;"],
+        );
         // A company with the name of a person stays called by its own.
         let company = card(&["N:Wu;Li;;;", "FN:Looms", "ORG:Looms", "X-ABShowAs:COMPANY"]);
         changes(
@@ -1705,27 +1530,14 @@ mod tests {
 
     #[test]
     fn a_contact_needs_a_name_only_when_the_name_is_changed() {
-        let blank = Fields {
-            given_name: some(" "),
-            note: some("x"),
-            ..Default::default()
-        };
-        for fields in [Fields::default(), blank] {
-            let out = new(&fields, "u", now());
+        for to in [json!({}), json!({"given_name": " ", "note": "x"})] {
+            let out = new(&fields(to), "u", now());
             assert!(matches!(out, Err(ToolError::InvalidArgument(_))), "{out:?}");
         }
         let nameless = card(&["EMAIL:a@example.org"]);
         assert_eq!(contact(&nameless)["name"], "a@example.org");
-        let note = Fields {
-            note: some("x"),
-            ..Default::default()
-        };
-        changes(&nameless, note, &[], &["NOTE:x"]);
-        let none = Fields {
-            given_name: some(""),
-            surname: some(""),
-            ..Default::default()
-        };
+        changes(&nameless, json!({"note": "x"}), &[], &["NOTE:x"]);
+        let none = json!({"given_name": "", "surname": ""});
         invalid(&card(&["N:Wu;Li;;;", "FN:Li Wu"]), none);
     }
 

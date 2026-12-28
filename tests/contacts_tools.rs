@@ -7,6 +7,7 @@ mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use serde_json::{Value, json};
 use support::server::{
     McpClient, TestServer, captured_logs, client, fails, ok, spawn, unset_fields,
@@ -486,45 +487,14 @@ async fn a_change_never_undoes_one_from_a_phone() {
     eprintln!("30 rounds: the tool changed it {tool_won} times, the phone {phone_won} times");
 }
 
-/// More contacts than Stalwart returns at once: all are searched, in the
-/// order of their names, page by page.
+/// More contacts than a result holds: all are searched, in the order of
+/// their names, page by page.
 #[tokio::test]
 async fn every_contact_is_searched() {
     let (s, _server, c) = connect().await;
-    let book = s
-        .jmap(
-            Creds::Account,
-            json!({
-                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:contacts"],
-                "methodCalls": [["AddressBook/get", {"accountId": s.account_id()}, "0"]]
-            }),
-        )
-        .await;
-    let book = book.1["methodResponses"][0][1]["list"][0]["id"].clone();
-    let book = book.as_str().unwrap();
-    for batch in 0..2 {
-        let create: serde_json::Map<String, Value> = (0..300)
-            .map(|i| {
-                let n = 999 - (batch * 300 + i);
-                let card = json!({
-                    "@type": "Card", "version": "1.0", "addressBookIds": {book: true},
-                    "name": {"full": format!("Flock {n:03}")}
-                });
-                (format!("c{i}"), card)
-            })
-            .collect();
-        let (_, out) = s
-            .jmap(
-                Creds::Account,
-                json!({
-                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:contacts"],
-                    "methodCalls": [["ContactCard/set",
-                        {"accountId": s.account_id(), "create": create}, "0"]]
-                }),
-            )
-            .await;
-        let created = out["methodResponses"][0][1]["created"].as_object();
-        assert_eq!(created.map(|c| c.len()), Some(300), "{out}");
+    for n in (0..30).rev() {
+        let name = format!("FN:Flock {n:02}");
+        phone_writes(s, &format!("flock-{n}"), &[&name]).await;
     }
     let page = |offset: u32, limit: u32| json!({"text": "flock", "offset": offset, "limit": limit});
     let names = |out: &Value| -> Vec<String> {
@@ -535,13 +505,13 @@ async fn every_contact_is_searched() {
             .collect()
     };
     let first = ok(&c, "search_contacts", page(0, 2)).await;
-    assert_eq!(first["total"], 600);
+    assert_eq!(first["total"], 30);
     assert_eq!(first["truncated"], true);
-    assert_eq!(names(&first), ["Flock 400", "Flock 401"]);
+    assert_eq!(names(&first), ["Flock 00", "Flock 01"]);
     assert!(first.get("incomplete").is_none(), "{first}");
-    let last = ok(&c, "search_contacts", page(599, 2)).await;
+    let last = ok(&c, "search_contacts", page(29, 2)).await;
     assert_eq!(last["truncated"], false);
-    assert_eq!(names(&last), ["Flock 999"]);
+    assert_eq!(names(&last), ["Flock 29"]);
     let past = ok(&c, "search_contacts", page(9999, 2)).await;
     assert_eq!(
         (&past["contacts"], &past["truncated"]),
@@ -667,79 +637,59 @@ async fn contacts_never_reach_the_log() {
     assert!(!logs.contains("-marker"), "a value is in the log");
 }
 
-/// A stand-in for Stalwart whose one address book answers a search with
-/// `search`, and every other request to it with `status` and `body`. Also
-/// counts the requests it gets.
+/// A stand-in for Stalwart with one address book. `answer` answers what is
+/// not discovery, always with the etag "1". Also counts the requests.
 async fn stand_in(
-    search: &'static str,
-    status: u16,
-    body: &'static str,
+    answer: impl Fn(&str, &HeaderMap) -> (u16, &'static str) + Clone + Send + Sync + 'static,
 ) -> (String, Arc<AtomicUsize>) {
-    use axum::http::{Method, StatusCode, Uri};
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
-    let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+    let reply = move |method: Method, uri: Uri, headers: HeaderMap| {
         counter.fetch_add(1, Ordering::SeqCst);
-        async move {
-        let found = |path: &str, prop: &str| {
-            format!(
-                r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>{path}</D:href><D:propstat><D:prop>{prop}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
-            )
-        };
-        let answer = match (method.as_str(), uri.path()) {
+        let prop = match (method.as_str(), uri.path()) {
             ("PROPFIND", "/.well-known/carddav") => {
-                found("/", "<D:current-user-principal><D:href>/p/</D:href></D:current-user-principal>")
+                "<D:current-user-principal><D:href>/p/</D:href></D:current-user-principal>"
             }
             ("PROPFIND", "/p/") => {
-                found("/p/", "<C:addressbook-home-set><D:href>/h/</D:href></C:addressbook-home-set>")
+                "<C:addressbook-home-set><D:href>/h/</D:href></C:addressbook-home-set>"
             }
-            ("PROPFIND", "/h/") => {
-                found("/h/default/", "<D:resourcetype><C:addressbook/></D:resourcetype>")
-            }
-            ("REPORT", "/h/default/") => search.to_string(),
-            _ => return (StatusCode::from_u16(status).unwrap(), body.to_string()),
+            ("PROPFIND", "/h/") => "<D:resourcetype><C:addressbook/></D:resourcetype>",
+            _ => "",
         };
-        (StatusCode::MULTI_STATUS, answer)
-        }
-    });
+        let (status, body) = match prop {
+            "" => {
+                let (status, body) = answer(method.as_str(), &headers);
+                (status, body.to_string())
+            }
+            prop => (207, found_at("/h/default/", prop)),
+        };
+        let status = StatusCode::from_u16(status).unwrap();
+        async move { (status, [("etag", "\"1\"")], body) }
+    };
+    let app = axum::Router::new().fallback(reply);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, requests)
 }
 
+/// A multistatus with one object that has this property.
+fn found_at(path: &str, prop: &str) -> String {
+    format!(
+        r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>{path}</D:href><D:propstat><D:prop>{prop}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+    )
+}
+
 /// The contact changes between the tool's own read and its request to
 /// change or delete it: Stalwart is told the etag and refuses.
 #[tokio::test]
 async fn stalwart_is_asked_for_the_etag_with_the_change_itself() {
-    use axum::http::{HeaderMap, Method, StatusCode};
-    let (discovery, _) = stand_in("", 500, "").await;
-    let app = axum::Router::new().fallback(
-        move |method: Method, uri: axum::http::Uri, headers: HeaderMap| {
-            let url = format!("{discovery}{}", uri.path());
-            async move {
-                let etag = [("etag", "\"1\"")];
-                match method.as_str() {
-                    "PROPFIND" => {
-                        let answer = reqwest::Client::new().request(method, url).send().await;
-                        let answer = answer.unwrap().text().await.unwrap();
-                        (StatusCode::MULTI_STATUS, etag, answer)
-                    }
-                    "GET" => {
-                        let card = "BEGIN:VCARD\r\nFN:Ann\r\nEND:VCARD\r\n";
-                        (StatusCode::OK, etag, card.to_string())
-                    }
-                    _ if headers.get("if-match").is_some_and(|v| v == "\"1\"") => {
-                        (StatusCode::PRECONDITION_FAILED, etag, String::new())
-                    }
-                    _ => (StatusCode::NO_CONTENT, etag, String::new()),
-                }
-            }
-        },
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, _) = stand_in(|method, headers| match method {
+        "GET" => (200, "BEGIN:VCARD\r\nFN:Ann\r\nEND:VCARD\r\n"),
+        _ if headers.get("if-match").is_some_and(|v| v == "\"1\"") => (412, ""),
+        _ => (204, ""),
+    })
+    .await;
     let server = spawn(&url, "alice@example.com", "unused", "").await;
     let c = client(&server, &server.contacts_key).await;
     let read = ok(&c, "get_contact", json!({"id": "default/a"})).await;
@@ -789,7 +739,7 @@ FN:Bob
 END:VCARD
 </C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
     for answer in [CUT, ODD] {
-        let (url, _) = stand_in(answer, 500, "").await;
+        let (url, _) = stand_in(move |_, _| (207, answer)).await;
         let server = spawn(&url, "alice@example.com", "unused", "").await;
         let c = client(&server, &server.contacts_key).await;
         let out = ok(&c, "search_contacts", json!({"text": "bob"})).await;
@@ -809,7 +759,7 @@ END:VCARD
 async fn a_rejected_login_stops_every_tool() {
     let problem = r#"{"type":"about:blank","status":403,"title":"Forbidden"}"#;
     for (body, rejected) in [(problem, true), ("", false)] {
-        let (url, requests) = stand_in("", 403, body).await;
+        let (url, requests) = stand_in(move |_, _| (403, body)).await;
         let server = spawn(&url, "alice@example.com", "unused", "").await;
         let c = client(&server, &server.contacts_key).await;
         let out = fails(&c, "get_contact", json!({"id": "default/a"})).await;

@@ -33,7 +33,8 @@ allowed_origins = ["https://claude.ai"]
 # the calls that create or change something (create_event, update_event,
 # create_task, update_task, create_contact, update_contact, create_draft,
 # organize_email); deletes_per_day counts delete_item, delete_contact,
-# delete_draft and moves into the trash or Junk (organize_email). Reads are not counted.
+# delete_draft and moves into the trash or Junk (organize_email). Reads are
+# not counted.
 # limits = { writes_per_day = 300, deletes_per_day = 50 }
 
 [stalwart]

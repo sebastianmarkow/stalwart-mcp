@@ -62,12 +62,12 @@ share.
   whose permissions are replaced by the short list its tools need, never
   with the account password. Without `calendarSchedulingSend` it cannot send
   invitations, whatever the server does.
-- **Levels.** A key has a calendar, a tasks, a contacts and a mail level. Stalwart's
-  permissions cannot separate events from tasks, so the server checks each
-  key's level per tool and again per stored item, before it returns or
-  changes anything. An item of a kind the key may not see is `not_found`,
-  exactly like a missing one, and the level check comes before the etag
-  check, so a key learns nothing about items outside its levels.
+- **Levels.** A key has a calendar, a tasks, a contacts and a mail level.
+  Stalwart's permissions cannot separate events from tasks, so the server
+  checks each key's level per tool and again per stored item, before it
+  returns or changes anything. An item of a kind the key may not see is
+  `not_found`, exactly like a missing one, and the level check comes before
+  the etag check, so a key learns nothing about items outside its levels.
 - **Failed logins.** Stalwart bans an address after 100 failed logins a day.
   After Stalwart rejects the app password, the server stops calling it for 30
   minutes and then lets exactly one request probe, so a wrong or expired
