@@ -292,16 +292,17 @@ without `Email/import` or `Email/set`.
   back-reference in the same request [T]. With `collapseThreads`, `total`
   counts threads [T]. `inMailboxOtherThan` with the Junk mailbox's id keeps
   Junk out of a search [T]; `search_emails` does that unless asked otherwise,
-  and marks Junk messages `in_junk`. The mailbox roles are read with a
-  `Mailbox/get` of their own and kept for a minute.
+  and marks Junk messages `in_junk`. Which mailbox is Junk, and which has the
+  role a call names, is read with a `Mailbox/get` of its own and kept for a
+  minute; `organize_email` reads it anew before each change.
 - **Search lags behind delivery** [T: the test setup has to wait]: Stalwart
   indexes a new message for search in the background. Right after an import,
   filters on `text`, `from`, `to` and `subject` missed it (about 100 ms
   later they found it), while an unfiltered query and the mailbox, keyword
   and attachment filters saw it at once.
 - `Email/query` with `inMailbox` of an unknown id answers an empty result, not
-  an error [O]; `search_emails` asks `Mailbox/get` for the id in the same
-  request to return `not_found` [T].
+  an error [O]; `search_emails` reads the mailboxes in the same request, for
+  their names and to return `not_found` [T].
 - An unknown id in `Email/get` comes back in `notFound`, not as an error [T].
 - **`Thread/get` accepts a message id** [O]: asked for a message's id it
   answers with that message's thread under the id asked for, with nothing in

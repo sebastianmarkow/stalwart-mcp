@@ -48,7 +48,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "search_emails",
             "Search mail",
             "Search the account's mail, newest first. All conditions must match; without any, \
-             it lists the newest mail. Junk is left out unless mailbox names it; a message \
+             it lists the newest mail. The trash is searched too (mailboxes says where a \
+             message is). Junk is left out unless mailbox names it; a message \
              marked in_junk deserves extra distrust. When truncated is true, ask for the next \
              page with offset. get_email reads a message, get_thread a conversation.",
             Hints::READ_CONTENT,
@@ -219,19 +220,17 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     if let Some(f) = filter {
         query["filter"] = f;
     }
-    let mut calls = vec![("Email/query", query)];
-    // Stalwart answers a query in an unknown mailbox with an empty result;
-    // asking for the mailbox in the same request tells the two apart, for
-    // one deleted since the mailboxes were read.
-    if let Some(id) = &args.mailbox {
-        calls.push(("Mailbox/get", json!({"ids": [id], "properties": ["id"]})));
-    }
+    // With the mailboxes as they are now: the rows name them. Stalwart
+    // answers a query in an unknown mailbox with an empty result, so one
+    // deleted since the mailboxes were last read is found out here, too.
+    let mailboxes = json!({"ids": null, "properties": ["name", "role"]});
     let jmap = ctx.jmap().await?;
-    let responses = jmap.call(calls).await?;
-    if let Some(mailbox) = responses.get(1)
-        && list(mailbox, "list")?.is_empty()
-    {
-        return Err(ToolError::NotFound);
+    let responses = jmap
+        .call(vec![("Email/query", query), ("Mailbox/get", mailboxes)])
+        .await?;
+    let boxes = Mailboxes::in_response(&responses[1])?;
+    if let Some(id) = &args.mailbox {
+        boxes.known(id)?;
     }
     let ids = id_strings(list(&responses[0], "ids")?);
     let mut fetched = structures(
@@ -252,6 +251,7 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         "total": total,
         "offset": offset,
         "truncated": truncated,
+        "mailbox_names": mailbox_names(&emails, list(&responses[1], "list")?),
         "emails": emails,
     }))
 }

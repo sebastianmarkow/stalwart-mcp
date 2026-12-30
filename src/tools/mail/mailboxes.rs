@@ -6,7 +6,7 @@ use super::CONTENT_WARNING;
 use super::render::{HEADER_CHARS, capped};
 use crate::error::ToolError;
 use crate::jmap::{roles_in, valid_id};
-use crate::tools::{Ctx, fit};
+use crate::tools::{Ctx, LIST_RESERVE_BYTES, fit};
 
 /// The result of list_mailboxes from `Mailbox/get` objects.
 pub(super) fn mailboxes_result(fetched: &[Value]) -> Value {
@@ -96,7 +96,11 @@ impl Mailboxes {
                 ))
             });
         }
-        let id = valid_id(value)?;
+        self.known(valid_id(value)?)
+    }
+
+    /// `id`, if a mailbox has it.
+    pub(super) fn known<'a>(&self, id: &'a str) -> Result<&'a str, ToolError> {
         if self.roles.iter().any(|(known, _)| known == id) {
             Ok(id)
         } else {
@@ -146,6 +150,18 @@ impl Mailboxes {
         has_keyword(email, "$draft") || self.in_role(email, "drafts")
     }
 
+    /// The mailboxes a message is in, at most `max`, each as an argument
+    /// takes it (`named`): by its role, or without one of `ROLES` by its id.
+    pub(super) fn of_message<'a>(&'a self, email: &'a Value, max: usize) -> Vec<&'a str> {
+        mailbox_ids(email, max)
+            .into_iter()
+            .map(|id| match self.role(id) {
+                Some(role) if ROLES.contains(&role) => role,
+                _ => id,
+            })
+            .collect()
+    }
+
     /// Ids of the mailboxes with the role `junk`.
     pub(super) fn junk_ids(&self) -> Vec<String> {
         self.roles
@@ -166,6 +182,37 @@ impl Mailboxes {
             .iter()
             .any(|(id, r)| r.as_deref() == Some(role) && email["mailboxIds"][id.as_str()] == true)
     }
+}
+
+/// Bytes the names of mailboxes above a list of messages may take, out of
+/// what is reserved for the fields around a list (`LIST_RESERVE_BYTES`).
+const NAMES_BYTES: usize = 1500;
+const _: () = assert!(NAMES_BYTES + 400 <= LIST_RESERVE_BYTES);
+
+/// The names, by id, of the mailboxes that `rows` name by their id
+/// (`Mailboxes::of_message`), from the `Mailbox/get` objects `fetched`. Those
+/// that do not fit are left out; list_mailboxes has them.
+pub(super) fn mailbox_names(rows: &[Value], fetched: &[Value]) -> Value {
+    let named: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| row["mailboxes"].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut names = serde_json::Map::new();
+    let mut size = 2;
+    for m in fetched {
+        let Some(id) = m["id"].as_str().filter(|id| named.contains(id)) else {
+            continue;
+        };
+        let name = capped(&m["name"], HEADER_CHARS);
+        size += id.len() + name.to_string().len() + 4;
+        if size > NAMES_BYTES {
+            break;
+        }
+        names.insert(id.to_string(), name);
+    }
+    Value::Object(names)
 }
 
 /// The ids of the mailboxes a message is in, at most `max`.
@@ -221,5 +268,39 @@ mod tests {
             assert_eq!(named(unknown), Err(ToolError::NotFound), "{unknown}");
         }
         assert_eq!(named("Sent Items"), Err(ToolError::InvalidId));
+    }
+
+    /// What a row says of a mailbox can be given back as an argument, and
+    /// however many mailboxes there are, their names stay within bounds.
+    #[test]
+    fn a_row_names_a_mailbox_as_an_argument_takes_it() {
+        let role = |r: &str| Some(r.to_string());
+        let boxes = Mailboxes::new(vec![
+            ("a".into(), role("inbox")),
+            ("i".into(), role("important")),
+            ("r".into(), None),
+        ]);
+        let email = json!({"mailboxIds": {"a": true, "i": true, "r": true, "x": false}});
+        let shown = boxes.of_message(&email, 100);
+        assert_eq!(shown, ["inbox", "i", "r"]);
+        assert_eq!(boxes.of_message(&email, 1), ["inbox"]);
+        for value in shown {
+            assert!(boxes.named("mailbox", value).is_ok(), "{value}");
+        }
+        let fetched: Vec<Value> = (0..200)
+            .map(|n| json!({"id": format!("m{n}"), "name": "\u{1}\"ü".repeat(20)}))
+            .collect();
+        let rows = |n: usize| {
+            let ids: Vec<String> = (0..n).map(|n| format!("m{n}")).collect();
+            [json!({"mailboxes": ids}), json!({"mailboxes": ["m0"]})]
+        };
+        assert_eq!(
+            mailbox_names(&rows(1), &fetched),
+            json!({"m0": "\"ü".repeat(20)})
+        );
+        let many = mailbox_names(&rows(200), &fetched);
+        assert!(many.as_object().unwrap().len() > 10);
+        assert!(many.to_string().len() <= NAMES_BYTES);
+        assert_eq!(mailbox_names(&[], &fetched), json!({}));
     }
 }

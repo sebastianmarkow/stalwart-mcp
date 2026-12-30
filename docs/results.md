@@ -137,7 +137,10 @@ no id. Another page does not help then, unlike with `truncated`.
 ## Mail
 
 `search_emails` returns short previews; `get_email` returns a message whole,
-as plain text. In `get_thread`, history that a later message quotes at its end
+as plain text. A row's `mailboxes` says where the message is: the role of the
+mailbox, or for one without a role its id, whose name stands once in
+`mailbox_names` above the rows. Both can be given back as `mailbox`. A search
+covers the trash and leaves out Junk. In `get_thread`, history that a later message quotes at its end
 is left out when the quoted lines appear in an earlier message of the same
 result; the message then carries `quoted_trimmed`. Any other quoted text
 stays.

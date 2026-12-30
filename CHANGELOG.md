@@ -22,6 +22,12 @@ listed under "Breaking changes".
   scripts and approval rules, rename `mailbox_id` to `mailbox` and
   `move_to_mailbox_id` to `move_to`, and write `move_to: "trash"` for
   `move_to_trash: true`.
+- **A row of `search_emails` has `mailboxes` in place of `mailbox_ids`**: the
+  role of each mailbox the message is in, so mail from the trash, which a search
+  covers as before, can be told from the rest. A mailbox without one of the six
+  roles is named by its id, and `mailbox_names` above the rows has its name.
+  `get_email` and `get_thread` still return `mailbox_ids`. Migration: read
+  `mailboxes`; to have ids for roles, look them up with `list_mailboxes`.
 
 ## [0.5.0] - 2026-12-28
 

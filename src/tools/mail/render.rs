@@ -97,7 +97,7 @@ pub(super) fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
         let mut entry = json!({
             "id": e["id"],
             "thread_id": e["threadId"],
-            "mailbox_ids": mailbox_ids(e, caps.mailboxes),
+            "mailboxes": boxes.of_message(e, caps.mailboxes),
             "from": addresses(&e["from"], caps.lists, caps.strings),
             "to": addresses(&e["to"], caps.lists, caps.strings),
             "subject": capped(&e["subject"], caps.subject),

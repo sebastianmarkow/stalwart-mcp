@@ -356,7 +356,7 @@ async fn newest_first_without_conditions() {
 
 #[tokio::test]
 async fn search_entry_has_the_documented_fields() {
-    let (st, mail) = stalwart().await;
+    let (_, mail) = stalwart().await;
     let (_s, c) = connect().await;
     let e = entry(&c, "attachment").await;
     let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
@@ -368,7 +368,7 @@ async fn search_entry_has_the_documented_fields() {
             "from",
             "has_attachment",
             "id",
-            "mailbox_ids",
+            "mailboxes",
             "preview",
             "received_at",
             "size",
@@ -379,7 +379,7 @@ async fn search_entry_has_the_documented_fields() {
         ]
     );
     assert_eq!(e["thread_id"], mail.emails["attachment"].thread_id.as_str());
-    assert_eq!(e["mailbox_ids"], json!([st.mailbox_id("inbox").await]));
+    assert_eq!(e["mailboxes"], json!(["inbox"]));
     assert_eq!(
         e["from"],
         json!([{"name": "Frank Files", "email": "frank@example.org"}])

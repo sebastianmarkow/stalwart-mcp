@@ -1003,6 +1003,79 @@ async fn the_role_of_the_destination_is_read_before_the_move() {
     assert_eq!(*state.moves.lock().unwrap(), 2);
 }
 
+/// A search covers the trash and leaves out Junk. Each row says where its
+/// message is: by the role of the mailbox, or by an id whose name stands
+/// once above the rows. Either can be given back as `mailbox`.
+#[tokio::test]
+async fn a_search_row_says_what_mailboxes_it_is_in() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect().await;
+    let day = json!({"after": "2026-10-05", "before": "2026-10-06"});
+    // On a day of its own, one an hour: a search by time needs no index.
+    let mut ids = Vec::new();
+    let roles = ["inbox", "trash", "archive", "junk", "inbox", "inbox"];
+    for (hour, role) in roles.iter().enumerate() {
+        let at = format!("2026-10-05T{:02}:00:00Z", 8 + hour);
+        ids.push(s.import_email(PLAIN, role, &[], &at).await.id);
+    }
+    let out = ok(&c, "search_emails", day.clone()).await;
+    assert!(out.get("mailbox_names").is_none(), "all have a role: {out}");
+
+    let created = s
+        .jmap_calls(
+            Creds::Account,
+            &[(
+                "Mailbox/set",
+                json!({"create": {"r": {"name": "Receipts"}, "u": {"name": "Unused"}}}),
+            )],
+        )
+        .await;
+    let receipts = created[0]["created"]["r"]["id"].as_str().expect("mailbox");
+    let both = json!({receipts: true, mail.inbox.as_str(): true});
+    s.jmap_calls(
+        Creds::Account,
+        &[(
+            "Email/set",
+            json!({"update": {
+                &ids[4]: {"mailboxIds": {receipts: true}}, &ids[5]: {"mailboxIds": both}
+            }}),
+        )],
+    )
+    .await;
+    let out = ok(&c, "search_emails", day).await;
+    let rows: Vec<(&Value, Vec<&str>)> = out["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let mut mailboxes: Vec<&str> = e["mailboxes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{e}"))
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            mailboxes.sort_by_key(|m| *m != "inbox");
+            (&e["id"], mailboxes)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (&json!(ids[5]), vec!["inbox", receipts]),
+            (&json!(ids[4]), vec![receipts]),
+            (&json!(ids[2]), vec!["archive"]),
+            (&json!(ids[1]), vec!["trash"]),
+            (&json!(ids[0]), vec!["inbox"]),
+        ]
+    );
+    // Only what the rows name.
+    assert_eq!(out["mailbox_names"], json!({receipts: "Receipts"}));
+    let text = out.to_string();
+    assert!(text.find("content_warning") < text.find("mailbox_names"));
+    let out = ok(&c, "search_emails", json!({"mailbox": receipts})).await;
+    assert_eq!(out["total"], 2, "{out}");
+}
+
 // ---- the daily deletions under load, and the trash --------------------------
 
 /// Moving to the trash counts as a deletion (Stalwart may empty the trash
