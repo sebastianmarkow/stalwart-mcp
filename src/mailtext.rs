@@ -1,7 +1,7 @@
 //! Turns the text parts of a message into the plain text a tool returns:
 //! HTML is reduced to text, parts are joined, the result is cut.
 
-use mail_parser::decoders::html::{self, html_to_text};
+use mail_parser::decoders::html;
 
 use crate::text::strip_invisible;
 
@@ -34,13 +34,12 @@ fn is_html(content_type: &str) -> bool {
 
 // ---- What of an HTML part a reader sees -------------------------------------
 //
-// `html_to_text` turns markup into text but knows nothing of what a browser
-// hides, and it ends a tag at the first `>`, quoted or not. So the markup is
-// read here first, the way a browser's tokenizer reads it, and written out
-// again in a plain form: text as it is, every tag as a bare `<x>` (or `<br>`,
-// `</p>`, which `html_to_text` turns into line breaks), and nothing of what
-// is hidden. No attribute and no part of the source's tags reaches
-// `html_to_text`.
+// The markup is read the way a browser's tokenizer reads it, and its text is
+// written out (`Page`) without tags, attributes and what is hidden. The
+// `html_to_text` of `mail_parser` is not used: it knows nothing of what a
+// browser hides, ends a tag at the first `>`, quoted or not, writes nothing
+// between two table cells or blocks, and loses the space after an element at
+// the start of a line.
 
 /// Elements that have no content and no end tag.
 const VOID: [&str; 14] = [
@@ -194,6 +193,33 @@ const ENDS_P: [&str; 28] = [
 ];
 
 const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Elements that stand on lines of their own, with those in `ENDS_P`.
+const OTHER_BLOCKS: [&str; 23] = [
+    "aside",
+    "body",
+    "caption",
+    "details",
+    "dialog",
+    "dir",
+    "fieldset",
+    "form",
+    "hgroup",
+    "html",
+    "legend",
+    "listing",
+    "menu",
+    "optgroup",
+    "option",
+    "plaintext",
+    "search",
+    "summary",
+    "tbody",
+    "tfoot",
+    "thead",
+    "tr",
+    "xmp",
+];
 
 /// What stands directly in these is moved out of the table, unless it is
 /// one of `BELONGS_IN`.
@@ -451,11 +477,75 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The HTML as a reader sees it, in the plain form described above: without
-/// elements that are hidden (the `hidden` attribute, an inline style that
-/// hides, see `Look`) or never rendered, and without comments. A hidden
-/// element that is never closed hides the rest, as in a browser, and a
-/// hidden `body` or `html` hides everything.
+/// What stands between two pieces of text, the greater of what the white
+/// space and the tags between them ask for.
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd)]
+enum Gap {
+    #[default]
+    Nothing,
+    Space,
+    Line,
+}
+
+/// The text of a page as it is written out: white space as one space, the
+/// cells of a row a space apart, every block on lines of its own.
+#[derive(Default)]
+struct Page {
+    text: String,
+    gap: Gap,
+}
+
+impl Page {
+    fn apart(&mut self, gap: Gap) {
+        if gap > self.gap {
+            self.gap = gap;
+        }
+    }
+
+    /// Writes the gap out; at the start of a line there is none.
+    fn close_gap(&mut self) {
+        let gap = std::mem::take(&mut self.gap);
+        if gap != Gap::Nothing && !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push(if gap == Gap::Line { '\n' } else { ' ' });
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            if c.is_ascii_whitespace() {
+                self.apart(Gap::Space);
+            } else {
+                self.close_gap();
+                self.text.push(c);
+            }
+        }
+    }
+
+    /// A start or end tag of this name: what it sets apart. An element that
+    /// may be a part of a word, as `b` in `<b>H</b>ello`, sets nothing apart.
+    fn tag(&mut self, name: &str) {
+        if one_of(&ENDS_P, name) || one_of(&OTHER_BLOCKS, name) {
+            self.apart(Gap::Line);
+        } else if one_of(&["td", "th"], name) {
+            self.apart(Gap::Space);
+        }
+    }
+
+    /// A `<br>`: the end of this line, also of an empty one.
+    fn line_break(&mut self) {
+        if self.gap == Gap::Line {
+            self.close_gap();
+        }
+        self.gap = Gap::Nothing;
+        self.text.push('\n');
+    }
+}
+
+/// The text of the HTML as a reader sees it: without elements that are
+/// hidden (the `hidden` attribute, an inline style that hides, see `Look`)
+/// or never rendered, and without comments. A hidden element that is never
+/// closed hides the rest, as in a browser, and a hidden `body` or `html`
+/// hides everything.
 ///
 /// A font size of zero and `visibility:hidden` are inherited, and an element
 /// inside can undo them: mail layouts set `font-size:0` on every container
@@ -465,8 +555,8 @@ impl<'a> Reader<'a> {
 ///
 /// Not detected: text hidden by a style sheet or class, by colour, position
 /// or clipping, or by a size that is small but not zero.
-fn visible_html(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+fn visible_text(html: &str) -> String {
+    let mut out = Page::default();
     let mut open = Open::default();
     let mut reader = Reader {
         html,
@@ -485,7 +575,7 @@ fn visible_html(html: &str) -> String {
             Token::Nothing => {}
             Token::Text(text) => {
                 if open.shows_text() {
-                    out.push_str(&text.replace('<', "&lt;"));
+                    out.write(&decode_references(text));
                 }
             }
             Token::Start(ref tag) => {
@@ -501,6 +591,12 @@ fn visible_html(html: &str) -> String {
                     reader.raw(name);
                     continue;
                 }
+                if open.skipping.is_none() {
+                    out.tag(name);
+                    if tag.look.block {
+                        out.apart(Gap::Line);
+                    }
+                }
                 if !open.follows(name) {
                     open.stop_following();
                 }
@@ -511,68 +607,61 @@ fn visible_html(html: &str) -> String {
                     if open.shows_text() && !hidden {
                         // `xmp` shows its text as written; in a `textarea`
                         // entities still count.
-                        let content = if name.eq_ignore_ascii_case("xmp") {
-                            content.replace('&', "&amp;")
+                        if name.eq_ignore_ascii_case("xmp") {
+                            out.write(content);
                         } else {
-                            content.to_string()
-                        };
-                        out.push_str(&content.replace('<', "&lt;"));
+                            out.write(&decode_references(content));
+                        }
+                        out.tag(name);
                     }
                 } else if name.eq_ignore_ascii_case("plaintext") {
                     // Everything after it is text.
                     let content = reader.rest();
                     reader.at = html.len();
                     if open.shows_text() && !hidden {
-                        out.push_str(&content.replace('&', "&amp;").replace('<', "&lt;"));
+                        out.write(content);
                     }
                 } else if open.skipping.is_some() {
                     open.start_in_skipped(name);
                 } else if one_of(&VOID, name) {
-                    if !hidden {
-                        out.push_str(if name.eq_ignore_ascii_case("br") && open.part_shows() {
-                            "<br>"
-                        } else {
-                            "<x>"
-                        });
+                    if name.eq_ignore_ascii_case("br") && !hidden {
+                        open.line_break(&mut out);
                     }
                 } else if !open.parts.is_empty() || (hidden && open.can_follow(tag)) {
                     open.start_part(tag);
-                    out.push_str("<x>");
+                    open.start_block(tag);
                 } else if hidden || never_rendered {
                     open.skipping = Some((name, 1));
                 } else {
                     if !tag.self_closing {
                         open.start_svg(name);
                     }
-                    out.push_str("<x>");
+                    open.start_block(tag);
                 }
             }
             Token::End(name) => {
                 let shown = open.part_shows();
+                if open.skipping.is_none() {
+                    open.end_block(name, &mut out);
+                }
                 if !open.parts.is_empty() && !one_of(&VOID, name) && !open.end_part(name) {
                     open.stop_following();
                 }
                 if open.skipping.is_some() {
-                    if open.end_in_skipped(name) {
-                        out.push_str("<x>");
-                    }
-                } else if !shown {
-                    out.push_str("<x>");
-                } else {
+                    open.end_in_skipped(name);
+                } else if name.eq_ignore_ascii_case("br") {
+                    // `</br>` is read as `<br>`.
+                    open.line_break(&mut out);
+                } else if shown {
                     open.end_svg(name);
-                    out.push_str(if name.eq_ignore_ascii_case("p") {
-                        "</p>"
-                    } else if name.eq_ignore_ascii_case("br") {
-                        // `</br>` is read as `<br>`.
-                        "<br>"
-                    } else {
-                        "<x>"
-                    });
+                }
+                if open.skipping.is_none() {
+                    out.tag(name);
                 }
             }
         }
     }
-    out
+    out.text
 }
 
 /// An element in a part of the HTML that inherits a zero font size or
@@ -613,6 +702,9 @@ struct Open<'a> {
     /// How many of each kind are open, so an end tag for a kind that is not
     /// open costs nothing.
     svg_open: [usize; 3],
+    /// The elements that are open and a block by their style, innermost
+    /// last, each with how many of its name are open since.
+    blocks: Vec<(&'a str, usize)>,
 }
 
 impl<'a> Open<'a> {
@@ -633,6 +725,42 @@ impl<'a> Open<'a> {
     /// true outside of one.
     fn part_shows(&self) -> bool {
         self.parts.last().is_none_or(Followed::shows)
+    }
+
+    /// Opens an element that is not left out: a block by its style, or one
+    /// more of the name of the last such block.
+    fn start_block(&mut self, tag: &Tag<'a>) {
+        if tag.look.block {
+            self.blocks.push((tag.name, 1));
+        } else if let Some((name, depth)) = self.blocks.last_mut()
+            && tag.name.eq_ignore_ascii_case(name)
+        {
+            *depth += 1;
+        }
+    }
+
+    /// An end tag that is not in an element left out: whether it ends a
+    /// block by its style.
+    fn end_block(&mut self, name: &str, out: &mut Page) {
+        if let Some((block, depth)) = self.blocks.last_mut()
+            && name.eq_ignore_ascii_case(block)
+        {
+            *depth -= 1;
+            if *depth == 0 {
+                self.blocks.pop();
+                out.apart(Gap::Line);
+            }
+        }
+    }
+
+    /// A `<br>` that is not left out. In a part that is not shown it ends
+    /// the line without leaving an empty one.
+    fn line_break(&self, out: &mut Page) {
+        if self.part_shows() {
+            out.line_break();
+        } else {
+            out.apart(Gap::Line);
+        }
     }
 
     /// Whether what is inside this hidden element can be followed.
@@ -737,11 +865,10 @@ impl<'a> Open<'a> {
         }
     }
 
-    /// An end tag inside the element that is left out. True when it ends
-    /// that element.
-    fn end_in_skipped(&mut self, name: &str) -> bool {
+    /// An end tag inside the element that is left out.
+    fn end_in_skipped(&mut self, name: &str) {
         let Some((skipped, depth)) = &mut self.skipping else {
-            return false;
+            return;
         };
         if let Some((inner, inner_depth)) = self.opaque.last_mut() {
             if name.eq_ignore_ascii_case(inner) {
@@ -754,10 +881,8 @@ impl<'a> Open<'a> {
             *depth -= 1;
             if *depth == 0 {
                 self.skipping = None;
-                return true;
             }
         }
-        false
     }
 
     /// A start tag that is shown: inside an `svg` (or as one), it opens
@@ -790,9 +915,9 @@ impl<'a> Open<'a> {
 /// Bytes of a style value that are read.
 const STYLE_BYTES: usize = 8192;
 
-/// A style value with character references replaced, as a browser does
-/// before it reads the CSS: `&#58;`, `&#x3a;` (with or without `;`) and named
-/// ones such as `&colon;`.
+/// Text or a style value with character references replaced, as a browser
+/// does before it reads on: `&#58;`, `&#x3a;` (with or without `;`) and
+/// named ones such as `&colon;`.
 fn decode_references(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
@@ -801,7 +926,7 @@ fn decode_references(value: &str) -> String {
         let after = &rest[amp + 1..];
         // A numeric reference ends with its last digit, a named one with
         // its last letter or digit.
-        let numeric = after.starts_with('#');
+        let mut numeric = after.starts_with('#');
         let len = if numeric {
             let digits = &after[1..];
             let (prefix, hex) = match digits.strip_prefix(['x', 'X']) {
@@ -815,7 +940,10 @@ fn decode_references(value: &str) -> String {
                     c.is_ascii_digit()
                 }
             };
-            prefix + hex.find(|c| !is_digit(c)).unwrap_or(hex.len())
+            let count = hex.find(|c| !is_digit(c)).unwrap_or(hex.len());
+            // Without a digit it is no reference.
+            numeric = count > 0;
+            prefix + count
         } else {
             after
                 .find(|c: char| !c.is_ascii_alphanumeric())
@@ -1020,27 +1148,31 @@ const FIXED_UNITS: [&str; 12] = [
 /// Units relative to the font size around: a multiple of zero is zero.
 const RELATIVE_UNITS: [&str; 5] = ["em", "ex", "ch", "%", "lh"];
 
-const DISPLAY_VALUES: [&str; 26] = [
+/// Values of `display` that set an element apart from what is around it.
+const BLOCK_DISPLAYS: [&str; 12] = [
     "block",
-    "inline",
-    "inline-block",
     "flex",
-    "inline-flex",
     "grid",
-    "inline-grid",
     "table",
-    "inline-table",
     "table-row",
     "table-cell",
     "table-row-group",
     "table-header-group",
     "table-footer-group",
-    "table-column",
-    "table-column-group",
     "table-caption",
     "list-item",
-    "contents",
     "flow-root",
+];
+
+const OTHER_DISPLAYS: [&str; 14] = [
+    "inline",
+    "inline-block",
+    "inline-flex",
+    "inline-grid",
+    "inline-table",
+    "table-column",
+    "table-column-group",
+    "contents",
     "run-in",
     "ruby",
     "initial",
@@ -1074,6 +1206,8 @@ enum Says {
     Hides,
     /// Shows it also where the element around it is hidden the same way.
     Shows,
+    /// Neither, but it makes the element a block.
+    Block,
     /// Neither: it leaves the element as it would be without.
     Nothing,
 }
@@ -1082,11 +1216,12 @@ enum Says {
 /// drops an invalid declaration, and what cannot be judged changes nothing)
 /// and for a property that does not matter here.
 fn says(property: &str, value: &str) -> Option<Says> {
-    use Says::{Hides, Nothing, Shows};
+    use Says::{Block, Hides, Nothing, Shows};
     let global = || GLOBAL_VALUES.contains(&value).then_some(Nothing);
     match property {
         "display" if value == "none" => Some(Hides),
-        "display" => DISPLAY_VALUES.contains(&value).then_some(Nothing),
+        "display" if BLOCK_DISPLAYS.contains(&value) => Some(Block),
+        "display" => OTHER_DISPLAYS.contains(&value).then_some(Nothing),
         "visibility" => match value {
             "hidden" | "collapse" => Some(Hides),
             "visible" => Some(Shows),
@@ -1144,6 +1279,8 @@ struct Look {
     zero: Option<bool>,
     /// `visibility`, in the same way.
     invisible: Option<bool>,
+    /// The style makes it a block, whatever element it is.
+    block: bool,
 }
 
 impl Look {
@@ -1213,6 +1350,7 @@ impl Look {
                 || (collapsed && invisible == Some(true)),
             zero: inherited("font-size"),
             invisible,
+            block: of("display") == Says::Block,
         }
     }
 
@@ -1245,8 +1383,7 @@ pub fn body(parts: &[Part], max_chars: usize) -> Body {
         }
         if is_html(part.content_type) {
             source = "html";
-            let visible = visible_html(part.value);
-            text.push_str(strip_invisible(&html_to_text(&visible)).trim());
+            text.push_str(strip_invisible(&visible_text(part.value)).trim());
         } else {
             text.push_str(&strip_invisible(part.value));
         }
@@ -1424,6 +1561,81 @@ mod tests {
 
     fn text_of(page: &str) -> String {
         body(&[html(page)], 10_000).text
+    }
+
+    /// What stands apart for a reader stands apart here: words with a space
+    /// between them, whatever elements they are in, the cells of a row, and
+    /// blocks. A word styled in the middle stays one word.
+    #[test]
+    fn neighbouring_elements_do_not_glue_their_words() {
+        for (page, expected) in [
+            // The first word of a line in an element of its own.
+            ("<p><b>Robin</b> left a comment</p>", "Robin left a comment"),
+            ("<a>Robin</a> <i>left</i> a comment", "Robin left a comment"),
+            ("one<br><b>Robin</b> left", "one\nRobin left"),
+            ("<b>Robin</b>\n<i> left</i>", "Robin left"),
+            ("<b>R&amp;D</b> &quot;left&quot;", "R&D \"left\""),
+            // Cells and rows.
+            (
+                "<table><tr><td>AB-4711</td><td>DOCUMENT NO.</td></tr>\
+                 <tr><th>Total</th><td>12</td></tr></table>",
+                "AB-4711 DOCUMENT NO.\nTotal 12",
+            ),
+            (
+                "<table><tr><td><table><tr><td>a</td></tr></table></td><td>b</td></tr></table>",
+                "a\nb",
+            ),
+            // Blocks, in a row, nested and next to text.
+            ("<div>one</div><div>two</div>three", "one\ntwo\nthree"),
+            (
+                "<div><div><div>one</div></div></div><div>two</div>",
+                "one\ntwo",
+            ),
+            (
+                "<h1>Title</h1>text<ul><li>a</li><li>b</li></ul>c",
+                "Title\ntext\na\nb\nc",
+            ),
+            ("text<p>one</p>two<hr>three", "text\none\ntwo\nthree"),
+            ("<dl><dt>Term</dt><dd>What</dd></dl>", "Term\nWhat"),
+            ("<DIV>one</DIV><Td>two", "one\ntwo"),
+            ("one<br><br>two<br></div><div>three", "one\n\ntwo\nthree"),
+            // What a style makes a block.
+            (
+                "<a style=\"display:block\">one</a><a style=\"display:block\">two</a>three",
+                "one\ntwo\nthree",
+            ),
+            (
+                "<span style=\"display:flex\"><span>H</span>ello</span>you",
+                "Hello\nyou",
+            ),
+            (
+                "<i style=\"display:table-cell\">a</i><i style=\"display:inline\">b</i>",
+                "a\nb",
+            ),
+            (
+                "<b style=\"display:block\">a<b hidden>x</b><b>b</b></b>c",
+                "ab\nc",
+            ),
+            ("a<img style=\"display:block\">b", "a\nb"),
+            // A hidden block stands between them as well.
+            ("one<div hidden>x</div>two", "one\ntwo"),
+            // One word, whatever part of it is styled.
+            ("<b>H</b>ello <i>wor</i>ld", "Hello world"),
+            (
+                "<span style=\"font-size:2em\">H</span><span>ello</span>",
+                "Hello",
+            ),
+            ("Donau<wbr>dampf<!-- x -->schiff", "Donaudampfschiff"),
+            ("m<sup>2</sup>, <a>x</a>, (<b>y</b>).", "m2, x, (y)."),
+            ("a<span hidden>x</span>b", "ab"),
+            // White space collapses to one space, and none starts a line.
+            (
+                "  one \t\r\n <b> two </b> <div> three </div>",
+                "one two\nthree",
+            ),
+        ] {
+            assert_eq!(text_of(page), expected, "{page}");
+        }
     }
 
     #[test]
@@ -1784,7 +1996,7 @@ mod tests {
             (
                 "only the text with a size",
                 "<div style=\"font-size:0\">x<span style=\"font-size:1rem\">shown</span>x</div>after",
-                "shownafter",
+                "shown\nafter",
             ),
             (
                 "keyword",
@@ -1800,7 +2012,7 @@ mod tests {
                 "table",
                 "<table style=\"font-size:0\"><tr><td style=\"font-size:14px\">a</td><td>x</td>\
                     <td style=\"font-size:14px\">b</td></tr></table>",
-                "ab",
+                "a b",
             ),
             (
                 "table in a cell",
@@ -1811,7 +2023,7 @@ mod tests {
             (
                 "list",
                 "<div style=\"font-size:0\"><ul style=\"font-size:14px\"><li>a</li><li>b</li></ul></div>",
-                "ab",
+                "a\nb",
             ),
             (
                 "links in a row",
@@ -1822,7 +2034,7 @@ mod tests {
                 "zero, shown, zero, shown",
                 "<div style=\"font-size:0\"><div style=\"font-size:14px\">a<div style=\"font-size:0\">x\
                     <i style=\"font-size:9pt\">b</i>x</div>c</div>x</div>d",
-                "abcd",
+                "a\nb\nc\nd",
             ),
             (
                 "visibility",
@@ -2324,7 +2536,7 @@ mod tests {
             (
                 "line breaks",
                 "one<br>two<p>three</p>four</br>five",
-                "one\ntwothree\nfour\nfive",
+                "one\ntwo\nthree\nfour\nfive",
             ),
         ] {
             assert_eq!(text_of(page), expected, "{case}");

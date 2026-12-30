@@ -398,27 +398,35 @@ without `Email/import` or `Email/set`.
 
 ### HTML to text
 
-stalwart-mcp converts HTML bodies with `mail-parser` 0.11.9
-(`decoders::html::html_to_text`, the parser Stalwart itself uses). What it does
-[T: unit test in `src/mailtext.rs`]:
+stalwart-mcp reads the markup itself, the way a browser's tokenizer does, and
+writes out the text [T: unit tests in `src/mailtext.rs`]:
 
-- Tags are removed; the content of `<head>`, `<style>`, `<script>`,
-  `<template>` and comments is dropped.
+- Tags, attributes, comments and the content of `<style>`, `<script>`, `<title>`
+  and `<template>` are dropped.
 - **Link targets are dropped**: of `<a href="…">text</a>` only `text` stays.
-- Entities are decoded; `<br>` and `</p>` become line breaks; other white
-  space collapses.
-- A `<` in running text starts a "tag" up to the next `>`; that text is lost
-  [R: the library's source].
-- It keeps text hidden with CSS, and it ends a tag at the first `>`, so text
-  in a quoted attribute can end up in the body. stalwart-mcp therefore never
-  gives it the source's own tags (below).
+- Entities are decoded (with the table of `mail-parser`, the parser Stalwart
+  itself uses). White space becomes one space, also in `<pre>`.
+- `<br>` ends a line. Every block (`div`, `p`, `li`, `tr`, headings and so on, and
+  an element with an inline `display` of `block` and the like) stands on lines
+  of its own; the cells of a row are a space apart. Other elements set nothing
+  apart, so `<b>H</b>ello` stays one word.
+- A `<` that starts no tag is text.
+
+Compared with the `innerText` of headless Chrome on 4,000 random pages: the same
+words on 3,972; on the others a hidden block stood between two words, which are
+set apart here and not there [O]. Not set apart: the children of a flex or
+grid container that are no blocks themselves, and neighbouring `inline-block`
+elements (Chrome does not either).
+
+Until 0.5.0 the last step was `mail-parser`'s `html_to_text`. It writes nothing
+between two cells or blocks, and drops the space after an element that starts
+a line: `<b>Robin</b> left a comment` became `Robinleft a comment` [R, T].
 
 ### Text a reader cannot see
 
-`html_to_text` ends a tag at the first `>`, quoted or not, and knows nothing of
-what a browser hides. So stalwart-mcp reads the markup first, the way a
-browser's tokenizer does, and hands on a plain form: the text, bare tags, and
-nothing of what is hidden [T: `src/mailtext.rs`]. Left out are
+A mail can hold text that its reader is not shown, to give an agent orders.
+Nothing of what is hidden is passed on, as far as the markup itself says so
+[T: `src/mailtext.rs`]. Left out are
 
 - elements with the `hidden` attribute, or with an inline `style` (the first
   one of a tag) that says `display:none`, `visibility:hidden` or `collapse`, a
