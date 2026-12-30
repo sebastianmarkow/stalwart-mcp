@@ -177,7 +177,7 @@ async fn send_key_lists_and_uses_the_read_and_write_tools() {
     // Reading: every mailbox, not Drafts alone.
     let boxes = ok(&sender, "list_mailboxes", json!({})).await;
     assert!(boxes.to_string().contains(&mail.inbox), "{boxes}");
-    for args in [json!({"from": "carol"}), json!({"mailbox_id": mail.inbox})] {
+    for args in [json!({"from": "carol"}), json!({"mailbox": mail.inbox})] {
         let found = ok(&sender, "search_emails", args).await;
         let emails = found["emails"].as_array().expect("emails");
         assert!(
@@ -186,7 +186,7 @@ async fn send_key_lists_and_uses_the_read_and_write_tools() {
         );
     }
     // Junk too, when it is named.
-    ok(&sender, "search_emails", json!({"mailbox_id": mail.junk})).await;
+    ok(&sender, "search_emails", json!({"mailbox": mail.junk})).await;
     let read = ok(&sender, "get_email", json!({"id": mail.plain.id})).await;
     assert!(
         read["body"]
@@ -722,13 +722,13 @@ async fn logs_hold_no_mail_content() {
     ok(
         &writer,
         "organize_email",
-        json!({"id": message.id, "move_to_trash": true}),
+        json!({"id": message.id, "move_to": "trash"}),
     )
     .await;
     fails(
         &writer,
         "organize_email",
-        json!({"id": message.id, "move_to_mailbox_id": "../mussel-marker"}),
+        json!({"id": message.id, "move_to": "../mussel-marker"}),
     )
     .await;
     fails(
@@ -756,7 +756,7 @@ async fn logs_hold_no_mail_content() {
     ok(
         &sender,
         "search_emails",
-        json!({"mailbox_id": mail.inbox, "text": "krill-marker"}),
+        json!({"mailbox": mail.inbox, "text": "krill-marker"}),
     )
     .await;
     refused(

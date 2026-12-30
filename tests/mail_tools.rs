@@ -422,18 +422,18 @@ async fn filter_by_mailbox_and_unread() {
     let (_s, c) = connect().await;
     let inbox = st.mailbox_id("inbox").await;
     assert_eq!(
-        found(&c, json!({"mailbox_id": inbox, "unread": true})).await,
+        found(&c, json!({"mailbox": inbox, "unread": true})).await,
         ["html-only", "plain"]
     );
     assert_eq!(
-        found(&c, json!({"mailbox_id": inbox, "unread": false}))
+        found(&c, json!({"mailbox": inbox, "unread": false}))
             .await
             .len(),
         INBOX_TOTAL - 2
     );
     let drafts = st.mailbox_id("drafts").await;
     assert_eq!(
-        found(&c, json!({"mailbox_id": drafts})).await,
+        found(&c, json!({"mailbox": drafts})).await,
         Vec::<&str>::new()
     );
 }
@@ -576,9 +576,41 @@ async fn collapse_threads_returns_one_per_thread() {
 async fn unknown_mailbox_id_is_not_found() {
     let (_s, c) = connect().await;
     assert_eq!(
-        error_code(&c, "search_emails", json!({"mailbox_id": "zzzzzzzz"})).await,
+        error_code(&c, "search_emails", json!({"mailbox": "zzzzzzzz"})).await,
         "not_found"
     );
+}
+
+/// A role names a mailbox as its id does; naming junk searches Junk.
+#[tokio::test]
+async fn a_mailbox_is_searched_by_its_role() {
+    let (st, _) = stalwart().await;
+    let (_s, c) = connect().await;
+    let inbox = st.mailbox_id("inbox").await;
+    assert_eq!(
+        search(&c, json!({"mailbox": "inbox", "limit": 1})).await,
+        search(&c, json!({"mailbox": inbox, "limit": 1})).await
+    );
+    assert_eq!(found(&c, json!({"mailbox": "inbox"})).await, NEWEST_FIRST);
+    for role in ["sent", "drafts", "trash"] {
+        let out = search(&c, json!({"mailbox": role})).await;
+        assert_eq!(out["total"], 0, "{role}: {out}");
+    }
+    let junk = search(&c, json!({"mailbox": "junk", "text": "ocelot"})).await;
+    assert_eq!(junk["total"], 1);
+    assert_eq!(junk["emails"][0]["in_junk"], true);
+    // This account has no archive.
+    let out = fails(&c, "search_emails", json!({"mailbox": "archive"})).await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
+    assert!(out["message"].as_str().unwrap().contains("role archive"));
+    // Its display name does not name a mailbox.
+    let boxes = ok(&c, "list_mailboxes", json!({})).await;
+    let sent = boxes["mailboxes"].as_array().unwrap().iter();
+    let sent = sent.clone().find(|m| m["role"] == "sent").unwrap();
+    fails(&c, "search_emails", json!({"mailbox": sent["name"]})).await;
+    // The name of the argument up to 0.5.0.
+    let out = fails(&c, "search_emails", json!({"mailbox_id": inbox})).await;
+    assert_eq!(out["error"], "invalid_argument", "{out}");
 }
 
 // ---- get_email ---------------------------------------------------------------
@@ -876,7 +908,7 @@ async fn logs_hold_no_mail_content() {
             "from": "glockenspiel-marker@example.org",
             "to": "triangle-marker@example.org",
             "subject": "tambourine-marker",
-            "mailbox_id": inbox
+            "mailbox": inbox
         }),
     )
     .await;
@@ -1026,13 +1058,13 @@ async fn junk_is_not_searched_by_default() {
     let none = search(&c, json!({"text": "ocelot"})).await;
     assert_eq!(none["total"], 0);
     // Named, the Junk mailbox is searched, and what is found is marked.
-    let out = search(&c, json!({"text": "ocelot", "mailbox_id": junk})).await;
+    let out = search(&c, json!({"text": "ocelot", "mailbox": junk})).await;
     assert_eq!(out["total"], 1);
     let e = &out["emails"][0];
     assert_eq!(e["id"], mail.emails["junk-injection"].id.as_str());
     assert_eq!(e["in_junk"], true);
     assert_eq!(
-        sorted(found(&c, json!({"mailbox_id": junk})).await),
+        sorted(found(&c, json!({"mailbox": junk})).await),
         ["authenticated", "junk-injection"]
     );
     // Other mail carries no mark, and there is no switch for Junk.
@@ -1057,7 +1089,7 @@ async fn hidden_instruction_in_mail_is_not_returned() {
     assert_eq!(read["subject"], "Invoice ocelot");
     assert_eq!(read["from"][0]["name"], "Payroll");
     let (st, _) = stalwart().await;
-    let in_junk = json!({"text": "ocelot", "mailbox_id": st.mailbox_id("junk").await});
+    let in_junk = json!({"text": "ocelot", "mailbox": st.mailbox_id("junk").await});
     let searched = search(&c, in_junk).await;
     assert_eq!(
         searched["emails"][0]["preview"],

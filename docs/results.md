@@ -21,7 +21,9 @@ the conventions; each tool's own description says what it takes.
   without `.ics` (`default/dentist`). A name of another form is written
   whole after a `~` (`default/~dentist.vcs`). Items this server creates get
   twelve random letters and digits (`default/Kq3ZxP0aB7tY`). A contact is
-  named the same way, without `.vcf`. Mail ids are Stalwart's own. Ids are for
+  named the same way, without `.vcf`. Mail ids are Stalwart's own. A mailbox is
+  named by its role (`inbox`, `archive`, `sent`, `drafts`, `trash`, `junk`) or,
+  without one, by its id; the six words always mean the role. Ids are for
   passing back, not for building: take them from a result. A character
   Stalwart encodes in a name (a space, `%`, anything outside ASCII) stays
   encoded in the id (`default/caf%C3%A9`), and no other spelling of an id is

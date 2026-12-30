@@ -747,12 +747,12 @@ async fn moves_to_a_mailbox_and_changes_keywords_in_one_call() {
     let out = ok(
         &c,
         "organize_email",
-        json!({"id": id, "move_to_mailbox_id": mail.archive, "unread": false, "flagged": true}),
+        json!({"id": id, "move_to": mail.archive, "unread": false, "flagged": true}),
     )
     .await;
     assert_eq!(
         out,
-        json!({"id": id, "changed": ["unread", "flagged", "move_to_mailbox_id"]})
+        json!({"id": id, "changed": ["unread", "flagged", "move_to"]})
     );
     let stored = s.email(&id, &["mailboxIds"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.archive: true}));
@@ -763,13 +763,8 @@ async fn move_to_trash_keeps_the_message() {
     let (s, mail) = stalwart().await;
     let (_server, c) = connect().await;
     let id = inbox_message(s).await;
-    let out = ok(
-        &c,
-        "organize_email",
-        json!({"id": id, "move_to_trash": true}),
-    )
-    .await;
-    assert_eq!(out, json!({"id": id, "changed": ["move_to_trash"]}));
+    let out = ok(&c, "organize_email", json!({"id": id, "move_to": "trash"})).await;
+    assert_eq!(out, json!({"id": id, "changed": ["move_to"]}));
     let stored = s.email(&id, &["mailboxIds", "subject"]).await;
     assert_eq!(stored["mailboxIds"], json!({&mail.trash: true}));
     assert_eq!(
@@ -780,10 +775,10 @@ async fn move_to_trash_keeps_the_message() {
     let back = ok(
         &c,
         "organize_email",
-        json!({"id": id, "move_to_mailbox_id": mail.inbox}),
+        json!({"id": id, "move_to": mail.inbox}),
     )
     .await;
-    assert_eq!(back, json!({"id": id, "changed": ["move_to_mailbox_id"]}));
+    assert_eq!(back, json!({"id": id, "changed": ["move_to"]}));
 }
 
 #[tokio::test]
@@ -796,11 +791,11 @@ async fn unknown_and_malformed_ids_change_nothing() {
         async move { fails(c, "organize_email", args).await["error"].clone() }
     };
     assert_eq!(
-        code(json!({"id": id, "move_to_mailbox_id": "zzzzzzzzzz", "flagged": true})).await,
+        code(json!({"id": id, "move_to": "zzzzzzzzzz", "flagged": true})).await,
         "not_found"
     );
     assert_eq!(
-        code(json!({"id": id, "move_to_mailbox_id": "../x", "flagged": true})).await,
+        code(json!({"id": id, "move_to": "../x", "flagged": true})).await,
         "invalid_argument"
     );
     assert_eq!(
@@ -823,8 +818,9 @@ async fn update_needs_one_change_and_one_destination() {
     let id = inbox_message(s).await;
     for args in [
         json!({"id": id}),
-        json!({"id": id, "move_to_trash": false}),
-        json!({"id": id, "move_to_trash": true, "move_to_mailbox_id": mail.archive}),
+        json!({"id": id, "move_to": null}),
+        json!({"id": id, "move_to_mailbox_id": mail.archive}),
+        json!({"id": id, "move_to": "archive", "move_to_trash": true}),
         json!({"id": id, "keywords": {"$draft": true}}),
         json!({"flagged": true}),
     ] {
@@ -855,8 +851,8 @@ async fn drafts_are_not_updated() {
         .await;
     for id in [id, &unmarked.id, &misplaced.id] {
         for args in [
-            json!({"id": id, "move_to_mailbox_id": mail.inbox}),
-            json!({"id": id, "move_to_trash": true}),
+            json!({"id": id, "move_to": mail.inbox}),
+            json!({"id": id, "move_to": "trash"}),
             json!({"id": id, "flagged": true}),
         ] {
             assert_eq!(refused(&c, "organize_email", args).await, "is_draft");
@@ -876,7 +872,7 @@ async fn nothing_is_moved_into_the_drafts_mailbox() {
         refused(
             &c,
             "organize_email",
-            json!({"id": id, "move_to_mailbox_id": mail.drafts, "flagged": true})
+            json!({"id": id, "move_to": mail.drafts, "flagged": true})
         )
         .await,
         "drafts_mailbox"
@@ -903,15 +899,108 @@ async fn moves_into_a_mailbox_created_a_moment_ago() {
         )
         .await;
     let fresh = created[0]["created"]["n"]["id"].as_str().expect("mailbox");
-    let out = ok(
-        &c,
-        "organize_email",
-        json!({"id": id, "move_to_mailbox_id": fresh}),
-    )
-    .await;
-    assert_eq!(out["changed"], json!(["move_to_mailbox_id"]));
+    let out = ok(&c, "organize_email", json!({"id": id, "move_to": fresh})).await;
+    assert_eq!(out["changed"], json!(["move_to"]));
     let stored = s.email(&id, &["mailboxIds"]).await;
     assert_eq!(stored["mailboxIds"], json!({fresh: true}));
+}
+
+/// A role names the destination as an id does, and the rules for the
+/// destination are the same: nothing into Drafts, and Trash and Junk are
+/// deletions.
+#[tokio::test]
+async fn moves_to_a_mailbox_named_by_its_role() {
+    let (s, mail) = stalwart().await;
+    let (_server, c) = connect_with("limits = { deletes_per_day = 2 }").await;
+    let id = inbox_message(s).await;
+    let to = |role: &str| json!({"id": id, "move_to": role});
+    for (role, mailbox) in [("archive", &mail.archive), ("inbox", &mail.inbox)] {
+        let out = ok(&c, "organize_email", to(role)).await;
+        assert_eq!(out["changed"], json!(["move_to"]), "{role}");
+        let stored = s.email(&id, &["mailboxIds"]).await;
+        assert_eq!(stored["mailboxIds"], json!({mailbox: true}), "{role}");
+    }
+    assert_eq!(
+        refused(&c, "organize_email", to("drafts")).await,
+        "drafts_mailbox"
+    );
+    // The moves above took no deletion; these take both there are.
+    ok(&c, "organize_email", to("junk")).await;
+    ok(&c, "organize_email", to("trash")).await;
+    let other = inbox_message(s).await;
+    for role in ["trash", "junk"] {
+        assert_eq!(
+            refused(&c, "organize_email", json!({"id": other, "move_to": role})).await,
+            "limit_reached",
+            "{role}"
+        );
+    }
+    let stored = s.email(&other, &["mailboxIds"]).await;
+    assert_eq!(stored["mailboxIds"], json!({&mail.inbox: true}));
+}
+
+/// The rules go by the role the destination has when the message is moved,
+/// not by the one it had when the server last read the mailboxes. Against a
+/// stand-in for Stalwart, where a mailbox changes its role on demand.
+#[tokio::test]
+async fn the_role_of_the_destination_is_read_before_the_move() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct StandIn {
+        role: Mutex<Option<&'static str>>,
+        moves: Mutex<usize>,
+    }
+    let state = Arc::new(StandIn::default());
+    let answer = |state: Arc<StandIn>, body: String| {
+        let Ok(request) = serde_json::from_str::<Value>(&body) else {
+            return json!({
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"}, "apiUrl": "/jmap/"
+            });
+        };
+        let calls = request["methodCalls"].as_array().unwrap().iter();
+        let responses: Vec<Value> = calls
+            .map(|call| {
+                let response = match call[0].as_str().unwrap() {
+                    "Mailbox/get" => json!({"list": [
+                        {"id": "i", "role": "inbox"}, {"id": "x", "role": *state.role.lock().unwrap()}
+                    ]}),
+                    "Email/get" => json!({"list": [{"id": "m", "mailboxIds": {"i": true}}]}),
+                    "Email/set" => {
+                        *state.moves.lock().unwrap() += 1;
+                        json!({"updated": {"m": null}})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                json!([call[0], response, call[2]])
+            })
+            .collect();
+        json!({"methodResponses": responses})
+    };
+    let app = axum::Router::new().fallback({
+        let state = state.clone();
+        move |body: String| async move { answer(state.clone(), body).to_string() }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let limits = "limits = { deletes_per_day = 1 }";
+    let server = spawn(&url, "alice@example.com", "x", limits).await;
+    let c = client(&server, &server.mail_write_key).await;
+
+    // The server reads the mailboxes, and keeps what it read for a minute.
+    ok(&c, "get_email", json!({"id": "m"})).await;
+    let to_x = json!({"id": "m", "move_to": "x"});
+    ok(&c, "organize_email", to_x.clone()).await;
+    *state.role.lock().unwrap() = Some("drafts");
+    assert_eq!(
+        refused(&c, "organize_email", to_x.clone()).await,
+        "drafts_mailbox"
+    );
+    assert_eq!(*state.moves.lock().unwrap(), 1);
+    *state.role.lock().unwrap() = Some("junk");
+    ok(&c, "organize_email", to_x.clone()).await;
+    assert_eq!(refused(&c, "organize_email", to_x).await, "limit_reached");
+    assert_eq!(*state.moves.lock().unwrap(), 2);
 }
 
 // ---- the daily deletions under load, and the trash --------------------------
@@ -929,32 +1018,27 @@ async fn move_to_trash_counts_toward_the_daily_deletions() {
     ok(
         &c,
         "organize_email",
-        json!({"id": first, "move_to_mailbox_id": mail.archive}),
+        json!({"id": first, "move_to": mail.archive}),
     )
     .await;
-    ok(
-        &c,
-        "organize_email",
-        json!({"id": first, "move_to_trash": false, "unread": false}),
-    )
-    .await;
+    ok(&c, "organize_email", json!({"id": first, "unread": false})).await;
     fails(
         &c,
         "organize_email",
-        json!({"id": "zzzzzzzzzz", "move_to_trash": true}),
+        json!({"id": "zzzzzzzzzz", "move_to": "trash"}),
     )
     .await;
     ok(
         &c,
         "organize_email",
-        json!({"id": first, "move_to_trash": true}),
+        json!({"id": first, "move_to": "trash"}),
     )
     .await;
     assert_eq!(
         refused(
             &c,
             "organize_email",
-            json!({"id": second, "move_to_trash": true})
+            json!({"id": second, "move_to": "trash"})
         )
         .await,
         "limit_reached"
@@ -989,13 +1073,13 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
     ok(
         &c,
         "organize_email",
-        json!({"id": ids[0], "move_to_mailbox_id": mail.trash}),
+        json!({"id": ids[0], "move_to": mail.trash}),
     )
     .await;
     ok(
         &c,
         "organize_email",
-        json!({"id": ids[1], "move_to_mailbox_id": mail.junk}),
+        json!({"id": ids[1], "move_to": mail.junk}),
     )
     .await;
     for destination in [&mail.trash, &mail.junk] {
@@ -1003,7 +1087,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
             refused(
                 &c,
                 "organize_email",
-                json!({"id": ids[2], "move_to_mailbox_id": destination})
+                json!({"id": ids[2], "move_to": destination})
             )
             .await,
             "limit_reached"
@@ -1013,7 +1097,7 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
         refused(
             &c,
             "organize_email",
-            json!({"id": ids[2], "move_to_trash": true})
+            json!({"id": ids[2], "move_to": "trash"})
         )
         .await,
         "limit_reached"
@@ -1028,13 +1112,13 @@ async fn moves_into_trash_or_junk_by_id_count_toward_the_daily_deletions() {
     ok(
         &c,
         "organize_email",
-        json!({"id": ids[2], "move_to_mailbox_id": mail.archive}),
+        json!({"id": ids[2], "move_to": mail.archive}),
     )
     .await;
     ok(
         &c,
         "organize_email",
-        json!({"id": ids[0], "move_to_mailbox_id": mail.inbox}),
+        json!({"id": ids[0], "move_to": mail.inbox}),
     )
     .await;
 }
@@ -1056,7 +1140,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
         refused(
             &c,
             "organize_email",
-            json!({"id": draft["id"], "move_to_mailbox_id": mail.trash})
+            json!({"id": draft["id"], "move_to": mail.trash})
         )
         .await,
         "is_draft"
@@ -1065,7 +1149,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
         fails(
             &c,
             "organize_email",
-            json!({"id": "zzzzzzzzzz", "move_to_mailbox_id": mail.junk})
+            json!({"id": "zzzzzzzzzz", "move_to": mail.junk})
         )
         .await["error"],
         "not_found"
@@ -1073,7 +1157,7 @@ async fn refused_moves_into_the_trash_give_the_deletion_back() {
     ok(
         &c,
         "organize_email",
-        json!({"id": id, "move_to_mailbox_id": mail.trash}),
+        json!({"id": id, "move_to": mail.trash}),
     )
     .await;
 }

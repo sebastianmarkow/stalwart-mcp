@@ -308,7 +308,7 @@ async fn a_move_to_the_trash_that_was_cancelled_is_not_counted() {
         version: NEW,
         key: (&server.mail_write_key, "test-mail-writer"),
         tool: "organize_email",
-        args: json!({"id": "m1", "move_to_trash": true}),
+        args: json!({"id": "m1", "move_to": "trash"}),
     };
     assert_eq!(call.left(&state, "Email/get").await, "cancelled");
     assert_eq!(state.count("Email/set"), 0);

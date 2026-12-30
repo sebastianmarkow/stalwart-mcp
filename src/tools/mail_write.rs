@@ -64,7 +64,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "organize_email",
             "Organise a message",
             "Organise a message that is not a draft: mark it read or unread, flag or unflag \
-             it, or move it to another mailbox or to the trash. Its content is never changed. \
+             it, or move it to another mailbox, also the trash. Its content is never changed. \
              A move takes the message out of every mailbox it was in; nothing is deleted. Give \
              at least one change.",
             MAIL_WRITE,
@@ -120,10 +120,9 @@ struct OrganizeEmailArgs {
     unread: Option<bool>,
     /// true: flag the message; false: remove the flag.
     flagged: Option<bool>,
-    /// Move the message to this mailbox (an id from list_mailboxes).
-    move_to_mailbox_id: Option<String>,
-    /// true: move the message to the trash.
-    move_to_trash: Option<bool>,
+    /// Move the message to this mailbox: a role (inbox, archive, sent, trash,
+    /// junk) or an id from list_mailboxes.
+    move_to: Option<String>,
 }
 
 /// Whether a one-line field holds what it may not: control characters
@@ -531,34 +530,26 @@ pub async fn organize_email(
 ) -> Result<Value, ToolError> {
     let a: OrganizeEmailArgs = parse(args)?;
     let id = valid_id(&a.id)?;
-    let to_trash = a.move_to_trash == Some(true);
-    let to_mailbox = a.move_to_mailbox_id.as_deref().map(valid_id).transpose()?;
-    if to_trash && to_mailbox.is_some() {
+    if a.unread.is_none() && a.flagged.is_none() && a.move_to.is_none() {
         return Err(ToolError::invalid(
-            "give move_to_mailbox_id or move_to_trash, not both",
-        ));
-    }
-    if a.unread.is_none() && a.flagged.is_none() && !to_trash && to_mailbox.is_none() {
-        return Err(ToolError::invalid(
-            "nothing to change: give unread, flagged, move_to_mailbox_id or move_to_trash",
+            "nothing to change: give unread, flagged or move_to",
         ));
     }
     let jmap = ctx.jmap().await?;
-    let boxes = Mailboxes::of(ctx).await?;
 
-    // The message, and the destination as Stalwart has it now (the roles
-    // kept for a minute may not know a new mailbox yet).
-    let mut calls = vec![(
-        "Email/get",
-        json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
-    )];
-    if let Some(mailbox) = to_mailbox {
-        calls.push((
-            "Mailbox/get",
-            json!({"ids": [mailbox], "properties": ["role"]}),
-        ));
-    }
-    let responses = jmap.call(calls).await?;
+    // The message, and the mailboxes as they are now: what may be changed
+    // and what counts as a deletion depends on their roles, so none that
+    // was kept from an earlier call decides it.
+    let responses = jmap
+        .call(vec![
+            (
+                "Email/get",
+                json!({"ids": [id], "properties": ["mailboxIds", "keywords"]}),
+            ),
+            ("Mailbox/get", json!({"ids": null, "properties": ["role"]})),
+        ])
+        .await?;
+    let boxes = Mailboxes::in_response(&responses[1])?;
     let email = list(&responses[0], "list")?
         .first()
         .ok_or(ToolError::NotFound)?;
@@ -568,29 +559,18 @@ pub async fn organize_email(
             "drafts are not changed with organize_email; use delete_draft to remove one",
         ));
     }
-    let destination = match to_mailbox {
-        Some(mailbox) => {
-            let found = list(&responses[1], "list")?
-                .first()
-                .ok_or(ToolError::NotFound)?;
-            if found["role"] == "drafts" || boxes.with_role("drafts") == Some(mailbox) {
-                return Err(ToolError::refused(
-                    "drafts_mailbox",
-                    "messages are not moved into the Drafts mailbox: it would sit among the \
-                     drafts without being one",
-                ));
-            }
-            // Where mail may be removed without anyone asking again.
-            let role = found["role"].as_str();
-            let emptied = matches!(role, Some("trash" | "junk"))
-                || ["trash", "junk"]
-                    .iter()
-                    .any(|r| boxes.with_role(r) == Some(mailbox));
-            Some((mailbox, emptied))
-        }
-        None if to_trash => Some((mailbox_with_role(&boxes, "trash")?, true)),
+    let destination = match &a.move_to {
+        Some(named) => Some(boxes.named("move_to", named)?),
         None => None,
     };
+    let role = destination.and_then(|mailbox| boxes.role(mailbox));
+    if role == Some("drafts") {
+        return Err(ToolError::refused(
+            "drafts_mailbox",
+            "messages are not moved into the Drafts mailbox: it would sit among the \
+             drafts without being one",
+        ));
+    }
 
     let mut patch = serde_json::Map::new();
     let keyword = |on: bool| if on { json!(true) } else { Value::Null };
@@ -600,19 +580,13 @@ pub async fn organize_email(
     if let Some(flagged) = a.flagged {
         patch.insert("keywords/$flagged".into(), keyword(flagged));
     }
-    if let Some((mailbox, _)) = destination {
+    if let Some(mailbox) = destination {
         patch.insert("mailboxIds".into(), json!({mailbox: true}));
     }
+    let update = apply_update(jmap, id, patch, Flags::of(email));
     // A move into the trash or into Junk counts as a deletion, however the
     // mailbox was named: Stalwart may empty both by itself.
-    let before = Flags::of(email);
-    let moved = if to_trash {
-        "move_to_trash"
-    } else {
-        "move_to_mailbox_id"
-    };
-    let update = apply_update(jmap, id, patch, before, moved);
-    if destination.is_some_and(|(_, emptied)| emptied) {
+    if matches!(role, Some("trash" | "junk")) {
         ctx.counted(Budget::Delete, caller.name, update).await
     } else {
         update.await
@@ -641,13 +615,12 @@ impl Flags {
         }
     }
 
-    /// The fields of organize_email that differ from `after`, a move under
-    /// the name `moved`.
-    fn changed(&self, after: &Flags, moved: &'static str) -> Vec<&'static str> {
+    /// The fields of organize_email that differ from `after`.
+    fn changed(&self, after: &Flags) -> Vec<&'static str> {
         [
             (self.unread != after.unread, "unread"),
             (self.flagged != after.flagged, "flagged"),
-            (self.mailboxes != after.mailboxes, moved),
+            (self.mailboxes != after.mailboxes, "move_to"),
         ]
         .into_iter()
         .filter_map(|(differs, name)| differs.then_some(name))
@@ -656,13 +629,12 @@ impl Flags {
 }
 
 /// Applies `patch` to the message `id`, which was as `before`, and returns
-/// its id and the fields of the tool that changed it (a move as `moved`).
+/// its id and the fields of the tool that changed it.
 async fn apply_update(
     jmap: &Jmap,
     id: &str,
     patch: serde_json::Map<String, Value>,
     before: Flags,
-    moved: &'static str,
 ) -> Result<Value, ToolError> {
     let responses = jmap
         .call(vec![
@@ -690,7 +662,7 @@ async fn apply_update(
         .ok_or(ToolError::NotFound)?;
     Ok(json!({
         "id": id,
-        "changed": before.changed(&Flags::of(after), moved),
+        "changed": before.changed(&Flags::of(after)),
     }))
 }
 

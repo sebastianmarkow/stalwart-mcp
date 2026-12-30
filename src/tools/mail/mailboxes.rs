@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::CONTENT_WARNING;
 use super::render::{HEADER_CHARS, capped};
 use crate::error::ToolError;
+use crate::jmap::{roles_in, valid_id};
 use crate::tools::{Ctx, fit};
 
 /// The result of list_mailboxes from `Mailbox/get` objects.
@@ -42,6 +43,9 @@ pub(super) fn mailboxes_result(fetched: &[Value]) -> Value {
     })
 }
 
+/// The roles a mailbox can be named by.
+const ROLES: [&str; 6] = ["inbox", "archive", "sent", "drafts", "trash", "junk"];
+
 /// The mailboxes of the account, with their roles.
 #[derive(Clone, Default)]
 pub(crate) struct Mailboxes {
@@ -57,9 +61,55 @@ impl Mailboxes {
     }
 
     pub(in crate::tools) async fn of(ctx: &Ctx) -> Result<Mailboxes, ToolError> {
+        Mailboxes::with(ctx, None).await
+    }
+
+    /// The mailboxes to look `named` up in (`named`), read again when it is
+    /// not among those kept.
+    pub(super) async fn with(ctx: &Ctx, named: Option<&str>) -> Result<Mailboxes, ToolError> {
         Ok(Mailboxes {
-            roles: ctx.jmap().await?.mailbox_roles().await?,
+            roles: ctx.jmap().await?.mailbox_roles(named).await?,
         })
+    }
+
+    /// The mailboxes in the response to a `Mailbox/get` of all of them.
+    pub(in crate::tools) fn in_response(response: &Value) -> Result<Mailboxes, ToolError> {
+        Ok(Mailboxes {
+            roles: roles_in(response)?,
+        })
+    }
+
+    /// The id of the mailbox that `value`, given for `argument`, names: a
+    /// role or an id. The words for roles are reserved: they never mean a
+    /// mailbox that has one as its id, whatever role that has. A name is no
+    /// way to name a mailbox, and nothing is created.
+    pub(in crate::tools) fn named<'a>(
+        &'a self,
+        argument: &str,
+        value: &'a str,
+    ) -> Result<&'a str, ToolError> {
+        if ROLES.contains(&value) {
+            return self.with_role(value).ok_or_else(|| {
+                ToolError::invalid(format!(
+                    "{argument}: this account has no mailbox with the role {value}; take an id \
+                     from list_mailboxes"
+                ))
+            });
+        }
+        let id = valid_id(value)?;
+        if self.roles.iter().any(|(known, _)| known == id) {
+            Ok(id)
+        } else {
+            Err(ToolError::NotFound)
+        }
+    }
+
+    /// The role of the mailbox `id`.
+    pub(in crate::tools) fn role(&self, id: &str) -> Option<&str> {
+        self.roles
+            .iter()
+            .find(|(known, _)| known == id)
+            .and_then(|(_, role)| role.as_deref())
     }
 
     /// The role of the mailbox an `Email/get` object is in: `junk` when it
@@ -134,4 +184,42 @@ pub(in crate::tools) fn mailbox_ids(email: &Value, max: usize) -> Vec<&String> {
 
 pub(in crate::tools) fn has_keyword(email: &Value, keyword: &str) -> bool {
     email["keywords"][keyword] == true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stalwart's ids are short words of letters and digits, so one can read
+    /// like a role. The role is meant all the same: `trash` is never an
+    /// ordinary mailbox, nor an ordinary mailbox the trash.
+    #[test]
+    fn a_role_wins_over_an_id() {
+        let role = |r: &str| Some(r.to_string());
+        let boxes = Mailboxes::new(vec![
+            ("trash".into(), None),
+            ("a".into(), role("inbox")),
+            ("b".into(), role("trash")),
+            ("archive".into(), role("junk")),
+            ("i".into(), role("important")),
+        ]);
+        let named = |value| boxes.named("move_to", value);
+        assert_eq!(named("inbox"), Ok("a"));
+        assert_eq!(named("trash"), Ok("b"));
+        assert_eq!(named("b"), Ok("b"));
+        assert_eq!(boxes.role("b"), Some("trash"));
+        // No mailbox has this role, and the one with this id is not meant.
+        for missing in ["archive", "sent"] {
+            let Err(ToolError::InvalidArgument(message)) = named(missing) else {
+                panic!("{missing}: {:?}", named(missing));
+            };
+            assert!(message.starts_with("move_to: "), "{message}");
+            assert!(message.contains(missing), "{message}");
+        }
+        // Neither another role nor a name nor another case will do.
+        for unknown in ["important", "Inbox", "Trash", "zzz"] {
+            assert_eq!(named(unknown), Err(ToolError::NotFound), "{unknown}");
+        }
+        assert_eq!(named("Sent Items"), Err(ToolError::InvalidId));
+    }
 }

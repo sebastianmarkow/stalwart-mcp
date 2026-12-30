@@ -41,14 +41,14 @@ pub fn specs() -> Vec<ToolSpec> {
             "list_mailboxes",
             "List mailboxes",
             "List the account's mailboxes (mail folders) with their roles and message counts. \
-             Pass an id as mailbox_id to search_emails.",
+             search_emails and organize_email take a mailbox by its role or its id.",
             Hints::READ,
         ),
         spec::<SearchArgs>(
             "search_emails",
             "Search mail",
             "Search the account's mail, newest first. All conditions must match; without any, \
-             it lists the newest mail. Junk is left out unless mailbox_id names it; a message \
+             it lists the newest mail. Junk is left out unless mailbox names it; a message \
              marked in_junk deserves extra distrust. When truncated is true, ask for the next \
              page with offset. get_email reads a message, get_thread a conversation.",
             Hints::READ_CONTENT,
@@ -104,9 +104,10 @@ pub async fn list_mailboxes(ctx: &Ctx, args: Value) -> Result<Value, ToolError> 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchArgs {
-    /// Only mail in this mailbox (an id from list_mailboxes). Junk is
-    /// searched only when it is named here.
-    mailbox_id: Option<String>,
+    /// Only mail in this mailbox: a role (inbox, archive, sent, drafts,
+    /// trash, junk) or an id from list_mailboxes. Junk is searched only when
+    /// it is named here.
+    mailbox: Option<String>,
     /// Text to find anywhere in a message: headers, body, attachment names.
     text: Option<String>,
     /// Text to find in the sender's name or address.
@@ -134,7 +135,8 @@ pub(crate) struct SearchArgs {
 }
 
 /// The JMAP filter for the given conditions, all of which must match; none
-/// when there are no conditions. Times are read in `tz` and sent as UTC.
+/// when there are no conditions. `mailbox` is an id here, no role any more.
+/// Times are read in `tz` and sent as UTC.
 /// The mailboxes in `junk` are left out unless the caller names a mailbox.
 pub(crate) fn email_filter(
     args: &SearchArgs,
@@ -142,7 +144,7 @@ pub(crate) fn email_filter(
     junk: &[String],
 ) -> Result<Option<Value>, ToolError> {
     let mut conditions: Vec<Value> = Vec::new();
-    if let Some(id) = &args.mailbox_id {
+    if let Some(id) = &args.mailbox {
         conditions.push(json!({"inMailbox": valid_id(id)?}));
     }
     for (property, value) in [
@@ -182,7 +184,7 @@ pub(crate) fn email_filter(
     if let Some(has) = args.has_attachment {
         conditions.push(json!({"hasAttachment": has}));
     }
-    if args.mailbox_id.is_none() && !junk.is_empty() {
+    if args.mailbox.is_none() && !junk.is_empty() {
         conditions.push(json!({"inMailboxOtherThan": junk}));
     }
     Ok((!conditions.is_empty()).then(|| json!({"operator": "AND", "conditions": conditions})))
@@ -200,8 +202,11 @@ fn page(args: &SearchArgs) -> Result<(u32, u32), ToolError> {
 }
 
 pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
-    let args: SearchArgs = parse(args)?;
-    let boxes = Mailboxes::of(ctx).await?;
+    let mut args: SearchArgs = parse(args)?;
+    let boxes = Mailboxes::with(ctx, args.mailbox.as_deref()).await?;
+    if let Some(named) = &mut args.mailbox {
+        *named = boxes.named("mailbox", named)?.to_string();
+    }
     let filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
     let (limit, offset) = page(&args)?;
     let mut query = json!({
@@ -216,8 +221,9 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     }
     let mut calls = vec![("Email/query", query)];
     // Stalwart answers a query in an unknown mailbox with an empty result;
-    // asking for the mailbox in the same request tells the two apart.
-    if let Some(id) = &args.mailbox_id {
+    // asking for the mailbox in the same request tells the two apart, for
+    // one deleted since the mailboxes were read.
+    if let Some(id) = &args.mailbox {
         calls.push(("Mailbox/get", json!({"ids": [id], "properties": ["id"]})));
     }
     let jmap = ctx.jmap().await?;
@@ -377,7 +383,7 @@ mod tests {
     fn no_conditions_gives_no_filter() {
         assert_eq!(email_filter(&args(json!({})), TZ), Ok(None));
         // A null is a field left out.
-        let nulls = args(json!({"mailbox_id": null, "text": null, "unread": null, "limit": null}));
+        let nulls = args(json!({"mailbox": null, "text": null, "unread": null, "limit": null}));
         assert_eq!(email_filter(&nulls, TZ), Ok(None));
         assert_eq!(page(&nulls), Ok((25, 0)));
         // Paging and collapsing are no conditions; neither is an empty text.
@@ -389,7 +395,7 @@ mod tests {
     fn conditions_are_anded() {
         let filter = email_filter(
             &args(json!({
-                "mailbox_id": "a",
+                "mailbox": "a",
                 "text": "tickets",
                 "from": "carol@example.net",
                 "to": "alice@example.com",
@@ -438,11 +444,11 @@ mod tests {
         // searched.
         assert!(parse::<SearchArgs>(json!({"include_junk": true})).is_err());
         assert_eq!(
-            other(json!({"mailbox_id": "j1"})),
+            other(json!({"mailbox": "j1"})),
             Some(json!({"operator": "AND", "conditions": [{"inMailbox": "j1"}]}))
         );
         assert_eq!(
-            other(json!({"mailbox_id": "a"})),
+            other(json!({"mailbox": "a"})),
             Some(json!({"operator": "AND", "conditions": [{"inMailbox": "a"}]}))
         );
         // An account without a Junk mailbox has nothing to exclude.
@@ -530,7 +536,7 @@ mod tests {
 
     #[test]
     fn malformed_mailbox_id_is_invalid_id_before_any_request() {
-        let r = email_filter(&args(json!({"mailbox_id": "../x"})), TZ);
+        let r = email_filter(&args(json!({"mailbox": "../x"})), TZ);
         assert_eq!(r, Err(ToolError::InvalidId));
     }
 

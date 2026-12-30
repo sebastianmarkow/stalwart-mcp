@@ -85,6 +85,18 @@ pub struct Jmap {
 /// Each mailbox's id with its role (`inbox`, `junk`, ...), if it has one.
 pub type MailboxRoles = Arc<Vec<(String, Option<String>)>>;
 
+/// The mailboxes in the response to a `Mailbox/get`.
+pub fn roles_in(response: &Value) -> Result<MailboxRoles, ToolError> {
+    let list = response["list"].as_array().ok_or(ToolError::Upstream)?;
+    let roles = list.iter().filter_map(|m| {
+        Some((
+            m["id"].as_str()?.to_string(),
+            m["role"].as_str().map(str::to_string),
+        ))
+    });
+    Ok(Arc::new(roles.collect()))
+}
+
 /// How long the mailbox roles are kept before they are read again.
 const ROLES_KEPT: Duration = Duration::from_secs(60);
 
@@ -125,11 +137,19 @@ impl Jmap {
     }
 
     /// The account's mailboxes with their roles, read at most once a minute:
-    /// the tools need them to know which mailbox is Junk.
-    pub async fn mailbox_roles(&self) -> Result<MailboxRoles, ToolError> {
+    /// the tools need them to know which mailbox is Junk. A kept list in
+    /// which `needed` is neither an id nor a role is read again: the mailbox
+    /// may be new.
+    pub async fn mailbox_roles(&self, needed: Option<&str>) -> Result<MailboxRoles, ToolError> {
+        let holds = |roles: &MailboxRoles, needed: &str| {
+            roles
+                .iter()
+                .any(|(id, role)| id == needed || role.as_deref() == Some(needed))
+        };
         let mut kept = self.roles.lock().await;
         if let Some((at, roles)) = kept.as_ref()
             && at.elapsed() < ROLES_KEPT
+            && needed.is_none_or(|needed| holds(roles, needed))
         {
             return Ok(roles.clone());
         }
@@ -139,18 +159,7 @@ impl Jmap {
                 json!({"ids": null, "properties": ["role"]}),
             )])
             .await?;
-        let roles: Vec<(String, Option<String>)> = responses[0]["list"]
-            .as_array()
-            .ok_or(ToolError::Upstream)?
-            .iter()
-            .filter_map(|m| {
-                Some((
-                    m["id"].as_str()?.to_string(),
-                    m["role"].as_str().map(str::to_string),
-                ))
-            })
-            .collect();
-        let roles = Arc::new(roles);
+        let roles = roles_in(&responses[0])?;
         *kept = Some((std::time::Instant::now(), roles.clone()));
         Ok(roles)
     }
@@ -520,7 +529,7 @@ mod tests {
         .await;
         let jmap = Jmap::connect_with(&cfg, Arc::default()).await.unwrap();
         for _ in 0..3 {
-            let roles = jmap.mailbox_roles().await.unwrap();
+            let roles = jmap.mailbox_roles(None).await.unwrap();
             assert_eq!(
                 *roles,
                 vec![
@@ -530,11 +539,16 @@ mod tests {
                 ]
             );
         }
+        jmap.mailbox_roles(Some("u")).await.unwrap();
+        jmap.mailbox_roles(Some("junk")).await.unwrap();
         assert_eq!(
             hits.load(Ordering::SeqCst),
             2,
             "the session and one request"
         );
+        // What the kept list does not have may be there by now.
+        jmap.mailbox_roles(Some("archive")).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "read again");
     }
 
     #[tokio::test]

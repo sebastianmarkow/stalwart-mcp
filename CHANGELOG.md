@@ -6,6 +6,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
+## Unreleased
+
+### Breaking changes
+
+- **`mailbox_id` of `search_emails` is now `mailbox`, and `organize_email` has
+  one `move_to` in place of `move_to_mailbox_id` and `move_to_trash`.** Both
+  take a role (`inbox`, `archive`, `sent`, `drafts`, `trash`, `junk`) or an id,
+  so the newest mail of the inbox takes one call instead of two. These words
+  always mean the role, also when a mailbox has one as its id. A role the
+  account has no mailbox for is `invalid_argument`; a name does not name a
+  mailbox, and none is created. The rules for a move are the same: nothing
+  goes into Drafts, and Trash and Junk count as deletions. `changed` says
+  `move_to`. Migration: agents read the new names from the tool list; in
+  scripts and approval rules, rename `mailbox_id` to `mailbox` and
+  `move_to_mailbox_id` to `move_to`, and write `move_to: "trash"` for
+  `move_to_trash: true`.
+
 ## [0.5.0] - 2026-12-28
 
 Contacts: an agent can look up, create, change and delete the contacts of the
