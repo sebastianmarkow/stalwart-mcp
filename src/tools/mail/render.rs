@@ -506,14 +506,17 @@ pub(in crate::tools) async fn off_the_runtime<T: Send + 'static>(
     })
 }
 
-/// A fetched message as get_email returns it.
+/// A fetched message as get_email returns it; `tz` is the zone of its
+/// `receivedAt`.
 pub(in crate::tools) fn email_result(
     email: &Fetched,
     max_body_chars: usize,
     boxes: &Mailboxes,
+    tz: chrono_tz::Tz,
 ) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     out.insert("content_warning".into(), json!(CONTENT_WARNING));
+    out.insert("time_zone".into(), json!(tz.name()));
     if let Value::Object(fields) = email_within_budget(email, max_body_chars, boxes) {
         out.extend(fields);
     }
@@ -540,17 +543,21 @@ pub(in crate::tools) fn draft_result(
 /// The result of get_thread from the fetched messages of a thread of
 /// `total` messages: oldest first, bodies cut, each message within its own
 /// budget (so no single one can take the whole result); when they do not
-/// fit the result budget together, the oldest are left out.
-pub(super) fn thread_json(id: &str, total: usize, fetched: &[Fetched], boxes: &Mailboxes) -> Value {
+/// fit the result budget together, the oldest are left out. `tz` is the
+/// zone of every `receivedAt`.
+pub(super) fn thread_json(
+    id: &str,
+    total: usize,
+    fetched: &[Fetched],
+    boxes: &Mailboxes,
+    tz: chrono_tz::Tz,
+) -> Value {
     let mut newest_first: Vec<&Fetched> = fetched.iter().collect();
-    newest_first.sort_by(|a, b| {
-        let received = |m: &Fetched| {
-            m.email["receivedAt"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
-        };
-        received(b).cmp(&received(a))
+    // By instant: as text, local times are out of order in the hour that
+    // the end of summer time repeats.
+    newest_first.sort_by_cached_key(|m| {
+        let received = m.email["receivedAt"].as_str();
+        std::cmp::Reverse(received.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()))
     });
     // Each body once, read past what is shown: converting a message to
     // text is the costly part, and a message that loses its quoted history
@@ -603,6 +610,7 @@ pub(super) fn thread_json(id: &str, total: usize, fetched: &[Fetched], boxes: &M
     emails.reverse();
     json!({
         "content_warning": CONTENT_WARNING,
+        "time_zone": tz.name(),
         "id": id,
         "total": total,
         "truncated": emails.len() < total,
@@ -697,13 +705,32 @@ mod quote_tests {
         }
     }
 
+    #[test]
+    fn a_thread_is_in_the_order_its_messages_arrived() {
+        // 00:30 and 01:10 UTC, in the hour that Berlin has twice.
+        let thread = [
+            message("m0", "2026-10-25T02:30:00+02:00", "first"),
+            message("m1", "2026-10-25T02:10:00+01:00", "second"),
+        ];
+        let out = thread_json(
+            "t",
+            2,
+            &thread,
+            &Mailboxes::default(),
+            chrono_tz::Europe::Berlin,
+        );
+        let ids: Vec<&Value> = (0..2).map(|n| &out["emails"][n]["id"]).collect();
+        assert_eq!(ids, ["m0", "m1"]);
+        assert_eq!(out["time_zone"], "Europe/Berlin");
+    }
+
     /// The second message of a thread of two: `first`, then `reply`.
     fn reply_in_thread(first: &str, reply: &str) -> Value {
         let thread = [
             message("m0", "2026-11-02T10:00:00Z", first),
             message("m1", "2026-11-02T11:00:00Z", reply),
         ];
-        let out = thread_json("t", 2, &thread, &Mailboxes::default());
+        let out = thread_json("t", 2, &thread, &Mailboxes::default(), chrono_tz::UTC);
         assert_eq!(out["emails"][0]["body"], first, "the first is whole");
         out["emails"][1].clone()
     }
@@ -766,7 +793,7 @@ mod quote_tests {
                 )
             })
             .collect();
-        let out = thread_json("t", 3, &thread, &boxes);
+        let out = thread_json("t", 3, &thread, &boxes, chrono_tz::UTC);
         let emails = out["emails"].as_array().unwrap();
         assert_eq!(emails[0]["id"], "m0");
         assert_eq!(emails[0]["body"], quoting);
@@ -791,7 +818,7 @@ mod quote_tests {
                 )
             })
             .collect();
-        let out = thread_json("t", 30, &many, &boxes);
+        let out = thread_json("t", 30, &many, &boxes, chrono_tz::UTC);
         let emails = out["emails"].as_array().unwrap();
         assert!(emails.len() < 30 && emails.len() > 10, "{}", emails.len());
         assert_eq!(out["truncated"], true);

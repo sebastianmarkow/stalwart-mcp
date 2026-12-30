@@ -211,7 +211,8 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     if let Some(named) = &mut args.mailbox {
         *named = boxes.named("mailbox", named)?.to_string();
     }
-    let filter = email_filter(&args, ctx.cfg.default_timezone, &boxes.junk_ids())?;
+    let tz = ctx.cfg.default_timezone;
+    let filter = email_filter(&args, tz, &boxes.junk_ids())?;
     let (limit, offset) = page(&args)?;
     let mut query = json!({
         "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -238,6 +239,7 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let ids = id_strings(list(&responses[0], "ids")?);
     let mut fetched = structures(
         jmap,
+        tz,
         &ids,
         &SEARCH_PROPERTIES,
         &["partId", "type", "size", "subParts"],
@@ -251,6 +253,7 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let truncated = cut || u64::from(offset) + (emails.len() as u64) < total;
     Ok(json!({
         "content_warning": CONTENT_WARNING,
+        "time_zone": tz.name(),
         "total": total,
         "offset": offset,
         "truncated": truncated,
@@ -271,7 +274,8 @@ pub async fn get_email(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     let id = valid_id(&args.id)?;
     let email = fetch_email(ctx, id).await?;
     let boxes = Mailboxes::of(ctx).await?;
-    let out = off_the_runtime(move || email_result(&email, BODY_CHARS, &boxes)).await?;
+    let tz = ctx.cfg.default_timezone;
+    let out = off_the_runtime(move || email_result(&email, BODY_CHARS, &boxes, tz)).await?;
     Ok(Value::Object(out))
 }
 
@@ -300,7 +304,8 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         .ok_or(ToolError::NotFound)?;
     let email_ids = list(thread, "emailIds")?;
     let newest = id_strings(newest_ids(email_ids));
-    let fetched = messages(jmap, &newest, THREAD_BODY_VALUE_BYTES).await?;
+    let tz = ctx.cfg.default_timezone;
+    let fetched = messages(jmap, tz, &newest, THREAD_BODY_VALUE_BYTES).await?;
     // Stalwart also answers Thread/get for a message's id (with that
     // message's thread, under the id asked for). Only a thread_id is one.
     if fetched
@@ -311,7 +316,7 @@ pub async fn get_thread(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
     }
     let boxes = Mailboxes::of(ctx).await?;
     let (id, total) = (id.to_string(), email_ids.len());
-    off_the_runtime(move || thread_json(&id, total, &fetched, &boxes)).await
+    off_the_runtime(move || thread_json(&id, total, &fetched, &boxes, tz)).await
 }
 
 #[cfg(test)]
@@ -349,7 +354,7 @@ mod tests {
 
     fn thread_json(id: &str, total: usize, fetched: &[Value]) -> Value {
         let fetched: Vec<Fetched> = fetched.iter().map(whole).collect();
-        super::thread_json(id, total, &fetched, &Mailboxes::default())
+        super::thread_json(id, total, &fetched, &Mailboxes::default(), TZ)
     }
 
     /// Sec2 9: an account with very many mailboxes (shared folders, filter

@@ -2,7 +2,7 @@
 //! that a zone has twice or not at all.
 
 use calcard::common::timezone::Tz;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 
 use crate::error::ToolError;
 
@@ -49,6 +49,18 @@ pub fn parse_tz(name: Option<&str>, default: chrono_tz::Tz) -> Result<chrono_tz:
     }
 }
 
+/// The instant `utc` (RFC 3339) as a local time with the offset of `tz`;
+/// anything else as it is.
+pub fn in_zone(utc: &str, tz: chrono_tz::Tz) -> String {
+    DateTime::parse_from_rfc3339(utc).map_or_else(
+        |_| utc.to_string(),
+        |t| {
+            t.with_timezone(&tz)
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        },
+    )
+}
+
 /// A local time in `zone`: the earlier offset in a fold, shifted forward
 /// across a gap (RFC 5545, 3.3.5).
 pub fn resolve_local(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Tz>> {
@@ -70,6 +82,23 @@ pub fn resolve_local(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Tz>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instant_is_shown_with_the_offset_of_its_day() {
+        let berlin = chrono_tz::Europe::Berlin;
+        for (utc, local) in [
+            ("2026-11-02T14:00:00Z", "2026-11-02T15:00:00+01:00"),
+            ("2026-07-01T22:30:05Z", "2026-07-02T00:30:05+02:00"),
+            // The hour that Berlin has twice.
+            ("2026-10-25T00:30:00Z", "2026-10-25T02:30:00+02:00"),
+            ("2026-10-25T01:30:00Z", "2026-10-25T02:30:00+01:00"),
+            ("yesterday", "yesterday"),
+        ] {
+            assert_eq!(in_zone(utc, berlin), local);
+        }
+        let utc = "2026-11-02T14:00:00Z";
+        assert_eq!(in_zone(utc, chrono_tz::UTC), utc);
+    }
 
     #[test]
     fn a_time_zone_is_an_iana_name_or_the_default() {

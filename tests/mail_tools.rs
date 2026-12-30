@@ -389,7 +389,7 @@ async fn search_entry_has_the_documented_fields() {
         json!([{"name": "Alice Example", "email": "alice@example.com"}])
     );
     assert_eq!(e["subject"], "Quarterly report");
-    assert_eq!(e["received_at"], "2026-11-02T14:00:00Z");
+    assert_eq!(e["received_at"], "2026-11-02T15:00:00+01:00");
     assert!(e["preview"].as_str().unwrap().contains("walrus"));
     assert_eq!(e["unread"], false);
     assert_eq!(e["flagged"], true);
@@ -646,6 +646,30 @@ async fn a_mailbox_is_searched_by_its_role() {
     assert_eq!(out["error"], "invalid_argument", "{out}");
 }
 
+/// Local times as in list_events: with the offset of the server's zone,
+/// which is named once, at the top.
+#[tokio::test]
+async fn received_at_is_local_and_the_zone_is_named_once() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let reply = &mail.emails["reply-2"];
+    let search = search(&c, json!({})).await;
+    let email = email(&c, "reply-2").await;
+    let thread = ok(&c, "get_thread", json!({"id": reply.thread_id})).await;
+    for out in [&search, &email, &thread] {
+        assert_eq!(out["time_zone"], "Europe/Berlin", "{out}");
+        assert_eq!(out.to_string().matches("time_zone").count(), 1, "{out}");
+    }
+    let rows = [&search["emails"], &thread["emails"]];
+    for row in rows.into_iter().flat_map(|l| l.as_array().unwrap()) {
+        let received = row["received_at"].as_str().unwrap();
+        assert!(received.ends_with("+01:00"), "{received}");
+        if row["id"] == reply.id.as_str() {
+            assert_eq!(row["received_at"], email["received_at"]);
+        }
+    }
+}
+
 // ---- get_email ---------------------------------------------------------------
 
 async fn email(c: &McpClient, name: &str) -> Value {
@@ -669,13 +693,14 @@ async fn plain_message_in_full() {
         "to": [{"name": "Alice Example", "email": "alice@example.com"}],
         "subject": "Airship schedule",
         "sent_at": "2026-11-02T09:00:00Z",
-        "received_at": "2026-11-02T09:00:00Z",
+        "received_at": "2026-11-02T10:00:00+01:00",
         "unread": true,
         "flagged": false,
         "body": "Hello Alice,\n\nthe zeppelin leaves at nine. Bring the tickets.\n\nCarol\n",
         "body_source": "plain",
         "body_truncated": false,
         "content_warning": warning,
+        "time_zone": "Europe/Berlin",
     });
     expected["size"] = out["size"].clone();
     assert!(out["size"].as_u64().unwrap() > 100);
@@ -863,16 +888,29 @@ async fn thread_lists_three_messages_oldest_first() {
     let keys = sorted_keys(keys);
     assert_eq!(
         keys,
-        ["content_warning", "emails", "id", "total", "truncated"]
+        [
+            "content_warning",
+            "emails",
+            "id",
+            "time_zone",
+            "total",
+            "truncated"
+        ]
     );
     // Each message is rendered as get_email renders it, but for the
     // history a later message quotes at its end: the thread holds that
-    // already, so it is left out and the message says so.
-    let mut single = email(&c, "plain").await;
-    single.as_object_mut().unwrap().remove("content_warning");
-    assert_eq!(out["emails"][0], single);
-    let mut single = email(&c, "reply-1").await;
-    single.as_object_mut().unwrap().remove("content_warning");
+    // already, so it is left out and the message says so. The warning and
+    // the zone stand above the messages.
+    let single = async |name| {
+        let mut single = email(&c, name).await;
+        let fields = single.as_object_mut().unwrap();
+        for once in ["content_warning", "time_zone"] {
+            fields.remove(once).unwrap();
+        }
+        single
+    };
+    assert_eq!(out["emails"][0], single("plain").await);
+    let mut single = single("reply-1").await;
     assert_eq!(
         single["body"],
         "Thanks, I will bring marmalade as well.\n\n> the zeppelin leaves at nine.\n"

@@ -145,10 +145,11 @@ pub(super) async fn email_get(
 }
 
 /// The messages `ids` with `properties`, without body values, in the order
-/// of `ids`. A message whose headers alone are too large to read comes
-/// back as its id only.
+/// of `ids`, `receivedAt` as a local time in `tz`. A message whose headers
+/// alone are too large to read comes back as its id only.
 pub(super) async fn structures(
     jmap: &Jmap,
+    tz: chrono_tz::Tz,
     ids: &[String],
     properties: &[&str],
     body_properties: &[&str],
@@ -159,10 +160,15 @@ pub(super) async fn structures(
         .iter()
         .filter_map(|id| Some((id, found.remove(id)?)))
         .map(|(id, email)| match email {
-            Some(email) => Fetched {
-                email,
-                read: Read::Whole,
-            },
+            Some(mut email) => {
+                if let Some(received) = email["receivedAt"].as_str() {
+                    email["receivedAt"] = json!(crate::time::in_zone(received, tz));
+                }
+                Fetched {
+                    email,
+                    read: Read::Whole,
+                }
+            }
             None => Fetched {
                 email: json!({"id": id}),
                 read: Read::IdOnly,
@@ -237,14 +243,17 @@ pub(super) async fn add_values(
     Ok(())
 }
 
-/// Whole messages by id, with body values of at most `wanted` bytes each.
+/// Whole messages by id, with body values of at most `wanted` bytes each;
+/// `receivedAt` is a local time in `tz`.
 pub(super) async fn messages(
     jmap: &Jmap,
+    tz: chrono_tz::Tz,
     ids: &[String],
     wanted: u32,
 ) -> Result<Vec<Fetched>, ToolError> {
     let mut emails = structures(
         jmap,
+        tz,
         ids,
         &MESSAGE_PROPERTIES,
         &["partId", "type", "name", "size", "subParts"],
@@ -254,10 +263,12 @@ pub(super) async fn messages(
     Ok(emails)
 }
 
-/// The message `id` as `Email/get` returns it, as far as it can be read.
+/// The message `id` as `Email/get` returns it, as far as it can be read;
+/// `receivedAt` is a local time.
 pub(in crate::tools) async fn fetch_email(ctx: &Ctx, id: &str) -> Result<Fetched, ToolError> {
     let jmap = ctx.jmap().await?;
-    messages(jmap, &[id.to_string()], MAX_BODY_VALUE_BYTES)
+    let tz = ctx.cfg.default_timezone;
+    messages(jmap, tz, &[id.to_string()], MAX_BODY_VALUE_BYTES)
         .await?
         .into_iter()
         .next()

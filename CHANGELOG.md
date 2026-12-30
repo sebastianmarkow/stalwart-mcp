@@ -28,6 +28,13 @@ listed under "Breaking changes".
   roles is named by its id, and `mailbox_names` above the rows has its name.
   `get_email` and `get_thread` still return `mailbox_ids`. Migration: read
   `mailboxes`; to have ids for roles, look them up with `list_mailboxes`.
+- **`received_at` is a local time.** `search_emails`, `get_email` and
+  `get_thread` return it with the offset of `default_timezone`
+  (`2026-11-02T15:00:00+01:00`, before `2026-11-02T14:00:00Z`) and name the zone
+  once at the top, as `time_zone`, like `list_events`. `sent_at` stays as the
+  sender wrote it. Migration: parse it as RFC 3339, and compare instants, not
+  text: in the hour that the end of summer time repeats, local times are out of
+  order as text.
 
 ### Fixed
 

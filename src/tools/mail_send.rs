@@ -1002,7 +1002,7 @@ mod tests {
             email: email.clone(),
             read: Read::Whole,
         };
-        let shown = email_result(&fetched, BODY_CHARS, &boxes());
+        let shown = email_result(&fetched, BODY_CHARS, &boxes(), chrono_tz::UTC);
         assert_eq!(shown["body"], email["bodyValues"]["1"]["value"]);
         assert_eq!(shown["body_truncated"], false);
         assert_eq!(shown["subject"], email["subject"]);
