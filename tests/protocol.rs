@@ -5,6 +5,7 @@
 mod support;
 
 use serde_json::{Value, json};
+use stalwart_mcp::tools::RESULT_BUDGET_CHARS;
 use support::server::{TestServer, client, client_2026, meta_2026, rpc, spawn, tool_names};
 
 const CLOSED: &str = "http://127.0.0.1:9";
@@ -104,12 +105,10 @@ async fn older_versions_are_still_served_through_initialize() {
     assert!(!tool_names(&c).await.is_empty());
 }
 
-/// Every tool says all four hints in `tools/list` as it goes over the wire,
-/// as booleans: a hint left out reads as its default in the specification,
-/// which is not what the tool does. No key sees every tool, so the lists of
-/// three are taken together, and a tool that none sees fails here too.
-#[tokio::test]
-async fn every_listed_tool_has_all_four_hints() {
+/// Every tool as `tools/list` gives it over the wire, by name. No key sees
+/// every tool, so the lists of three are taken together, and a tool that
+/// none sees fails here.
+async fn listed() -> std::collections::BTreeMap<String, Value> {
     let s = server().await;
     let mut listed = std::collections::BTreeMap::new();
     for key in [&s.key, &s.contacts_key, &s.mail_send_key] {
@@ -118,14 +117,28 @@ async fn every_listed_tool_has_all_four_hints() {
         assert_eq!(status, 200, "{out}");
         for tool in out["result"]["tools"].as_array().expect("tools") {
             let name = tool["name"].as_str().expect("name").to_string();
-            listed.insert(name, tool["annotations"].clone());
+            listed.insert(name, tool.clone());
         }
     }
     for spec in stalwart_mcp::tools::specs() {
+        assert!(
+            listed.contains_key(spec.name),
+            "{} is not listed",
+            spec.name
+        );
+    }
+    listed
+}
+
+/// Every tool says all four hints in `tools/list` as it goes over the wire,
+/// as booleans: a hint left out reads as its default in the specification,
+/// which is not what the tool does.
+#[tokio::test]
+async fn every_listed_tool_has_all_four_hints() {
+    let listed = listed().await;
+    for spec in stalwart_mcp::tools::specs() {
         let name = spec.name;
-        let hints = listed
-            .get(name)
-            .unwrap_or_else(|| panic!("{name} is not listed"));
+        let hints = &listed[name]["annotations"];
         for (hint, value) in [
             ("readOnlyHint", spec.hints.read_only),
             ("destructiveHint", spec.hints.destructive),
@@ -134,6 +147,22 @@ async fn every_listed_tool_has_all_four_hints() {
         ] {
             assert_eq!(hints[hint], json!(value), "{name}: {hint} in {hints}");
         }
+    }
+}
+
+/// Claude Code shows the model only the start of a result over 50,000
+/// characters, unless the tool says that its results may be longer. A tool
+/// that reads can fill the whole budget, so each says so; a change returns
+/// one item at most.
+#[tokio::test]
+async fn a_tool_that_reads_says_how_long_its_results_can_be() {
+    let listed = listed().await;
+    for spec in stalwart_mcp::tools::specs() {
+        let expected = match spec.hints.read_only {
+            true => json!({"anthropic/maxResultSizeChars": RESULT_BUDGET_CHARS}),
+            false => Value::Null,
+        };
+        assert_eq!(listed[spec.name]["_meta"], expected, "{}", spec.name);
     }
 }
 

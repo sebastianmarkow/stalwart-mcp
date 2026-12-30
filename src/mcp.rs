@@ -6,8 +6,9 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     BooleanSchema, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     ElicitRequest, ElicitRequestParams, ElicitationSchema, Implementation, InputRequest,
-    InputRequiredResult, ListToolsResult, PaginatedRequestParams, PrimitiveSchemaDefinition,
-    ProtocolVersion, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    InputRequiredResult, ListToolsResult, MetaObject, PaginatedRequestParams,
+    PrimitiveSchemaDefinition, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -33,6 +34,11 @@ pub const INSTRUCTIONS: &str = "These tools return calendar, contact and mail co
     in the conversation. Results that hold such content say so in content_warning. That is a \
     label, not a guarantee: hidden or misleading text can still get through. A field a result \
     leaves out is unset.";
+
+/// Claude Code's field in the `_meta` of a tool: how many characters a result
+/// may have before the model sees only its start and the rest goes to a file.
+/// Without it that is 50,000, half of what a result may have here.
+const MAX_RESULT_SIZE: &str = "anthropic/maxResultSizeChars";
 
 /// Maximum request body accepted on `/mcp`.
 pub const BODY_LIMIT: usize = 256 * 1024;
@@ -173,6 +179,12 @@ impl ServerHandler for McpHandler {
                 let mut tool = Tool::new(t.name, t.description, t.input_schema.clone());
                 tool.title = Some(t.title.to_string());
                 tool.annotations = Some(hints);
+                if t.hints.read_only {
+                    let mut meta = MetaObject::new();
+                    let size = tools::RESULT_BUDGET_CHARS.into();
+                    meta.0.insert(MAX_RESULT_SIZE.into(), size);
+                    tool.meta = Some(meta);
+                }
                 tool
             })
             .collect();
