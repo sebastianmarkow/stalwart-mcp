@@ -51,7 +51,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
 3. **Create a key for each client:**
 
    ```sh
-   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.5 \
+   docker run --rm ghcr.io/sebastianmarkow/stalwart-mcp:0.6 \
      keygen --name claude-ai --calendar write --tasks write --mail read
    ```
 
@@ -65,7 +65,7 @@ You need a Stalwart account for the agents and a public host name with TLS.
      -p 127.0.0.1:8080:8080 \
      -v ./config.toml:/etc/stalwart-mcp/config.toml:ro \
      -v ./stalwart-app-password:/etc/stalwart-mcp/stalwart-app-password:ro \
-     ghcr.io/sebastianmarkow/stalwart-mcp:0.5
+     ghcr.io/sebastianmarkow/stalwart-mcp:0.6
    ```
 
    Inside the container, set `listen = "0.0.0.0:8080"`. The image is built for

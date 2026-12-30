@@ -72,6 +72,6 @@ jq 'select(.fields.message == "tool call") | .fields | {client, tool, outcome}'
 Release images carry a build provenance attestation:
 
 ```sh
-gh attestation verify oci://ghcr.io/sebastianmarkow/stalwart-mcp:0.5.0 \
+gh attestation verify oci://ghcr.io/sebastianmarkow/stalwart-mcp:0.6.0 \
   -R sebastianmarkow/stalwart-mcp
 ```

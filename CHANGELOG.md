@@ -6,7 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
-## Unreleased
+## [0.6.0] - 2026-12-30
+
+The mail tools after a model used them through claude.ai: fewer calls for
+everyday questions, and results and errors that say what they mean.
 
 ### Breaking changes
 
@@ -35,6 +38,14 @@ listed under "Breaking changes".
   sender wrote it. Migration: parse it as RFC 3339, and compare instants, not
   text: in the hour that the end of summer time repeats, local times are out of
   order as text.
+
+### Upgrading from 0.5.0
+
+Replace the binary or the image and restart. Configuration, keys, ids and the
+app password's permissions stay as they are. The tools keep their names, but
+`search_emails` and `organize_email` take other arguments. A client that still
+has the old tool list gets `invalid_argument` for the old ones, and nothing is
+changed; let it read the list again.
 
 ### Added
 
@@ -429,6 +440,7 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
+[0.6.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.2.0...v0.3.0
