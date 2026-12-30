@@ -276,6 +276,16 @@ pub async fn call_text(c: &McpClient, name: &str, args: Value) -> (bool, String)
     (r.is_error == Some(true), text)
 }
 
+/// Calls a tool that does not exist, which is an error of the protocol.
+pub async fn call_unknown(c: &McpClient, name: &str, args: Value) {
+    let params = CallToolRequestParams::new(name.to_string())
+        .with_arguments(args.as_object().cloned().unwrap_or_default());
+    match c.call_tool(params).await {
+        Err(rmcp::ServiceError::McpError(e)) => assert_eq!(e.code.0, -32602, "{e:?}"),
+        other => panic!("{name:?} is no tool: {other:?}"),
+    }
+}
+
 static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 
 #[derive(Clone)]

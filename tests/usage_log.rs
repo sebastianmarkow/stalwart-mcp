@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{Value, json};
 use stalwart_mcp::config::LogFormat;
 use support::confirm::{answer_with, asked, done, forms, send_draft_call, yes};
-use support::server::{TestServer, call, call_text, client, ok, spawn};
+use support::server::{TestServer, call, call_text, call_unknown, client, ok, spawn};
 use support::stalwart::{APP_PASSWORD_PERMISSIONS, MAIL_SEND_PERMISSIONS, TestStalwart, shared};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -419,7 +419,7 @@ async fn argument_values_never_reach_the_log() {
     )
     .await;
     call(&all, "create_draft", json!({"to": address, "body": body})).await;
-    call(&all, name, json!({"id": id, "text": text})).await;
+    call_unknown(&all, name, json!({"id": id, "text": text})).await;
     // A question, and its state.
     let draft = ok(
         &all,

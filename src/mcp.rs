@@ -244,7 +244,7 @@ impl ServerHandler for McpHandler {
                 let (truncated, items) = usage::shape(value);
                 let text = value.to_string();
                 (
-                    text_result(text.clone(), false),
+                    Ok(text_result(text.clone(), false)),
                     text.len(),
                     truncated,
                     items,
@@ -252,11 +252,19 @@ impl ServerHandler for McpHandler {
             }
             Ok(Reply::Ask(question)) => {
                 let size = question.message.len() + question.state.len();
-                (ask(question), size, false, None)
+                (Ok(ask(question)), size, false, None)
+            }
+            // No tool to have an error: the specification has it as an
+            // error of the protocol.
+            Err(e) if spec.is_none() => {
+                let text = e.message();
+                let bytes = text.len();
+                let error = rmcp::ErrorData::invalid_params(text, None);
+                (Err(error), bytes, false, None)
             }
             Err(e) => {
                 let text = e.to_json().to_string();
-                (text_result(text.clone(), true), text.len(), false, None)
+                (Ok(text_result(text.clone(), true)), text.len(), false, None)
             }
         };
         let (outcome, reason) = usage::outcome(&out);
@@ -273,7 +281,7 @@ impl ServerHandler for McpHandler {
             confirmation = usage::confirmation(tool, can_ask, answered, &out),
             "tool call"
         );
-        Ok(response)
+        response
     }
 }
 

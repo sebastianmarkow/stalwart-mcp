@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use support::server::{McpClient, call, captured_logs, client, spawn};
+use support::server::{McpClient, call, call_unknown, captured_logs, client, spawn};
 
 /// What the stand-in does with the next `EmailSubmission/set`.
 #[derive(Clone, Copy, PartialEq)]
@@ -466,10 +466,8 @@ async fn lookalike_address_is_not_the_allowed_one() {
 async fn unknown_tool_names_are_not_logged() {
     let (_state, c, _server) = connect("").await;
     let forged = "nope\n2026-12-19T00:00:00Z  INFO stalwart_mcp::mcp: forged-line \u{1b}[31mred";
-    let (err, out) = call(&c, forged, json!({})).await;
-    assert!(err, "{out}");
-    let (err, _) = call(&c, "list_events_typo", json!({})).await;
-    assert!(err);
+    call_unknown(&c, forged, json!({})).await;
+    call_unknown(&c, "list_events_typo", json!({})).await;
     let logs = captured_logs();
     assert!(!logs.contains("forged-line"), "the name reached the log");
     assert!(!logs.contains("list_events_typo"));

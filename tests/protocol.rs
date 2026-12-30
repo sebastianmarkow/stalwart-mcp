@@ -150,6 +150,38 @@ async fn every_listed_tool_has_all_four_hints() {
     }
 }
 
+/// The parameters of a request on `version`: only 2026-07-28 has the
+/// version and the client in the `_meta` of each.
+fn on(version: &str, mut params: Value) -> Value {
+    if version == "2026-07-28" {
+        params["_meta"] = meta();
+    }
+    params
+}
+
+/// A tool that does not exist is an error of the protocol, in every version
+/// of the specification. One that the key may not use exists: the call is
+/// answered, with the reason.
+#[tokio::test]
+async fn an_unknown_tool_is_a_protocol_error() {
+    let s = server().await;
+    for version in ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"] {
+        let call = |name: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": on(version, json!({"name": name, "arguments": {}}))})
+        };
+        let (status, out) = rpc(&s, Some(&s.read_key), Some(version), call("nope")).await;
+        assert_eq!(status, 200, "{version}: {out}");
+        assert_eq!(out["error"]["code"], -32602, "{version}: {out}");
+        assert_eq!(out["error"]["message"], "unknown tool");
+        assert!(out["result"].is_null(), "{version}: {out}");
+
+        let (_, out) = rpc(&s, Some(&s.read_key), Some(version), call("send_draft")).await;
+        assert_eq!(out["result"]["isError"], true, "{version}: {out}");
+        assert!(out["error"].is_null(), "{version}: {out}");
+    }
+}
+
 /// Claude Code shows the model only the start of a result over 50,000
 /// characters, unless the tool says that its results may be longer. A tool
 /// that reads can fill the whole budget, so each says so; a change returns

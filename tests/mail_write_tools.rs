@@ -6,7 +6,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::server::{
-    McpClient, TestServer, call, client, fails, jmap_stand_in, ok, spawn, tool_names,
+    McpClient, TestServer, call, call_unknown, client, fails, jmap_stand_in, ok, spawn, tool_names,
 };
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_WRITE_PERMISSIONS, TestStalwart, shared,
@@ -133,13 +133,8 @@ async fn the_tool_is_organize_email_and_the_old_name_is_gone() {
     let names = tool_names(&c).await;
     assert!(names.contains(&"organize_email".to_string()), "{names:?}");
     assert!(!names.contains(&"update_email".to_string()), "{names:?}");
-    let out = fails(
-        &c,
-        "update_email",
-        json!({"id": mail.plain.id, "flagged": true}),
-    )
-    .await;
-    assert_eq!(out["error"], "invalid_argument", "{out}");
+    let args = json!({"id": mail.plain.id, "flagged": true});
+    call_unknown(&c, "update_email", args).await;
 }
 
 #[tokio::test]

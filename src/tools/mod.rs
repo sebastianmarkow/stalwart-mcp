@@ -845,7 +845,8 @@ async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<
         "create_draft" => mail_write::create_draft(ctx, args).await,
         "delete_draft" => mail_write::delete_draft(ctx, args).await,
         "organize_email" => mail_write::organize_email(ctx, caller, args).await,
-        other => Err(ToolError::invalid(format!("unknown tool {other:?}"))),
+        // Without the name: rmcp logs the error the client gets for this.
+        _ => Err(ToolError::invalid("unknown tool")),
     }
 }
 
