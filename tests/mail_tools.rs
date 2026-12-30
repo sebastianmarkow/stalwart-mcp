@@ -653,6 +653,18 @@ async fn a_mailbox_is_searched_by_its_role() {
     assert_eq!(out["error"], "invalid_argument", "{out}");
 }
 
+#[tokio::test]
+async fn a_search_without_previews_differs_in_nothing_else() {
+    let (_s, c) = connect().await;
+    let mut with = search(&c, json!({"preview": true})).await;
+    assert_eq!(with, search(&c, json!({})).await, "the default");
+    let without = search(&c, json!({"preview": false})).await;
+    for row in with["emails"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("preview").unwrap();
+    }
+    assert_eq!(without, with);
+}
+
 /// Local times as in list_events: with the offset of the server's zone,
 /// which is named once, at the top.
 #[tokio::test]

@@ -41,6 +41,8 @@ listed under "Breaking changes".
 - **A row of `search_emails` has `reply_to` when answers go elsewhere**: when
   `Reply-To` names other addresses than `From`, as with a contact form or a
   forged sender. The difference is seen without reading the message.
+- **`search_emails` takes `preview: false`** for a list without the start of
+  each text. Nothing of the bodies is asked of Stalwart then.
 
 ### Fixed
 

@@ -373,6 +373,17 @@ async fn one_unreadable_message_does_not_take_the_others_with_it() {
         "in the order of the search"
     );
 
+    // Without previews no text is asked for: heavy-text, whose text cannot
+    // be read, is a row like the others.
+    let rows = ok(&c, "search_emails", json!({"preview": false})).await;
+    let rows = rows["emails"].as_array().unwrap();
+    assert_eq!(rows.len(), 25);
+    for row in rows {
+        assert!(row.get("preview").is_none(), "{row}");
+        let unread = row.get("too_large").is_some();
+        assert_eq!(unread, row["id"] == "heavy-headers", "{row}");
+    }
+
     let thread = ok(&c, "get_thread", json!({"id": "t"})).await;
     let messages = check(&thread["emails"]);
     let normal = messages.iter().find(|e| e["id"] == "m3").unwrap();

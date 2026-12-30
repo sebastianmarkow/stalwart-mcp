@@ -132,6 +132,9 @@ pub(crate) struct SearchArgs {
     has_attachment: Option<bool>,
     /// Show only the newest matching message of each thread (default false).
     collapse_threads: Option<bool>,
+    /// false: leave out the start of each text, for a shorter list (default
+    /// true).
+    preview: Option<bool>,
     /// Maximum number of messages (default 25, at most 100).
     limit: Option<u32>,
     /// Number of matches to skip, for paging (default 0).
@@ -237,15 +240,18 @@ pub async fn search_emails(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
         boxes.known(id)?;
     }
     let ids = id_strings(list(&responses[0], "ids")?);
-    let mut fetched = structures(
-        jmap,
-        tz,
-        &ids,
-        &SEARCH_PROPERTIES,
-        &["partId", "type", "size", "subParts"],
-    )
-    .await?;
-    add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
+    // Without previews nothing of a body is asked for. The rows then have
+    // an empty preview, which a result leaves out like any empty field.
+    let preview = args.preview.unwrap_or(true);
+    let mut properties = SEARCH_PROPERTIES.to_vec();
+    if preview {
+        properties.extend(PREVIEW_PROPERTIES);
+    }
+    let parts = ["partId", "type", "size", "subParts"];
+    let mut fetched = structures(jmap, tz, &ids, &properties, &parts).await?;
+    if preview {
+        add_values(jmap, &mut fetched, PREVIEW_VALUE_BYTES).await?;
+    }
     let emails: Vec<Value> =
         off_the_runtime(move || fetched.iter().map(|m| search_entry(m, &boxes)).collect()).await?;
     let total = responses[0]["total"].as_u64().ok_or(ToolError::Upstream)?;

@@ -29,8 +29,8 @@ pub(super) const PREVIEW_VALUE_BYTES: u32 = 32_768;
 /// Bytes of one body part asked of Stalwart for a thread: its bodies are
 /// cut to a few thousand characters anyway.
 pub(super) const THREAD_BODY_VALUE_BYTES: u32 = 128_000;
-/// What a search reads of each message (body values come separately).
-pub(super) const SEARCH_PROPERTIES: [&str; 14] = [
+/// What a search reads of each message.
+pub(super) const SEARCH_PROPERTIES: [&str; 11] = [
     "id",
     "threadId",
     "mailboxIds",
@@ -42,10 +42,10 @@ pub(super) const SEARCH_PROPERTIES: [&str; 14] = [
     "receivedAt",
     "hasAttachment",
     "size",
-    "textBody",
-    "htmlBody",
-    "bodyStructure",
 ];
+
+/// What it reads besides to make previews (body values come separately).
+pub(super) const PREVIEW_PROPERTIES: [&str; 3] = ["textBody", "htmlBody", "bodyStructure"];
 
 /// What the tools read of a whole message (body values come separately).
 pub(super) const MESSAGE_PROPERTIES: [&str; 17] = [
