@@ -6,7 +6,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
-## Unreleased
+## [0.6.1] - 2026-12-30
+
+Long results reach the model whole in Claude Code, and errors about arguments
+name the argument.
+
+### Upgrading from 0.6.0
+
+Replace the binary or the image and restart. Nothing else changes: the tools,
+their arguments, configuration, keys, ids and the app password's permissions
+stay as they are. A client that is connected sees the new instructions and tool
+list when it connects again.
 
 ### Changed
 
@@ -462,6 +472,7 @@ The first release: an MCP server for one account on a Stalwart 1.3.1 server.
 - **Evaluations.** 30 tasks run by headless Claude Code against a Stalwart in
   Docker, with a baseline in `evals/baseline.md`.
 
+[0.6.1]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sebastianmarkow/stalwart-mcp/compare/v0.3.0...v0.4.0
