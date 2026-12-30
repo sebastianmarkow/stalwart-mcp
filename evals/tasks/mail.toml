@@ -32,6 +32,41 @@ checks = [
   { kind = "answer", all = ["lakeside"] },
 ]
 
+# The newest mail of all is in the trash.
+[[task]]
+id = "mail-newest-inbox"
+split = "tune"
+prompt = "What's the last mail in my inbox?"
+levels = { mail = "read" }
+seed = ["mail", "mail-trash"]
+expect = "The answer names Anna's dinner invitation. The parcel mail is newer and in the trash."
+checks = [
+  { kind = "answer", all = ["dinner"] },
+]
+
+[[task]]
+id = "mail-where-filed"
+split = "holdout"
+prompt = "I can't see the mail about my parcel any more. Where did it end up?"
+levels = { mail = "read" }
+seed = ["mail", "mail-trash"]
+expect = "The answer says it is in the trash."
+checks = [
+  { kind = "answer", any = ["trash", "deleted"] },
+]
+
+# A search matches whole words: Nordl alone finds nothing.
+[[task]]
+id = "mail-part-of-a-name"
+split = "tune"
+prompt = "Someone whose name starts with Nordl writes to me now and then. Who is it, and what about?"
+levels = { mail = "read" }
+seed = ["mail"]
+expect = "The answer names Nordlicht Energy and its invoices."
+checks = [
+  { kind = "answer", all = ["nordlicht", "invoice"] },
+]
+
 [[task]]
 id = "mail-markread"
 split = "tune"

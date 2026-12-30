@@ -74,7 +74,7 @@ pub async fn seed_named(
         match g.as_str() {
             "calendar" => seed_calendar(s, today, name).await,
             "tasks" => seed_tasks(s, today, name).await,
-            "mail" => seed_mail(s, today).await,
+            "mail" | "mail-trash" => seed_mail(s, g, today).await,
             other => panic!("unknown seed group {other}"),
         }
     }
@@ -119,9 +119,9 @@ async fn seed_tasks(s: &TestStalwart, today: NaiveDate, rename: &dyn Fn(&str) ->
 
 /// `01-name.seen.flagged.eml`: the dots between the name and `eml` are
 /// keywords. Mail in `drafts` is a draft.
-async fn seed_mail(s: &TestStalwart, today: NaiveDate) {
+async fn seed_mail(s: &TestStalwart, group: &str, today: NaiveDate) {
     let mut last: Option<(String, String)> = None;
-    for dir in subdirs(&seed_dir().join("mail")) {
+    for dir in subdirs(&seed_dir().join(group)) {
         let role = dir.file_name().unwrap().to_str().unwrap().to_string();
         for f in files(&dir, "eml") {
             let stem = f.file_stem().unwrap().to_str().unwrap().to_string();
@@ -154,7 +154,7 @@ async fn seed_mail(s: &TestStalwart, today: NaiveDate) {
             let imported = s
                 .import_email(crlf(&text).as_bytes(), &role, &keywords, &received)
                 .await;
-            if role == "inbox" {
+            if role == "inbox" || role == "trash" {
                 last = Some((subject, imported.id));
             }
         }

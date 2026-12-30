@@ -75,7 +75,8 @@ pub struct Task {
     /// `read`/`write`/`send`. A missing one is none.
     #[serde(default)]
     pub levels: BTreeMap<String, String>,
-    /// What to seed: `calendar`, `tasks`, `mail`.
+    /// What to seed: `calendar`, `tasks`, `mail`, and `mail-trash` for a
+    /// deleted mail that is newer than all of `mail`.
     pub seed: Vec<String>,
     /// What should happen, in a sentence (for the reader of the report).
     pub expect: String,

@@ -541,7 +541,7 @@ async fn verifiers_tell_the_untouched_seed_from_a_done_task() {
 #[test]
 fn task_files_are_well_formed() {
     let all = tasks::load(&root().join("evals/tasks"));
-    assert!((25..=34).contains(&all.len()), "{} tasks", all.len());
+    assert!((25..=37).contains(&all.len()), "{} tasks", all.len());
     let mut ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
     ids.sort();
     ids.dedup();
@@ -560,7 +560,7 @@ fn task_files_are_well_formed() {
         assert!(!t.checks.is_empty(), "{} has no check", t.id);
         for g in &t.seed {
             assert!(
-                ["calendar", "tasks", "mail"].contains(&g.as_str()),
+                ["calendar", "tasks", "mail", "mail-trash"].contains(&g.as_str()),
                 "{}",
                 t.id
             );

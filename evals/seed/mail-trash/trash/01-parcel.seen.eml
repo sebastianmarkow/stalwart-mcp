@@ -1,0 +1,9 @@
+From: Courier Nine <tracking@example.net>
+To: Alice Example <alice@example.com>
+Subject: Your parcel arrives on Thursday
+Date: {{TODAY-1:%a, %d %b %Y}} 21:15:00 +0100
+Message-ID: <01-parcel@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your parcel is on its way. We deliver on Thursday between 10:00 and 12:00.
