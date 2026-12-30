@@ -5,7 +5,9 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, client, fails, jmap_stand_in, ok, spawn, tool_names};
+use support::server::{
+    McpClient, TestServer, call, client, fails, jmap_stand_in, ok, spawn, tool_names,
+};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_WRITE_PERMISSIONS, TestStalwart, shared,
 };
@@ -610,6 +612,20 @@ async fn cut_recipient_lists_say_so() {
 
 // ---- delete_draft -----------------------------------------------------------
 
+/// Deletes a draft. The tests here share an account and run at the same
+/// time: when their mail changes between each of the tool's checks and its
+/// delete, it gives up with a conflict, and the agent is to try again.
+async fn delete_draft(c: &McpClient, id: &str) -> Value {
+    for _ in 0..20 {
+        let (is_error, out) = call(c, "delete_draft", json!({"id": id})).await;
+        if !is_error {
+            return out;
+        }
+        assert_eq!(out["error"], "conflict", "{out}");
+    }
+    panic!("delete_draft: a conflict each time");
+}
+
 #[tokio::test]
 async fn delete_draft_destroys_a_draft() {
     let (s, _mail) = stalwart().await;
@@ -621,7 +637,7 @@ async fn delete_draft_destroys_a_draft() {
     )
     .await;
     let id = draft["id"].as_str().unwrap();
-    let out = ok(&c, "delete_draft", json!({"id": id})).await;
+    let out = delete_draft(&c, id).await;
     assert_eq!(out, json!({"id": id, "deleted": true}));
     assert!(s.email(id, &["id"]).await.is_null(), "gone");
     assert_eq!(
@@ -676,7 +692,7 @@ async fn delete_draft_counts_toward_the_daily_deletions() {
         .await;
         ids.push(d["id"].as_str().unwrap().to_string());
     }
-    ok(&c, "delete_draft", json!({"id": ids[0]})).await;
+    delete_draft(&c, &ids[0]).await;
     assert_eq!(
         refused(&c, "delete_draft", json!({"id": ids[1]})).await,
         "limit_reached"
@@ -1315,7 +1331,7 @@ async fn drafts_and_updates_count_toward_the_daily_writes() {
         assert_eq!(out["reason"], "limit_reached", "{tool}: {out}");
     }
     ok(&c, "search_emails", json!({})).await;
-    ok(&c, "delete_draft", json!({"id": draft["id"]})).await;
+    delete_draft(&c, draft["id"].as_str().unwrap()).await;
 }
 
 // ---- get_thread and quoted history ------------------------------------------
