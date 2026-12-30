@@ -175,6 +175,21 @@ async fn healthz_needs_no_key() {
     assert_eq!(r.text().await.unwrap(), "ok");
 }
 
+/// A client that loads tools only when they are needed (Claude Code's tool
+/// search) has the instructions to tell what the server is for, so they
+/// begin with it.
+#[tokio::test]
+async fn server_instructions_begin_with_what_the_tools_are_for() {
+    let s = server().await;
+    let c = client(&s, &s.key).await;
+    let info = c.peer_info().expect("server info");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    let (first, _) = instructions.split_once(". ").expect("sentences");
+    for kind in ["calendar", "events", "tasks", "to-dos", "contacts", "mail"] {
+        assert!(first.contains(kind), "{kind:?} missing: {first}");
+    }
+}
+
 /// The server says once, at connection time, what its results are; the
 /// per-result warning is the short reminder.
 #[tokio::test]
