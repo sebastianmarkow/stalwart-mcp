@@ -139,7 +139,8 @@ no id. Another page does not help then, unlike with `truncated`.
 `search_emails` returns short previews, or none with `preview: false`;
 `get_email` returns a message whole, as plain text. A row's `mailboxes` says
 where the message is: the role of the mailbox, or for one without a role its
-id, whose name stands once in `mailbox_names` above the rows. Both can be given
+id, whose name stands once in `mailbox_names` above the rows (where very many
+do not fit there, `list_mailboxes` has the rest). Both can be given
 back as `mailbox`. A search covers the trash and leaves out Junk. A row has
 `reply_to` only when it names other addresses than `from`; `get_email` and
 `get_thread` show it whenever the message has one.

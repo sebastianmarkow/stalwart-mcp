@@ -57,12 +57,15 @@ listed under "Breaking changes".
 - **`search_emails` says how words match.** Stalwart matches whole words, in any
   order, and nothing said so: `sket` finds no "Sketch", while `sket*` does.
   The description of `text` also named attachment names, which are not
-  searched; the content of text attachments is.
+  searched; the content of text attachments is. An address given as `from` or
+  `to` matches by its words, not as a whole, and the description says so.
 - **Words of an HTML message no longer run together.** Table cells, list items
   and other blocks lost what separates them ("AB-4711DOCUMENT NO."), and so did
   the first word of a line when it was a link or bold ("Robinleft a comment").
   A block now starts on a new line and a cell after a space. A word that is
   styled in the middle stays whole, and what is hidden stays hidden.
+- **A search leaves out the Junk mailbox there is.** One that was made anew, or
+  got its role, less than a minute ago was still searched by default.
 - **A new event, task or draft that is deleted before the call has read it back
   is an `upstream_error`**, no longer `not_found`: it was created, and counts as
   a write.

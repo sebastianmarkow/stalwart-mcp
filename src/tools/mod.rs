@@ -1185,6 +1185,8 @@ mod tests {
         for rule in ["another form", "in quotes"] {
             assert!(text.contains(rule), "{rule}: {text}");
         }
+        let from = spec.input_schema["properties"]["from"]["description"].to_string();
+        assert!(from.contains("not as a whole"), "{from}");
     }
 
     /// `organize_email` acts on every message that is no draft, sent

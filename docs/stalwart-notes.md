@@ -294,7 +294,9 @@ without `Email/import` or `Email/set`.
   Junk out of a search [T]; `search_emails` does that unless asked otherwise,
   and marks Junk messages `in_junk`. Which mailbox is Junk, and which has the
   role a call names, is read with a `Mailbox/get` of its own and kept for a
-  minute; `organize_email` reads it anew before each change.
+  minute. A search reads the mailboxes once more along with the matches and, if
+  a role has moved since, asks again; `organize_email` reads them anew before
+  each change.
 - **Search lags behind delivery** [T: the test setup has to wait]: Stalwart
   indexes a new message for search in the background. Right after an import,
   filters on `text`, `from`, `to` and `subject` missed it (about 100 ms

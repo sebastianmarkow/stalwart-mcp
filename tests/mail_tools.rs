@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use support::server::{
-    McpClient, TestServer, call, call_text, captured_logs, client, fails, ok, spawn, unset_fields,
+    McpClient, TestServer, call, call_text, captured_logs, client, fails, jmap_stand_in, ok, spawn,
+    unset_fields,
 };
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Imported, MAIL_READ_PERMISSIONS, TestStalwart, shared,
@@ -528,6 +529,8 @@ async fn words_are_matched_as_the_description_says() {
         (json!({"subject": "reports"}), &["attachment"]),
         (json!({"text": "walrus reports"}), &["attachment"]),
         (json!({"from": "file"}), &none),
+        // An address by its words: this one is none of frank@example.org.
+        (json!({"from": "org@frank.example"}), &["attachment"]),
         // Not covered by text: the names of attachments.
         (json!({"text": "report.pdf"}), &none),
     ] {
@@ -663,6 +666,95 @@ async fn a_search_without_previews_differs_in_nothing_else() {
         row.as_object_mut().unwrap().remove("preview").unwrap();
     }
     assert_eq!(without, with);
+}
+
+/// A search goes by the mailboxes as they are now, not as they were when the
+/// server last read them: a role names the mailbox that has it, and the
+/// default search leaves out the Junk there is.
+#[tokio::test]
+async fn a_search_goes_by_the_mailboxes_as_they_are_now() {
+    use std::sync::{Arc, Mutex};
+    // Each mailbox holds one message, `in-<its id>`.
+    let boxes = Arc::new(Mutex::new(json!([])));
+    let set = |list: &[(&str, Option<&str>)]| {
+        let list = list
+            .iter()
+            .map(|(id, role)| json!({"id": id, "role": role, "name": id.to_uppercase()}));
+        *boxes.lock().unwrap() = list.collect();
+    };
+    let stalwart = boxes.clone();
+    let url = jmap_stand_in(move |method, args| {
+        let boxes = stalwart.lock().unwrap().clone();
+        match method {
+            "Mailbox/get" => json!({"list": boxes}),
+            "Email/query" => {
+                let condition = &args["filter"]["conditions"][0];
+                let left_out = condition["inMailboxOtherThan"].as_array();
+                let ids: Vec<String> = boxes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| &b["id"])
+                    .filter(|id| condition.get("inMailbox").is_none_or(|only| only == *id))
+                    .filter(|id| left_out.is_none_or(|out| !out.contains(id)))
+                    .map(|id| format!("in-{}", id.as_str().unwrap()))
+                    .collect();
+                json!({"ids": ids, "total": ids.len()})
+            }
+            "Email/get" => {
+                let ids = args["ids"].as_array().unwrap().iter();
+                let list: Vec<Value> = ids
+                    .map(|id| {
+                        let mailbox = id.as_str().unwrap().strip_prefix("in-").unwrap();
+                        json!({"id": id, "mailboxIds": {mailbox: true}})
+                    })
+                    .collect();
+                json!({"list": list})
+            }
+            other => panic!("unexpected method {other}"),
+        }
+    })
+    .await;
+    let server = spawn(&url, "alice@example.com", "x", "").await;
+    let c = client(&server, &server.mail_key).await;
+    let rows = async |args: Value| -> Vec<(String, Value)> {
+        let out = search(&c, args).await;
+        let rows = out["emails"].as_array().unwrap().iter();
+        rows.map(|r| {
+            (
+                r["id"].as_str().unwrap().to_string(),
+                r["mailboxes"][0].clone(),
+            )
+        })
+        .collect()
+    };
+    let row = |id: &str, mailbox: &str| (id.to_string(), json!(mailbox));
+
+    set(&[("h", Some("archive")), ("n", None), ("j", Some("junk"))]);
+    let archive = json!({"mailbox": "archive"});
+    assert_eq!(rows(archive.clone()).await, [row("in-h", "archive")]);
+    // The role moves to another mailbox.
+    set(&[("h", None), ("n", Some("archive")), ("j", Some("junk"))]);
+    assert_eq!(rows(archive.clone()).await, [row("in-n", "archive")]);
+    assert_eq!(rows(json!({"mailbox": "h"})).await, [row("in-h", "h")]);
+    // The one that had it is deleted, and Junk is made anew.
+    set(&[("n", Some("archive")), ("k", Some("junk"))]);
+    assert_eq!(rows(archive.clone()).await, [row("in-n", "archive")]);
+    assert_eq!(
+        rows(json!({"mailbox": "junk"})).await,
+        [row("in-k", "junk")]
+    );
+    assert_eq!(rows(json!({})).await, [row("in-n", "archive")]);
+    let gone = fails(&c, "search_emails", json!({"mailbox": "h"})).await;
+    assert_eq!(gone["error"], "not_found", "{gone}");
+    assert!(
+        gone["message"].as_str().unwrap().starts_with("mailbox: "),
+        "{gone}"
+    );
+    // No mailbox has the role any more.
+    set(&[("n", None)]);
+    let none = fails(&c, "search_emails", archive).await;
+    assert_eq!(none["error"], "invalid_argument", "{none}");
 }
 
 /// Local times as in list_events: with the offset of the server's zone,

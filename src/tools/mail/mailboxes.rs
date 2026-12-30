@@ -208,10 +208,11 @@ pub(super) fn mailbox_names(rows: &[Value], fetched: &[Value]) -> Value {
             continue;
         };
         let name = capped(&m["name"], HEADER_CHARS);
-        size += id.len() + name.to_string().len() + 4;
-        if size > NAMES_BYTES {
-            break;
+        let bytes = id.len() + name.to_string().len() + 4;
+        if size + bytes > NAMES_BYTES {
+            continue;
         }
+        size += bytes;
         names.insert(id.to_string(), name);
     }
     Value::Object(names)
@@ -310,5 +311,13 @@ mod tests {
         assert!(many.as_object().unwrap().len() > 10);
         assert!(many.to_string().len() <= NAMES_BYTES);
         assert_eq!(mailbox_names(&[], &fetched), json!({}));
+        // A name that does not fit takes no other's place.
+        let mut fetched: Vec<Value> = (0..6)
+            .map(|n| json!({"id": format!("m{n}"), "name": "x".repeat(300)}))
+            .collect();
+        fetched.push(json!({"id": "m6", "name": "Short"}));
+        let names = mailbox_names(&rows(7), &fetched);
+        assert!(names.get("m5").is_none(), "{names}");
+        assert_eq!(names["m6"], "Short");
     }
 }

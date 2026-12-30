@@ -8,7 +8,7 @@ use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub struct TestServer {
     pub addr: SocketAddr,
@@ -345,4 +345,38 @@ pub fn unset_fields(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     walk(v, "", true, &mut out);
     out
+}
+
+/// A stand-in for Stalwart's JMAP, for what the real one does not do on
+/// demand: `answer` gives the response to each method call. Returns its URL.
+pub async fn jmap_stand_in(
+    answer: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+) -> String {
+    let answer = std::sync::Arc::new(answer);
+    let app = axum::Router::new().fallback(move |body: String| {
+        let answer = answer.clone();
+        async move {
+            let Ok(request) = serde_json::from_str::<Value>(&body) else {
+                let session = json!({
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"}, "apiUrl": "/jmap/"
+                });
+                return session.to_string();
+            };
+            let calls = request["methodCalls"].as_array().unwrap().iter();
+            let responses: Vec<Value> = calls
+                .map(|call| {
+                    json!([
+                        call[0],
+                        answer(call[0].as_str().unwrap(), &call[1]),
+                        call[2]
+                    ])
+                })
+                .collect();
+            json!({"methodResponses": responses}).to_string()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
 }
