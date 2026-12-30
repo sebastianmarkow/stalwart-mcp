@@ -1063,6 +1063,21 @@ mod tests {
         assert!(send.description.contains("do not call again unasked"));
     }
 
+    /// How search_emails matches words is Stalwart's doing and not what an
+    /// agent expects, so the description says it
+    /// (`words_are_matched_as_the_description_says` in tests/mail_tools.rs).
+    #[test]
+    fn search_emails_says_how_words_match() {
+        let spec = specs().iter().find(|s| s.name == "search_emails").unwrap();
+        for rule in ["whole words", "in any order", "sket*"] {
+            assert!(spec.description.contains(rule), "{rule}");
+        }
+        let text = spec.input_schema["properties"]["text"]["description"].to_string();
+        for rule in ["another form", "in quotes"] {
+            assert!(text.contains(rule), "{rule}: {text}");
+        }
+    }
+
     /// `organize_email` acts on every message that is no draft, sent
     /// ones too, and says so.
     #[test]

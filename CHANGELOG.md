@@ -29,6 +29,13 @@ listed under "Breaking changes".
   `get_email` and `get_thread` still return `mailbox_ids`. Migration: read
   `mailboxes`; to have ids for roles, look them up with `list_mailboxes`.
 
+### Fixed
+
+- **`search_emails` says how words match.** Stalwart matches whole words, in any
+  order, and nothing said so: `sket` finds no "Sketch", while `sket*` does.
+  The description of `text` also named attachment names, which are not
+  searched; the content of text attachments is.
+
 ## [0.5.0] - 2026-12-28
 
 Contacts: an agent can look up, create, change and delete the contacts of the

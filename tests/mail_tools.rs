@@ -495,6 +495,39 @@ async fn filter_by_to_and_subject() {
     );
 }
 
+/// What the description of search_emails says of how words are matched:
+/// Stalwart does it, so a version that does it otherwise fails here.
+#[tokio::test]
+async fn words_are_matched_as_the_description_says() {
+    let (_s, c) = connect().await;
+    let none: [&str; 0] = [];
+    for (args, expected) in [
+        // Whole words, whatever their case and order, and all of them.
+        (json!({"from": "FRANK"}), &["attachment"][..]),
+        (json!({"from": "fran"}), &none),
+        (json!({"from": "files frank"}), &["attachment"]),
+        (json!({"from": "frank carol"}), &none),
+        (json!({"to": "alic", "subject": "quarterly"}), &none),
+        (json!({"subject": "report quarterly"}), &["attachment"]),
+        // The start of a word, with a `*`.
+        (json!({"from": "fran*"}), &["attachment"]),
+        (json!({"subject": "quart*"}), &["attachment"]),
+        (json!({"text": "walr*"}), &["attachment"]),
+        (json!({"from": "*rank"}), &none),
+        // In quotes, in this order.
+        (json!({"subject": "\"quarterly report\""}), &["attachment"]),
+        (json!({"subject": "\"report quarterly\""}), &none),
+        // Other forms of a word in text and subject, not in from.
+        (json!({"subject": "reports"}), &["attachment"]),
+        (json!({"text": "walrus reports"}), &["attachment"]),
+        (json!({"from": "file"}), &none),
+        // Not covered by text: the names of attachments.
+        (json!({"text": "report.pdf"}), &none),
+    ] {
+        assert_eq!(found(&c, args.clone()).await, expected, "{args}");
+    }
+}
+
 #[tokio::test]
 async fn filter_has_attachment() {
     let (_s, c) = connect().await;

@@ -48,8 +48,9 @@ pub fn specs() -> Vec<ToolSpec> {
             "search_emails",
             "Search mail",
             "Search the account's mail, newest first. All conditions must match; without any, \
-             it lists the newest mail. The trash is searched too (mailboxes says where a \
-             message is). Junk is left out unless mailbox names it; a message \
+             it lists the newest mail. Text conditions match whole words, all of them, in any \
+             order: sket finds no Sketch, a single sket* does. The trash is searched too \
+             (mailboxes says so); Junk is left out unless mailbox names it, and a message \
              marked in_junk deserves extra distrust. When truncated is true, ask for the next \
              page with offset. get_email reads a message, get_thread a conversation.",
             Hints::READ_CONTENT,
@@ -109,13 +110,15 @@ pub(crate) struct SearchArgs {
     /// trash, junk) or an id from list_mailboxes. Junk is searched only when
     /// it is named here.
     mailbox: Option<String>,
-    /// Text to find anywhere in a message: headers, body, attachment names.
+    /// Words to find in the sender, recipients, subject, body or text
+    /// attachments, also in another form (invoices for invoice); in quotes,
+    /// in exactly this order.
     text: Option<String>,
-    /// Text to find in the sender's name or address.
+    /// Words to find in the sender's name or address.
     from: Option<String>,
-    /// Text to find in a recipient's name or address (To).
+    /// Words to find in a recipient's name or address (To).
     to: Option<String>,
-    /// Text to find in the subject.
+    /// Words to find in the subject, matched as in text.
     subject: Option<String>,
     /// Only mail received at or after this time: YYYY-MM-DD,
     /// YYYY-MM-DDTHH:MM[:SS] in the server's default time zone, or RFC 3339

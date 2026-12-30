@@ -300,6 +300,29 @@ without `Email/import` or `Email/set`.
   filters on `text`, `from`, `to` and `subject` missed it (about 100 ms
   later they found it), while an unfiltered query and the mailbox, keyword
   and attachment filters saw it at once.
+- **How text matches** [T, on 1.3.2 and 1.4.0, with Stalwart's built-in search
+  index]. A condition on `text`, `from`, `to` or `subject` matches whole words
+  without regard to case: `sket` does not find `Sketch`. All words of the value
+  have to be there, in any order, for `text` in any of its fields; there is no
+  "or" and no exclusion. A word next to `.`, `-`, `@`, `_` or `/` stands for
+  itself, so `shop` finds `mail-shop.example`.
+  - A value that is one word and ends in `*` matches the start of a word
+    (`sket*`). In `text` that works for one of several words too, in the other
+    three it finds nothing then, and neither does `no-rep*`. A `*` anywhere else
+    does nothing.
+  - `text` and `subject` also match other forms of a word by its stem
+    (`invoice` and `invoices`; `Haus` and `Häuser` in a message Stalwart takes
+    for German); `from` and `to` do not.
+  - Double quotes around the value of `subject` or `text` ask for the words in
+    exactly this order and form. For names and addresses the order stays free.
+  - Accents count: `muller` does not find `Müller`.
+  - `text` covers the sender, To, Cc, Bcc, the subject, the body (with text
+    hidden by CSS, which the tools do not show) and the content of text
+    attachments, but not the names of attachments or other headers.
+
+  With PostgreSQL, MySQL, Elasticsearch or Meilisearch as the search store,
+  that store does the matching
+  ([Stalwart's documentation](https://stalw.art/docs/storage/fts)); not tested.
 - `Email/query` with `inMailbox` of an unknown id answers an empty result, not
   an error [O]; `search_emails` reads the mailboxes in the same request, for
   their names and to return `not_found` [T].
