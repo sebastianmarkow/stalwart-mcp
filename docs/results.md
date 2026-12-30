@@ -159,7 +159,7 @@ Every error has one of six codes:
 | Code | Meaning |
 | --- | --- |
 | `invalid_argument` | the input is malformed or out of range |
-| `not_found` | no such item, or none the key may see |
+| `not_found` | no such item, or none the key may see, in the same words; the message names the argument and where to get an id for it |
 | `conflict` | the item changed since it was read (stale etag) |
 | `not_permitted` | the key lacks the level; the message names it |
 | `refused` | the server won't do it; `reason` says why, for example `recurring_series` or `not_confirmed` |

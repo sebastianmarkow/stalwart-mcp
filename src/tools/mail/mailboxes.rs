@@ -6,7 +6,7 @@ use super::CONTENT_WARNING;
 use super::render::{HEADER_CHARS, capped};
 use crate::error::ToolError;
 use crate::jmap::{roles_in, valid_id};
-use crate::tools::{Ctx, LIST_RESERVE_BYTES, fit};
+use crate::tools::{Ctx, IdArgument, LIST_RESERVE_BYTES, fit};
 
 /// The result of list_mailboxes from `Mailbox/get` objects.
 pub(super) fn mailboxes_result(fetched: &[Value]) -> Value {
@@ -85,7 +85,7 @@ impl Mailboxes {
     /// way to name a mailbox, and nothing is created.
     pub(in crate::tools) fn named<'a>(
         &'a self,
-        argument: &str,
+        argument: &'static str,
         value: &'a str,
     ) -> Result<&'a str, ToolError> {
         if ROLES.contains(&value) {
@@ -96,7 +96,9 @@ impl Mailboxes {
                 ))
             });
         }
-        self.known(valid_id(value)?)
+        valid_id(value)
+            .and_then(|id| self.known(id))
+            .map_err(|e| IdArgument::mailbox(argument).explain(e))
     }
 
     /// `id`, if a mailbox has it.
@@ -265,9 +267,15 @@ mod tests {
         }
         // Neither another role nor a name nor another case will do.
         for unknown in ["important", "Inbox", "Trash", "zzz"] {
-            assert_eq!(named(unknown), Err(ToolError::NotFound), "{unknown}");
+            let Err(ToolError::Missing(message)) = named(unknown) else {
+                panic!("{unknown}: {:?}", named(unknown));
+            };
+            assert!(message.starts_with("move_to: "), "{message}");
         }
-        assert_eq!(named("Sent Items"), Err(ToolError::InvalidId));
+        assert!(matches!(
+            named("Sent Items"),
+            Err(ToolError::InvalidArgument(message)) if message.starts_with("move_to: ")
+        ));
     }
 
     /// What a row says of a mailbox can be given back as an argument, and

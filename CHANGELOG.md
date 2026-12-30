@@ -44,6 +44,14 @@ listed under "Breaking changes".
 - **`search_emails` takes `preview: false`** for a list without the start of
   each text. Nothing of the bodies is asked of Stalwart then.
 
+### Changed
+
+- **`not_found` says which argument it is about** and where to get an id for it:
+  "id: no such conversation; take a thread_id from search_emails or get_email,
+  not the id of a message". So does `invalid_argument` for text that has not the
+  form of an id. An item the key may not see gets the same words as one that does
+  not exist, as before.
+
 ### Fixed
 
 - **`search_emails` says how words match.** Stalwart matches whole words, in any
@@ -55,6 +63,9 @@ listed under "Breaking changes".
   the first word of a line when it was a link or bold ("Robinleft a comment").
   A block now starts on a new line and a cell after a space. A word that is
   styled in the middle stays whole, and what is hidden stays hidden.
+- **A new event, task or draft that is deleted before the call has read it back
+  is an `upstream_error`**, no longer `not_found`: it was created, and counts as
+  a write.
 
 ## [0.5.0] - 2026-12-28
 

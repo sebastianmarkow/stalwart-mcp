@@ -404,7 +404,7 @@ async fn store_new(
     let dav = ctx.dav().await?;
     let id = dav.create(&collection.href, ics, &ctx.names, uid).await?;
     tracing::info!(item = %id, "created");
-    let (mut out, stored) = written(ctx, caller, &id).await?;
+    let (mut out, stored) = written(ctx, caller, &id).await.map_err(super::read_back)?;
     let set = set(&stored, ctx.cfg.default_timezone, fields);
     out.insert("set".into(), set.into());
     Ok(Value::Object(out))

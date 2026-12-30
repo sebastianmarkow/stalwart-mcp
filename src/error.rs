@@ -6,6 +6,9 @@ pub enum ToolError {
     InvalidId,
     InvalidArgument(String),
     NotFound,
+    /// `NotFound` as a client gets it: the message says which argument
+    /// names nothing and where to get one that does (`tools::IdArgument`).
+    Missing(String),
     UpstreamAuth,
     Upstream,
     /// Stalwart's answer was larger than this server reads. To a client it
@@ -49,7 +52,7 @@ impl ToolError {
     pub fn code(&self) -> &'static str {
         match self {
             ToolError::InvalidId | ToolError::InvalidArgument(_) => "invalid_argument",
-            ToolError::NotFound => "not_found",
+            ToolError::NotFound | ToolError::Missing(_) => "not_found",
             ToolError::Conflict => "conflict",
             ToolError::ReadOnlyKey
             | ToolError::MailNotEnabled
@@ -68,7 +71,7 @@ impl ToolError {
     pub fn message(&self) -> String {
         match self {
             ToolError::InvalidId => "the id is not valid for this account".into(),
-            ToolError::InvalidArgument(m) => m.clone(),
+            ToolError::InvalidArgument(m) | ToolError::Missing(m) => m.clone(),
             ToolError::NotFound => "no such item".into(),
             ToolError::UpstreamAuth => "Stalwart rejected the server's app password (wrong, \
                 expired, or missing a permission this tool needs)"
@@ -124,6 +127,7 @@ mod tests {
             (ToolError::InvalidId, "invalid_argument", "id"),
             (ToolError::invalid("x"), "invalid_argument", "x"),
             (ToolError::NotFound, "not_found", "no such item"),
+            (ToolError::Missing("x".into()), "not_found", "x"),
             (ToolError::Conflict, "conflict", "etag"),
             (ToolError::ReadOnlyKey, "not_permitted", "no write level"),
             (ToolError::MailNotEnabled, "not_permitted", "mail"),

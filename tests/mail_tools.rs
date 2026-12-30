@@ -864,6 +864,70 @@ async fn unknown_id_is_not_found() {
     );
 }
 
+/// The error says which argument did not fit and where one that does comes
+/// from.
+#[tokio::test]
+async fn an_id_that_is_none_is_named_with_where_to_get_one() {
+    let (_, mail) = stalwart().await;
+    let (_s, c) = connect().await;
+    let email = mail.emails["attachment"].id.as_str();
+    for (tool, args, code, argument, says) in [
+        // A message's id for a thread's, and one that never was.
+        (
+            "get_thread",
+            json!({"id": email}),
+            "not_found",
+            "id",
+            "thread_id",
+        ),
+        (
+            "get_thread",
+            json!({"id": "zzzzzzzz"}),
+            "not_found",
+            "id",
+            "thread_id",
+        ),
+        (
+            "get_email",
+            json!({"id": "zzzzzzzz"}),
+            "not_found",
+            "id",
+            "search_emails",
+        ),
+        (
+            "get_email",
+            json!({"id": "a b"}),
+            "invalid_argument",
+            "id",
+            "search_emails",
+        ),
+        // The name of a mailbox, which may have the form of an id.
+        (
+            "search_emails",
+            json!({"mailbox": "Receipts"}),
+            "not_found",
+            "mailbox",
+            "list_mailboxes",
+        ),
+        (
+            "search_emails",
+            json!({"mailbox": "Sent Items"}),
+            "invalid_argument",
+            "mailbox",
+            "list_mailboxes",
+        ),
+    ] {
+        let out = fails(&c, tool, args).await;
+        assert_eq!(out["error"], code, "{tool}: {out}");
+        let message = out["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("{argument}: ")),
+            "{tool}: {message}"
+        );
+        assert!(message.contains(says), "{tool}: {message}");
+    }
+}
+
 #[tokio::test]
 async fn malformed_id_is_invalid_id() {
     let (_s, c) = connect().await;

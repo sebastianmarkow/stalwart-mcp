@@ -496,6 +496,7 @@ pub fn changed_nothing(e: &ToolError) -> bool {
             | ToolError::InvalidArgument(_)
             | ToolError::InvalidId
             | ToolError::NotFound
+            | ToolError::Missing(_)
             | ToolError::Conflict
             | ToolError::MailNotEnabled
             | ToolError::CalendarNotEnabled
@@ -688,16 +689,124 @@ pub async fn call(
     args: Value,
     round: mail_confirm::Round,
 ) -> Result<Reply, ToolError> {
-    let mut reply = if name == "send_draft" {
-        mail_send::send_draft(ctx, caller, args, round).await?
+    let reply = if name == "send_draft" {
+        mail_send::send_draft(ctx, caller, args, round).await
     } else {
-        Reply::Done(done(ctx, caller, name, args).await?)
+        done(ctx, caller, name, args).await.map(Reply::Done)
     };
+    let mut reply = reply.map_err(|e| match IdArgument::of(name) {
+        Some(argument) => argument.explain(e),
+        None => e,
+    })?;
     // The one place every result passes on its way out.
     if let Reply::Done(result) = &mut reply {
         absent_means_unset(result);
     }
     Ok(reply)
+}
+
+/// An argument that names something by its id, for the error when it does
+/// not: what it names, and where such an id comes from.
+///
+/// The message depends on nothing but the tool and the argument, so an item
+/// the key may not see gets, word for word, what one that does not exist
+/// gets.
+struct IdArgument {
+    name: &'static str,
+    names: &'static str,
+    source: &'static str,
+}
+
+impl IdArgument {
+    /// The id argument of the tool `tool`, if it has one. organize_email
+    /// has a second, `move_to`, which `mail::Mailboxes::named` explains.
+    fn of(tool: &str) -> Option<IdArgument> {
+        let (name, names, source) = match tool {
+            "list_events" | "list_tasks" => (
+                "collection_ids",
+                "calendar or task list",
+                "ids from list_collections",
+            ),
+            "create_event" | "create_task" => (
+                "collection_id",
+                "calendar or task list",
+                "an id from list_collections",
+            ),
+            "get_item" | "update_event" | "update_task" | "delete_item" => (
+                "id",
+                "event or task",
+                "an id from list_events or list_tasks",
+            ),
+            "get_contact" | "update_contact" | "delete_contact" => {
+                ("id", "contact", "an id from search_contacts")
+            }
+            "search_emails" => return Some(IdArgument::mailbox("mailbox")),
+            "get_email" | "organize_email" => (
+                "id",
+                "message",
+                "the id, not the thread_id, of a message from search_emails",
+            ),
+            "get_thread" => (
+                "id",
+                "conversation",
+                "a thread_id from search_emails or get_email, not the id of a message",
+            ),
+            "create_draft" => (
+                "reply_to_email_id",
+                "message",
+                "the id, not the thread_id, of a message from search_emails",
+            ),
+            "delete_draft" | "send_draft" => (
+                "id",
+                "draft",
+                "the id create_draft returned, or one from search_emails with mailbox drafts",
+            ),
+            _ => return None,
+        };
+        Some(IdArgument {
+            name,
+            names,
+            source,
+        })
+    }
+
+    /// An argument that names a mailbox.
+    fn mailbox(name: &'static str) -> IdArgument {
+        IdArgument {
+            name,
+            names: "mailbox",
+            source: "an id from list_mailboxes, or a role: inbox, archive, sent, drafts, trash, \
+                     junk",
+        }
+    }
+
+    /// `error`, saying what is wrong with the argument if it is about that.
+    fn explain(&self, error: ToolError) -> ToolError {
+        let IdArgument {
+            name,
+            names,
+            source,
+        } = self;
+        match error {
+            ToolError::NotFound => {
+                ToolError::Missing(format!("{name}: no such {names}; take {source}"))
+            }
+            ToolError::InvalidId => {
+                ToolError::invalid(format!("{name}: not the form of an id; take {source}"))
+            }
+            other => other,
+        }
+    }
+}
+
+/// The error of reading back what a call has just created. Gone already, it
+/// was created all the same: not `NotFound`, which would say that nothing
+/// changed (`changed_nothing`) and that an argument is wrong.
+fn read_back(error: ToolError) -> ToolError {
+    match error {
+        ToolError::NotFound => ToolError::Upstream,
+        other => other,
+    }
 }
 
 async fn done(ctx: &Ctx, caller: Caller<'_>, name: &str, args: Value) -> Result<Value, ToolError> {
@@ -1173,6 +1282,53 @@ mod tests {
         );
     }
 
+    /// An error about an id names an argument the tool has, and the tools it
+    /// sends the caller to exist. A tool with a new id argument is missed here
+    /// until it is in the table.
+    #[test]
+    fn every_argument_that_takes_an_id_is_explained() {
+        for spec in specs() {
+            let properties = spec.input_schema.get("properties");
+            let takes: Vec<&str> = properties
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|p| p.keys())
+                .map(String::as_str)
+                .filter(|p| {
+                    ["id", "mailbox"].contains(p) || p.ends_with("_id") || p.ends_with("_ids")
+                })
+                .collect();
+            let argument = IdArgument::of(spec.name);
+            let explained: Vec<&str> = argument.iter().map(|a| a.name).collect();
+            assert_eq!(explained, takes, "{}", spec.name);
+            let Some(argument) = argument else { continue };
+            for error in [ToolError::NotFound, ToolError::InvalidId] {
+                let code = error.code();
+                let explained = argument.explain(error);
+                assert_eq!(explained.code(), code, "{}", spec.name);
+                let message = explained.message();
+                assert!(
+                    message.starts_with(&format!("{}: ", argument.name)),
+                    "{message}"
+                );
+                let mut tools = message
+                    .split(|c: char| !c.is_ascii_lowercase() && c != '_')
+                    .filter(|w| {
+                        ["list_", "search_", "get_", "create_"]
+                            .iter()
+                            .any(|p| w.starts_with(p))
+                    })
+                    .peekable();
+                assert!(tools.peek().is_some(), "{message}");
+                for named in tools {
+                    assert!(specs().iter().any(|s| s.name == named), "{message}");
+                }
+            }
+            // Any other error stays what it is.
+            assert_eq!(argument.explain(ToolError::Conflict), ToolError::Conflict);
+        }
+    }
+
     /// Which errors give a deletion back.
     #[test]
     fn only_errors_that_changed_nothing_give_a_count_back() {
@@ -1181,6 +1337,7 @@ mod tests {
             ToolError::invalid("x"),
             ToolError::InvalidId,
             ToolError::NotFound,
+            ToolError::Missing("x".into()),
             ToolError::Conflict,
             ToolError::MailNotEnabled,
             ToolError::CalendarNotEnabled,

@@ -457,7 +457,9 @@ pub async fn create_draft(ctx: &Ctx, args: Value) -> Result<Value, ToolError> {
             ToolError::Upstream
         });
     };
-    let stored = fetch_email(ctx, valid_id(id).map_err(|_| ToolError::Upstream)?).await?;
+    let stored = fetch_email(ctx, valid_id(id).map_err(|_| ToolError::Upstream)?)
+        .await
+        .map_err(super::read_back)?;
     Ok(Value::Object(draft_result(&stored, &boxes)))
 }
 

@@ -781,6 +781,54 @@ async fn move_to_trash_keeps_the_message() {
     assert_eq!(back, json!({"id": id, "changed": ["move_to"]}));
 }
 
+/// organize_email takes two ids: the error says which one it is.
+#[tokio::test]
+async fn an_unknown_id_is_told_from_an_unknown_mailbox() {
+    let (s, _) = stalwart().await;
+    let (_server, c) = connect().await;
+    let id = inbox_message(s).await;
+    for (tool, args, argument, says) in [
+        (
+            "organize_email",
+            json!({"id": id, "move_to": "Receipts"}),
+            "move_to",
+            "list_mailboxes",
+        ),
+        (
+            "organize_email",
+            json!({"id": id, "move_to": "Sent Items"}),
+            "move_to",
+            "list_mailboxes",
+        ),
+        (
+            "organize_email",
+            json!({"id": "zzzzzzzzzz", "move_to": "archive"}),
+            "id",
+            "search_emails",
+        ),
+        (
+            "delete_draft",
+            json!({"id": "zzzzzzzzzz"}),
+            "id",
+            "create_draft",
+        ),
+        (
+            "create_draft",
+            json!({"to": bob(), "body": "x", "reply_to_email_id": "zzzzzzzzzz"}),
+            "reply_to_email_id",
+            "search_emails",
+        ),
+    ] {
+        let out = fails(&c, tool, args).await;
+        let message = out["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("{argument}: ")),
+            "{tool}: {message}"
+        );
+        assert!(message.contains(says), "{tool}: {message}");
+    }
+}
+
 #[tokio::test]
 async fn unknown_and_malformed_ids_change_nothing() {
     let (s, mail) = stalwart().await;

@@ -32,6 +32,8 @@ struct State {
     requests: AtomicUsize,
     /// The next PUT that stores something is answered with 503.
     lose_an_answer: AtomicBool,
+    /// What a PUT stores is gone again before anyone reads it.
+    items_vanish: AtomicBool,
 }
 
 async fn answer(
@@ -52,7 +54,9 @@ async fn answer(
             if headers.contains_key("if-none-match") && items.contains_key(&path) {
                 return (StatusCode::PRECONDITION_FAILED, out, String::new());
             }
-            items.insert(path, body);
+            if !state.items_vanish.load(Ordering::SeqCst) {
+                items.insert(path, body);
+            }
             if state.lose_an_answer.swap(false, Ordering::SeqCst) {
                 out.insert("retry-after", "0".parse().unwrap());
                 return (StatusCode::SERVICE_UNAVAILABLE, out, String::new());
@@ -134,6 +138,20 @@ async fn a_create_whose_answer_was_lost_leaves_one_item() {
     let items = state.items.lock().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items["/home/work/Taken0000001.ics"], other);
+}
+
+/// A new event that is gone before it is read back was created all the
+/// same: the error does not say that the collection is not there.
+#[tokio::test]
+async fn a_created_event_that_vanished_is_no_unknown_collection() {
+    let (state, url) = stand_in().await;
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.key).await;
+    state.items_vanish.store(true, Ordering::SeqCst);
+    let args = json!({"collection_id": "work", "summary": "Once", "start": "2027-05-03T10:00"});
+    let out = fails(&c, "create_event", args).await;
+    assert_eq!(state.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(out["error"], "upstream_error", "{out}");
 }
 
 /// An id longer than any name is refused as it is, before anything is

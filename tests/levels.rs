@@ -316,6 +316,9 @@ async fn not_there(c: &McpClient, tool: &str, args: Value) -> Value {
     let mut missing = args;
     missing["id"] = json!("default/no-such-item");
     assert_eq!(out, refused(c, tool, missing).await, "{tool}");
+    // It says which argument it is about, and nothing of what is there.
+    let message = out["message"].as_str().unwrap();
+    assert!(message.starts_with("id: no such event or task;"), "{out}");
     out
 }
 
@@ -575,6 +578,15 @@ async fn a_hidden_collection_is_not_found() {
         .await;
         assert_eq!(out["error"], "not_found", "{out}");
         assert!(!out.to_string().contains("Work"), "{out}");
+        assert_eq!(
+            out,
+            refused(
+                &k.tasks,
+                "create_task",
+                json!({"collection_id": nowhere, "summary": "x"}),
+            )
+            .await
+        );
     }
     // The calendar key and the tasks-only list.
     for id in [&chores, &nowhere] {
