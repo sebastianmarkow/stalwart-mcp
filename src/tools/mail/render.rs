@@ -14,6 +14,8 @@
 //! | one message of a thread | `THREAD_MESSAGE_CHARS`, its body `THREAD_BODY_CHARS` |
 //! | one search entry | `SEARCH_ENTRY_CHARS`; over that, its short form |
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use super::CONTENT_WARNING;
@@ -85,6 +87,19 @@ pub(super) fn preview_of(e: &Value, max_chars: usize) -> String {
     cut(&line, max_chars)
 }
 
+/// Whether an answer to the message goes elsewhere than to who it is from:
+/// `Reply-To` names other addresses than `From`. Names, order and case of
+/// the addresses do not count.
+fn answers_go_elsewhere(e: &Value) -> bool {
+    let emails = |field: &str| -> BTreeSet<Option<String>> {
+        let list = e[field].as_array().into_iter().flatten();
+        list.map(|a| a["email"].as_str().map(str::to_lowercase))
+            .collect()
+    };
+    let reply_to = emails("replyTo");
+    !reply_to.is_empty() && reply_to != emails("from")
+}
+
 /// One entry of a search result from an `Email/get` object. An entry that
 /// would take more than `SEARCH_ENTRY_CHARS` (forged headers) is shown in
 /// a short form, so a page never comes back empty for one oversized match.
@@ -93,12 +108,14 @@ pub(super) fn search_entry(m: &Fetched, boxes: &Mailboxes) -> Value {
     if m.read == Read::IdOnly {
         return json!({"id": e["id"], "too_large": true});
     }
+    let elsewhere = answers_go_elsewhere(e);
     let entry = |caps: Caps, preview| {
         let mut entry = json!({
             "id": e["id"],
             "thread_id": e["threadId"],
             "mailboxes": boxes.of_message(e, caps.mailboxes),
             "from": addresses(&e["from"], caps.lists, caps.strings),
+            "reply_to": elsewhere.then(|| addresses(&e["replyTo"], caps.lists, caps.strings)),
             "to": addresses(&e["to"], caps.lists, caps.strings),
             "subject": capped(&e["subject"], caps.subject),
             "received_at": e["receivedAt"],

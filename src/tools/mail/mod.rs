@@ -675,6 +675,50 @@ mod tests {
         assert_eq!(out["body_truncated"], false);
     }
 
+    /// Where an answer goes, when that is not to who the message is from.
+    #[test]
+    fn a_row_has_reply_to_only_when_it_differs_from_from() {
+        let reply_to = |from: Value, reply_to: Value| {
+            let mut e = jmap_email("x");
+            e["from"] = from;
+            e["replyTo"] = reply_to;
+            Some(search_entry(&e)["reply_to"].take()).filter(|v| !v.is_null())
+        };
+        let list = |emails: &[&str]| -> Value {
+            let entry = |e: &&str| json!({"name": e.len().to_string(), "email": e});
+            emails.iter().map(entry).collect()
+        };
+        let carol = || list(&["carol@example.net"]);
+        for same in [
+            json!(null),
+            json!([]),
+            carol(),
+            json!([{"name": "Other name", "email": "Carol@Example.NET"}]),
+            list(&["carol@example.net", "CAROL@example.net"]),
+        ] {
+            assert_eq!(reply_to(carol(), same.clone()), None, "{same}");
+        }
+        let two = || list(&["a@example.net", "b@example.net"]);
+        assert_eq!(
+            reply_to(two(), list(&["b@example.net", "a@example.net"])),
+            None
+        );
+        for (from, other) in [
+            (carol(), list(&["eve@example.org"])),
+            (carol(), list(&["carol@example.net", "eve@example.org"])),
+            (two(), list(&["a@example.net"])),
+            (json!(null), carol()),
+            (carol(), json!([{"name": "nobody", "email": null}])),
+        ] {
+            assert_eq!(reply_to(from, other.clone()), Some(other));
+        }
+        // An address that differs only past the entries shown still counts.
+        let many: Vec<String> = (0..80).map(|i| format!("u{i}@example.org")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let shown = reply_to(list(&many[..79]), list(&many)).unwrap();
+        assert_eq!(shown.as_array().unwrap().len(), SEARCH_TO_MAX);
+    }
+
     #[test]
     fn long_lists_and_header_strings_are_cut() {
         let mut e = jmap_email("x");

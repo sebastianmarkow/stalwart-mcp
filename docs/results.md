@@ -140,7 +140,9 @@ no id. Another page does not help then, unlike with `truncated`.
 as plain text. A row's `mailboxes` says where the message is: the role of the
 mailbox, or for one without a role its id, whose name stands once in
 `mailbox_names` above the rows. Both can be given back as `mailbox`. A search
-covers the trash and leaves out Junk.
+covers the trash and leaves out Junk. A row has `reply_to` only when it names
+other addresses than `from`; `get_email` and `get_thread` show it whenever the
+message has one.
 
 `received_at` is a local time with its offset in `default_timezone`, which each
 of the three reading tools names once, as `time_zone` at the top. `sent_at` is

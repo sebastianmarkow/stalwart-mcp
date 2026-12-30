@@ -36,6 +36,12 @@ listed under "Breaking changes".
   text: in the hour that the end of summer time repeats, local times are out of
   order as text.
 
+### Added
+
+- **A row of `search_emails` has `reply_to` when answers go elsewhere**: when
+  `Reply-To` names other addresses than `From`, as with a contact form or a
+  forged sender. The difference is seen without reading the message.
+
 ### Fixed
 
 - **`search_emails` says how words match.** Stalwart matches whole words, in any

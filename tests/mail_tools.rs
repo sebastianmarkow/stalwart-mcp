@@ -395,6 +395,13 @@ async fn search_entry_has_the_documented_fields() {
     assert_eq!(e["flagged"], true);
     assert_eq!(e["has_attachment"], true);
     assert!(e["size"].as_u64().unwrap() > 100);
+    // Its Reply-To is the sender's own address, written another way, so the
+    // row leaves it out. Another address is shown.
+    let elsewhere = entry(&c, "html-only").await;
+    assert_eq!(
+        elsewhere["reply_to"],
+        json!([{"name": "Help Desk", "email": "help@example.org"}])
+    );
     let plain = entry(&c, "plain").await;
     assert_eq!(plain["unread"], true);
     assert_eq!(plain["flagged"], false);

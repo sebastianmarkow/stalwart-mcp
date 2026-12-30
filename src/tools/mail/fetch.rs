@@ -30,13 +30,14 @@ pub(super) const PREVIEW_VALUE_BYTES: u32 = 32_768;
 /// cut to a few thousand characters anyway.
 pub(super) const THREAD_BODY_VALUE_BYTES: u32 = 128_000;
 /// What a search reads of each message (body values come separately).
-pub(super) const SEARCH_PROPERTIES: [&str; 13] = [
+pub(super) const SEARCH_PROPERTIES: [&str; 14] = [
     "id",
     "threadId",
     "mailboxIds",
     "keywords",
     "from",
     "to",
+    "replyTo",
     "subject",
     "receivedAt",
     "hasAttachment",
