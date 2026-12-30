@@ -6,6 +6,28 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 1.0.0 a minor version may change what the tools return; such changes are
 listed under "Breaking changes".
 
+## Unreleased
+
+### Changed
+
+- **Claude Code shows long results whole.** It keeps a result over 50,000
+  characters in a file and shows the model the first 2 KB, unless the tool says
+  that its results may be longer. The tools that read now say so in their
+  `_meta`, up to the 100,000 characters a result may have. Such a result takes
+  its place in the conversation: ask for less with `limit` or a filter.
+- **An error about an argument names it**: `limit: invalid type: string "x",
+  expected u32`, and in a list with its place, `to[1].email: …`.
+- **The server's instructions begin with what the tools are for**, for clients
+  that load tools only when they are needed. Tasks were not mentioned.
+- **A call to a tool that does not exist is the JSON-RPC error `-32602`**, as the
+  specification has it, no longer a tool result with `isError`. A tool the key
+  may not use is still `not_permitted`.
+
+### Fixed
+
+- **`tools/list` refuses a cursor it never gave** with `-32602`. It was ignored,
+  and the client got the first page again.
+
 ## [0.6.0] - 2026-12-30
 
 The mail tools after a model used them through claude.ai: fewer calls for
