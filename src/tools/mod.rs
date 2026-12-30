@@ -568,8 +568,15 @@ fn slim(schema: &mut Value) {
     }
 }
 
+/// The arguments of a call. An error begins with the argument it is about.
 pub(crate) fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, ToolError> {
-    serde_json::from_value(args).map_err(|e| ToolError::InvalidArgument(e.to_string()))
+    serde_path_to_error::deserialize(args).map_err(|e| {
+        ToolError::InvalidArgument(match e.path().iter().next() {
+            Some(_) => format!("{}: {}", e.path(), e.inner()),
+            // About the arguments as a whole: one is missing.
+            None => e.inner().to_string(),
+        })
+    })
 }
 
 /// Carried by every calendar result that holds text other people may have
@@ -1154,6 +1161,63 @@ mod tests {
                 (read_only, destructive, idempotent, open_world),
                 "{name}"
             );
+        }
+    }
+
+    /// An argument of the wrong kind is named, in a list with its place: the
+    /// caller gave several and has to know which one to correct.
+    #[test]
+    fn a_wrong_argument_is_named() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code, reason = "only parsed")]
+        struct Person {
+            email: String,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Status {
+            Open,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code, reason = "only parsed")]
+        struct Args {
+            id: String,
+            limit: Option<u32>,
+            status: Option<Status>,
+            to: Option<Vec<Person>>,
+        }
+        for (args, expected) in [
+            (
+                json!({"id": "a", "limit": "x"}),
+                "limit: invalid type: string \"x\", expected u32",
+            ),
+            (
+                json!({"id": "a", "status": "nope"}),
+                "status: unknown variant `nope`, expected `open`",
+            ),
+            (
+                json!({"id": "a", "to": [{"email": "b"}, {"email": 5}]}),
+                "to[1].email: invalid type: integer `5`, expected a string",
+            ),
+            (
+                json!({"id": "a", "to": [{}]}),
+                "to[0]: missing field `email`",
+            ),
+            (
+                json!({"id": "a", "to": [{"mail": "b"}]}),
+                "to[0].mail: unknown field `mail`, expected `email`",
+            ),
+            (json!({}), "missing field `id`"),
+            (
+                json!({"id": "a", "nope": 1}),
+                "nope: unknown field `nope`, expected one of `id`, `limit`, `status`, `to`",
+            ),
+        ] {
+            let error = parse::<Args>(args.clone()).unwrap_err();
+            assert_eq!(error.code(), "invalid_argument");
+            assert_eq!(error.message(), expected, "{args}");
         }
     }
 
