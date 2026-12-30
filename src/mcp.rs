@@ -167,9 +167,13 @@ impl ServerHandler for McpHandler {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        // The list has one page and never gives a cursor to go on with.
+        if request.is_some_and(|r| r.cursor.is_some()) {
+            return Err(rmcp::ErrorData::invalid_params("unknown cursor", None));
+        }
         let caller = Caller::of(key(&context));
         let tools: Vec<Tool> = tools::specs()
             .iter()

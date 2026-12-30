@@ -182,6 +182,19 @@ async fn an_unknown_tool_is_a_protocol_error() {
     }
 }
 
+/// The tool list has one page and gives no cursor, so any cursor is wrong.
+#[tokio::test]
+async fn an_unknown_cursor_is_refused() {
+    let s = server().await;
+    for version in ["2026-07-28", "2025-11-25"] {
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": on(version, json!({"cursor": "nope"}))});
+        let (_, out) = rpc(&s, Some(&s.key), Some(version), list).await;
+        assert_eq!(out["error"]["code"], -32602, "{version}: {out}");
+        assert!(out["result"].is_null(), "{version}: {out}");
+    }
+}
+
 /// Claude Code shows the model only the start of a result over 50,000
 /// characters, unless the tool says that its results may be longer. A tool
 /// that reads can fill the whole budget, so each says so; a change returns
