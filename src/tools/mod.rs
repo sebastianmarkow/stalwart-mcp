@@ -689,12 +689,14 @@ pub async fn call(
     args: Value,
     round: mail_confirm::Round,
 ) -> Result<Reply, ToolError> {
+    let given = IdArgument::of(name)
+        .filter(|argument| args.get(argument.name).is_some_and(|v| !v.is_null()));
     let reply = if name == "send_draft" {
         mail_send::send_draft(ctx, caller, args, round).await
     } else {
         done(ctx, caller, name, args).await.map(Reply::Done)
     };
-    let mut reply = reply.map_err(|e| match IdArgument::of(name) {
+    let mut reply = reply.map_err(|e| match given {
         Some(argument) => argument.explain(e),
         None => e,
     })?;
@@ -770,13 +772,17 @@ impl IdArgument {
         })
     }
 
-    /// An argument that names a mailbox.
+    /// An argument that names a mailbox: `move_to` as the place for a
+    /// message, which Drafts is not, or `mailbox` to search in.
     fn mailbox(name: &'static str) -> IdArgument {
+        let source = match name {
+            "move_to" => "an id from list_mailboxes, or a role: inbox, archive, sent, trash, junk",
+            _ => "an id from list_mailboxes, or a role: inbox, archive, sent, drafts, trash, junk",
+        };
         IdArgument {
             name,
             names: "mailbox",
-            source: "an id from list_mailboxes, or a role: inbox, archive, sent, drafts, trash, \
-                     junk",
+            source,
         }
     }
 

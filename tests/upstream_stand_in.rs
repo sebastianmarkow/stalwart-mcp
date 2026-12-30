@@ -34,6 +34,8 @@ struct State {
     lose_an_answer: AtomicBool,
     /// What a PUT stores is gone again before anyone reads it.
     items_vanish: AtomicBool,
+    /// Every request is answered with 404.
+    nothing_there: AtomicBool,
 }
 
 async fn answer(
@@ -46,6 +48,9 @@ async fn answer(
     let path = uri.path().to_string();
     state.requests.fetch_add(1, Ordering::SeqCst);
     let mut out = HeaderMap::new();
+    if state.nothing_there.load(Ordering::SeqCst) {
+        return (StatusCode::NOT_FOUND, out, String::new());
+    }
     let mut items = state.items.lock().unwrap();
     match method.as_str() {
         "PROPFIND" => (StatusCode::MULTI_STATUS, out, MULTISTATUS.to_string()),
@@ -152,6 +157,31 @@ async fn a_created_event_that_vanished_is_no_unknown_collection() {
     let out = fails(&c, "create_event", args).await;
     assert_eq!(state.puts.load(Ordering::SeqCst), 1);
     assert_eq!(out["error"], "upstream_error", "{out}");
+}
+
+/// An error does not blame an argument the call did not give.
+#[tokio::test]
+async fn an_argument_left_out_is_not_blamed() {
+    let (state, url) = stand_in().await;
+    let server = spawn(&url, "alice@example.com", "unused", "").await;
+    let c = client(&server, &server.key).await;
+    ok(&c, "list_collections", json!({})).await;
+    state.nothing_there.store(true, Ordering::SeqCst);
+    let range = json!({"from": "2027-05-01", "to": "2027-05-02"});
+    let event = json!({"summary": "Once", "start": "2027-05-03T10:00"});
+    for (tool, mut args, argument, id) in [
+        ("list_events", range, "collection_ids", json!(["work"])),
+        ("list_tasks", json!({}), "collection_ids", json!(["work"])),
+        ("create_event", event, "collection_id", json!("work")),
+    ] {
+        for (given, blamed) in [(json!(null), false), (id, true)] {
+            args[argument] = given;
+            let out = fails(&c, tool, args.clone()).await;
+            assert_eq!(out["error"], "not_found", "{tool}: {out}");
+            let message = out["message"].as_str().unwrap();
+            assert_eq!(message.contains(argument), blamed, "{tool}: {message}");
+        }
+    }
 }
 
 /// An id longer than any name is refused as it is, before anything is

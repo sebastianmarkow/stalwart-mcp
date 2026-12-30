@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::server::{McpClient, TestServer, client, fails, ok, spawn, tool_names};
+use support::server::{McpClient, TestServer, client, fails, jmap_stand_in, ok, spawn, tool_names};
 use support::stalwart::{
     APP_PASSWORD_PERMISSIONS, Creds, Imported, MAIL_WRITE_PERMISSIONS, TestStalwart, shared,
 };
@@ -781,6 +781,30 @@ async fn move_to_trash_keeps_the_message() {
     assert_eq!(back, json!({"id": id, "changed": ["move_to"]}));
 }
 
+/// A draft that is gone before it is read back was stored all the same: the
+/// error does not say that the message it answers is not there.
+#[tokio::test]
+async fn a_stored_draft_that_vanished_is_no_unknown_message() {
+    let url = jmap_stand_in(|method, args| match method {
+        "Mailbox/get" => json!({"list": [{"id": "d", "role": "drafts"}]}),
+        "Identity/get" => {
+            json!({"list": [{"id": "i", "name": "Alice", "email": "alice@example.com"}]})
+        }
+        "Email/set" => json!({"created": {"d": {"id": "new"}}}),
+        "Email/get" if args["ids"] == json!(["m"]) => {
+            json!({"list": [{"id": "m", "subject": "Hello"}]})
+        }
+        "Email/get" => json!({"list": []}),
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
+    let server = spawn(&url, "alice@example.com", "x", "").await;
+    let c = client(&server, &server.mail_write_key).await;
+    let args = json!({"to": bob(), "body": "x", "reply_to_email_id": "m"});
+    let out = fails(&c, "create_draft", args).await;
+    assert_eq!(out["error"], "upstream_error", "{out}");
+}
+
 /// organize_email takes two ids: the error says which one it is.
 #[tokio::test]
 async fn an_unknown_id_is_told_from_an_unknown_mailbox() {
@@ -826,6 +850,8 @@ async fn an_unknown_id_is_told_from_an_unknown_mailbox() {
             "{tool}: {message}"
         );
         assert!(message.contains(says), "{tool}: {message}");
+        // Drafts is refused as a destination, so it is not proposed as one.
+        assert!(argument != "move_to" || !message.contains("drafts"));
     }
 }
 
@@ -999,38 +1025,19 @@ async fn the_role_of_the_destination_is_read_before_the_move() {
         moves: Mutex<usize>,
     }
     let state = Arc::new(StandIn::default());
-    let answer = |state: Arc<StandIn>, body: String| {
-        let Ok(request) = serde_json::from_str::<Value>(&body) else {
-            return json!({
-                "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"}, "apiUrl": "/jmap/"
-            });
-        };
-        let calls = request["methodCalls"].as_array().unwrap().iter();
-        let responses: Vec<Value> = calls
-            .map(|call| {
-                let response = match call[0].as_str().unwrap() {
-                    "Mailbox/get" => json!({"list": [
-                        {"id": "i", "role": "inbox"}, {"id": "x", "role": *state.role.lock().unwrap()}
-                    ]}),
-                    "Email/get" => json!({"list": [{"id": "m", "mailboxIds": {"i": true}}]}),
-                    "Email/set" => {
-                        *state.moves.lock().unwrap() += 1;
-                        json!({"updated": {"m": null}})
-                    }
-                    other => panic!("unexpected method {other}"),
-                };
-                json!([call[0], response, call[2]])
-            })
-            .collect();
-        json!({"methodResponses": responses})
-    };
-    let app = axum::Router::new().fallback({
-        let state = state.clone();
-        move |body: String| async move { answer(state.clone(), body).to_string() }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let stalwart = state.clone();
+    let url = jmap_stand_in(move |method, _| match method {
+        "Mailbox/get" => json!({"list": [
+            {"id": "i", "role": "inbox"}, {"id": "x", "role": *stalwart.role.lock().unwrap()}
+        ]}),
+        "Email/get" => json!({"list": [{"id": "m", "mailboxIds": {"i": true}}]}),
+        "Email/set" => {
+            *stalwart.moves.lock().unwrap() += 1;
+            json!({"updated": {"m": null}})
+        }
+        other => panic!("unexpected method {other}"),
+    })
+    .await;
     let limits = "limits = { deletes_per_day = 1 }";
     let server = spawn(&url, "alice@example.com", "x", limits).await;
     let c = client(&server, &server.mail_write_key).await;
