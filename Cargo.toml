@@ -39,7 +39,7 @@ url = { version = "2.5.9", features = ["serde"] }
 
 # 0.1.22 answers 400 when the start of HTTP/2 arrives in pieces
 # (https://github.com/hyperium/hyper/pull/4314).
-hyper-util = { version = "=0.1.21", features = ["server-auto", "tokio"] }
+hyper-util = { version = "=0.1.22", features = ["server-auto", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
