@@ -6,7 +6,7 @@
 # The config must set listen = "0.0.0.0:8080" inside the container and list
 # the public host name in allowed_hosts. Put a TLS reverse proxy in front.
 
-FROM docker.io/library/rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+FROM docker.io/library/rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
